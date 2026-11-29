@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
 #include <picosha2.h>
@@ -135,20 +136,21 @@ void ExpectError(const std::string& expected, const std::function<void()>& actio
 // 模拟 tokenizer 声明了一个未写出的文件。此时保存端已将新权重移入 model/。
 class IncompleteTokenizer final : public Tokenizer {
 public:
-    explicit IncompleteTokenizer(const Tokenizer& source)
-        : source_(source) {}
+    explicit IncompleteTokenizer(const Tokenizer& source, fs::path extra_file = {})
+        : source_(source), extra_file_(std::move(extra_file)) {}
     int vocab_size() const override { return source_.vocab_size(); }
     std::vector<TokenId> encode(std::string_view text) const override { return source_.encode(text); }
     std::string decode(const std::vector<TokenId>& ids) const override { return source_.decode(ids); }
 
     std::vector<fs::path> save(const fs::path& dir, std::string_view suffix) const override {
         auto files = source_.save(dir, suffix);
-        files.emplace_back("missing.json");
+        files.push_back(extra_file_.empty() ? fs::path("missing" + std::string(suffix) + ".json") : extra_file_);
         return files;
     }
 
 private:
     const Tokenizer& source_;
+    fs::path extra_file_;
 };
 
 void CheckSaveRollback(const fs::path& directory, const GPT& model, const BPETokenizer& tokenizer) {
@@ -158,6 +160,8 @@ void CheckSaveRollback(const fs::path& directory, const GPT& model, const BPETok
         return result;
     };
     const auto before = paths();
+    ExpectError("Expected a tokenizer filename with the checkpoint suffix",
+                [&] { SaveCheckpoint(directory, model, IncompleteTokenizer(tokenizer, "vocab.json")); });
     ExpectError("Cannot read checkpoint data", [&] { SaveCheckpoint(directory, model, IncompleteTokenizer(tokenizer)); });
     Check(before == paths(), "Failed save left staged files or changed the published generation");
     auto restored = LoadCheckpoint(directory, kLoadDevice);

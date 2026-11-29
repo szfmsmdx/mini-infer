@@ -19,7 +19,7 @@ public:
     virtual std::vector<TokenId> encode(std::string_view text) const = 0;
     virtual std::string decode(const std::vector<TokenId>& ids) const = 0;
 
-    // 返回相对 dir 的文件名。suffix 为空时也可以独立保存和加载。
+    // 文件直接写在 dir 下，返回文件名；扩展名前保留传入的 suffix，如 merges-123.json。
     virtual std::vector<std::filesystem::path> save(const std::filesystem::path& dir,
                                                     std::string_view suffix = {}) const = 0;
     static std::unique_ptr<Tokenizer> load(const std::filesystem::path& dir, std::string_view suffix = {});

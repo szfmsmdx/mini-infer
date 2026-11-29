@@ -30,6 +30,12 @@ struct Files {
         suffix = "-" + id;
     }
     std::string weights, config, suffix;
+
+    bool owns_tokenizer_file(const fs::path& path) const {
+        const auto stem = path.stem().string();
+        return path.parent_path() == "tokenizer" && stem.size() >= suffix.size() &&
+               stem.compare(stem.size() - suffix.size(), suffix.size(), suffix) == 0;
+    }
 };
 
 const fs::path kManifest = fs::path("config") / "manifest.json";
@@ -101,8 +107,7 @@ void WriteWeights(const fs::path& path, const Model& model, Json& parameters) {
 }
 
 Checkpoint RestoreModel(const Json& fields, std::unique_ptr<Tokenizer> tokenizer,
-                        const Json& index, std::istream& weights,
-                        const ModelConfig* expected, Device device) {
+                        std::istream& weights, const ModelConfig* expected, Device device) {
     auto config = ParseModelConfig(fields);
     if (expected && EncodeModelConfig(*expected) != EncodeModelConfig(config)) {
         throw std::invalid_argument("Checkpoint config differs from the requested config");
@@ -116,7 +121,7 @@ Checkpoint RestoreModel(const Json& fields, std::unique_ptr<Tokenizer> tokenizer
     const auto parameters = model->named_parameters();
     std::map<std::string, Tensor> remaining(parameters.begin(), parameters.end());
     std::vector<char> buffer;
-    for (const auto& entry : index) {
+    for (const auto& entry : fields.at("parameters")) {
         const auto name = entry.at("name").get<std::string>();
         const auto it = remaining.find(name);
         if (it == remaining.end()) throw std::runtime_error("Unexpected checkpoint parameter: " + name);
@@ -141,12 +146,12 @@ Checkpoint ReadCheckpoint(const fs::path& directory, const ModelConfig* expected
         if (!fs::exists(manifest_path)) {
             // 第一版目录把分词规则和参数索引内嵌在根目录的 config.json 中。
             try {
-                const auto fields = ReadJson(directory / "config.json");
+                auto fields = ReadJson(directory / "config.json");
                 std::ifstream weights(directory / OldWeights(fields), std::ios::binary);
                 if (!weights) throw std::runtime_error("Cannot open legacy checkpoint weights");
-                const auto& checkpoint = fields.at("checkpoint");
-                return RestoreModel(fields, ReadLegacyTokenizer(checkpoint), checkpoint.at("parameters"),
-                                    weights, expected, device);
+                auto& checkpoint = fields.at("checkpoint");
+                fields["parameters"] = std::move(checkpoint.at("parameters"));
+                return RestoreModel(fields, ReadLegacyTokenizer(checkpoint), weights, expected, device);
             } catch (const std::exception&) {
                 if (fs::exists(manifest_path)) continue;
                 throw;
@@ -166,7 +171,7 @@ Checkpoint ReadCheckpoint(const fs::path& directory, const ModelConfig* expected
             },
                                              files.suffix);
             auto weights = VerifiedInput(directory, files.weights, hashes);
-            return RestoreModel(config, std::move(tokenizer), config.at("parameters"), weights, expected, device);
+            return RestoreModel(config, std::move(tokenizer), weights, expected, device);
         } catch (const std::exception&) {
             // 若保存端刚刚发布并清理了旧文件，改读新一代。
             if (ReadJson(manifest_path).at("generation") != generation) continue;
@@ -197,14 +202,9 @@ void SaveCheckpoint(const fs::path& directory, const Model& model,
             const Files files(generation);
             previous.push_back(directory / files.weights);
             previous.push_back(directory / files.config);
-            // 清理清单中的 tokenizer 文件，仅限该目录、该次保存的普通文件名。
             for (const auto& item : old.at("sha256").items()) {
                 const fs::path path = item.key();
-                const auto stem = path.stem().string();
-                if (path.parent_path() == "tokenizer" && stem.size() >= files.suffix.size() &&
-                    stem.compare(stem.size() - files.suffix.size(), files.suffix.size(), files.suffix) == 0) {
-                    previous.push_back(directory / path);
-                }
+                if (files.owns_tokenizer_file(path)) previous.push_back(directory / path);
             }
             if (old.at("version") == 2) previous.push_back(directory / Version2Index(generation));
         } else if (fs::exists(directory / "config.json")) {
@@ -223,10 +223,11 @@ void SaveCheckpoint(const fs::path& directory, const Model& model,
         WriteJson(staging / files.config, fields);
         std::vector<std::string> names{files.weights, files.config};
         for (const auto& file : tokenizer.save(staging / "tokenizer", files.suffix)) {
-            if (file.empty() || file != file.filename() || file == "." || file == "..") {
-                throw std::invalid_argument("Expected a relative tokenizer filename");
+            const auto path = fs::path("tokenizer") / file;
+            if (!files.owns_tokenizer_file(path)) {
+                throw std::invalid_argument("Expected a tokenizer filename with the checkpoint suffix");
             }
-            names.push_back("tokenizer/" + file.generic_string());
+            names.push_back(path.generic_string());
         }
 
         Json hashes = Json::object();
