@@ -24,6 +24,26 @@ else()
     message(STATUS "CUDA unavailable (requires Toolkit >= 12.4 and a working CUDA compiler); building CPU only")
 endif()
 
+include(FetchContent)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+
+find_package(nlohmann_json 3.11 QUIET)
+if(NOT nlohmann_json_FOUND)
+    FetchContent_Declare(nlohmann_json
+        URL https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.11.3
+        URL_HASH SHA256=0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a79406
+    )
+    FetchContent_MakeAvailable(nlohmann_json)
+endif()
+
+FetchContent_Declare(picosha2
+    URL https://codeload.github.com/okdshin/PicoSHA2/tar.gz/161cb3fc4170fa7a3eca9e582cebd27cc4d1fe29
+    URL_HASH SHA256=6cf473a00c98298d3ddee0aed853e3c799791f49dbc01c996ea46cb248e85802
+)
+FetchContent_MakeAvailable(picosha2)
+
 add_library(mini_infer STATIC
     src/backend/dispatch.cpp
     src/backend/cpu/register.cpp
@@ -48,12 +68,18 @@ add_library(mini_infer STATIC
     src/modules/rmsnorm.cpp
     src/modules/embedding.cpp
     src/models/gpt.cpp
-    src/models/gpt_checkpoint.cpp
+    src/config/model_config.cpp
+    src/config/model_config_json.cpp
+    src/config/gpt_config.cpp
+    src/models/model.cpp
+    src/io/checkpoint.cpp
+    src/io/legacy_checkpoint.cpp
     src/models/layers/simple_decoder_layer.cpp
     src/ops/attention/causal_attention.cpp
     src/ops/embedding/embedding.cpp
     src/ops/loss_fn/cross_entropy.cpp
     src/ops/position_embedding/rope.cpp
+    src/tokenizer/byte_tokenizer.cpp
     src/tokenizer/tokenizer.cpp
     src/tokenizer/bpe_tokenizer.cpp
     src/optim/optimizer.cpp
@@ -74,6 +100,7 @@ add_library(mini_infer STATIC
     src/runtime/device_context.cpp
 )
 
+target_link_libraries(mini_infer PRIVATE nlohmann_json::nlohmann_json picosha2)
 target_include_directories(mini_infer
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -102,10 +129,9 @@ endif()
 
 target_compile_features(mini_infer PUBLIC cxx_std_17)
 add_executable(train_gpt EXCLUDE_FROM_ALL examples/nanogpt/train_gpt.cpp)
-target_include_directories(train_gpt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(train_gpt PRIVATE mini_infer)
+target_link_libraries(train_gpt PRIVATE mini_infer nlohmann_json::nlohmann_json)
 add_executable(chat_gpt EXCLUDE_FROM_ALL examples/nanogpt/chat_gpt.cpp)
-target_link_libraries(chat_gpt PRIVATE mini_infer)
+target_link_libraries(chat_gpt PRIVATE mini_infer nlohmann_json::nlohmann_json)
 if(MSVC)
     target_compile_options(mini_infer PUBLIC
         "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>"

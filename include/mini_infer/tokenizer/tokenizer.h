@@ -1,25 +1,32 @@
 #pragma once
 
-#include <array>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mtensor {
 
-// 按语料中出现的字节建词表，token ID 按无符号字节值排序。
 class Tokenizer {
 public:
-    explicit Tokenizer(const std::string& corpus);
+    using TokenId = std::int32_t;
+    virtual ~Tokenizer() = default;
+    virtual int vocab_size() const = 0;
+    virtual std::vector<TokenId> encode(std::string_view text) const = 0;
+    virtual std::string decode(const std::vector<TokenId>& ids) const = 0;
 
-    int vocab_size() const;
-    const std::string& vocabulary() const;
-    std::vector<std::int32_t> encode(const std::string& text) const;
-    std::string decode(const std::vector<std::int32_t>& ids) const;
+    // 返回相对 dir 的文件名。suffix 为空时也可以独立保存和加载。
+    virtual std::vector<std::filesystem::path> save(const std::filesystem::path& dir,
+                                                    std::string_view suffix = {}) const = 0;
+    static std::unique_ptr<Tokenizer> load(const std::filesystem::path& dir, std::string_view suffix = {});
 
-private:
-    std::array<std::int32_t, 256> byte_to_id_;
-    std::string vocabulary_;
+    // open 接收相对文件名，返回定位在开头的输入流；checkpoint 用它传入已校验的文件。
+    using OpenFile = std::function<std::ifstream(const std::filesystem::path&)>;
+    static std::unique_ptr<Tokenizer> load(const OpenFile& open, std::string_view suffix);
 };
 
 }  // namespace mtensor

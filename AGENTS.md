@@ -48,7 +48,8 @@
 | `src/autograd/` | 建图开关、拓扑排序和梯度累加 |
 | `src/modules/` | `Module` 基类和持有权重、复用算子的组件：`Linear`、`RMSNorm`、`Embedding` |
 | `src/init/` | 参数初始化：正态、均匀和 Kaiming |
-| `src/models/`、`src/models/layers/` | 组合模块实现整模型和模型层：GPT 与 checkpoint、`SimpleDecoderLayer` |
+| `src/config/`、`src/io/` | 识别并校验模型配置；按参数名保存和加载 checkpoint，兼容旧 MIGPT02 文件 |
+| `src/models/`、`src/models/layers/` | 按配置构建模型，组合 GPT 与 `SimpleDecoderLayer` |
 | `src/tokenizer/` | 字节 tokenizer 和 BPE |
 | `src/optim/`、`src/utils/` | SGD 和 Adam；Logger |
 | `examples/`、`tests/` | 训练与生成示例；正确性、精度和 ggml 性能测试 |
@@ -62,7 +63,7 @@
 
 ### GPT
 
-`train_gpt` 用 Tiny Shakespeare 训练小型 GPT，只保存最后一份 checkpoint。`chat_gpt` 加载它进行续写。两者当前使用字节 tokenizer，BPE 有独立的编解码和回归测试。[训练说明](examples/nanogpt/README.md)
+`train_gpt` 用 Tiny Shakespeare 训练小型 GPT，只保存最后一份 checkpoint。`chat_gpt` 加载它进行续写。训练时从训练集学习 BPE 合并规则，续写时从 checkpoint 恢复同一套规则。[训练说明](examples/nanogpt/README.md)
 
 ## PR 的 CI 与审查
 

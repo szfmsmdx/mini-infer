@@ -12,7 +12,9 @@ mini_infer/
 │   ├── ops/             # 按算子类别组织入口、反向节点与 CPU/CUDA 实现
 │   ├── modules/         # Module 和持有权重的组件：Linear、RMSNorm、Embedding
 │   ├── init/            # 参数初始化所用的随机采样
-│   ├── models/          # GPT 和 checkpoint
+│   ├── config/          # 模型配置识别与校验
+│   ├── io/              # checkpoint 保存与加载
+│   ├── models/          # 模型构造与前向
 │   │   └── layers/      # 组合模块实现模型层，如 SimpleDecoderLayer
 │   ├── tokenizer/       # 字节 tokenizer 和 BPE
 │   ├── optim/           # SGD、Adam 的参数更新与优化器状态
@@ -21,7 +23,7 @@ mini_infer/
 │   ├── cuda/            # CUDA 错误检查宏
 │   └── utils/           # 日志
 ├── tests/               # CPU/CUDA 正确性测试与独立 benchmark
-├── examples/nanogpt/    # 字符级 GPT 的训练、续写和语料准备
+├── examples/nanogpt/    # BPE GPT 的训练、续写和语料准备
 ├── 3rdparty/            # benchmark 使用的 ggml
 ├── CMakeLists.txt       # C++17 库目标与构建选项
 ├── setup.ipynb          # Colab 构建、测试和 benchmark
@@ -42,9 +44,9 @@ SGD 和 Adam 支持 CPU/CUDA 的 FP32 参数。模型和优化器共享权重 Te
 - CUDA Toolkit 最低版本为 12.4。CMake 自动检测 CUDA 编译环境，默认编译 SM80 并保留 PTX，支持更新架构的 GPU。
 - 构建与测试命令见 [tests/README.md](tests/README.md)。
 
-## 字符级 GPT 示例
+## BPE GPT 示例
 
-字符级 GPT 的语料准备、CUDA 训练和 checkpoint 加载命令见 [训练和加载字符级 GPT](examples/nanogpt/README.md)。
+BPE GPT 的语料准备、CUDA 训练和 checkpoint 加载命令见 [训练和加载 BPE GPT](examples/nanogpt/README.md)。
 
 ## 项目进度
 
@@ -53,11 +55,11 @@ SGD 和 Adam 支持 CPU/CUDA 的 FP32 参数。模型和优化器共享权重 Te
 | Tensor | 共享存储、stride 视图、复制、设备迁移和常用视图的反向 |
 | 算子 | 逐元素、广播、`sum`、`mean`、矩阵乘、RMSNorm、词嵌入、RoPE、因果注意力和交叉熵 |
 | 训练 | Autograd、SGD、Adam、Tiny Shakespeare 上的小型 GPT 训练 |
-| 生成 | 最终 checkpoint 保存和加载，字节级 GPT 续写 |
-| Tokenizer | 字节 tokenizer 用于 GPT，BPE 已独立实现 |
+| 生成 | 按架构恢复模型和 BPE tokenizer，加载权重后续写 |
+| Tokenizer | GPT 训练与续写使用 BPE |
 
 ### 待办
 
-- [ ] 补独立的 Softmax 等基础算子，将 BPE 接入 GPT。
+- [ ] 补独立的 Softmax 等基础算子。
 - [ ] 推理区分 prefill 和 decode，加入 KV Cache，再实现请求调度和 continuous batching。
 - [ ] 测量延迟、吞吐和显存占用，再按结果做算子融合、量化和并行。

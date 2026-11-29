@@ -2,12 +2,10 @@
 #include <cstddef>
 #include <memory>
 #include <random>
-#include <stdexcept>
 #include <string>
 
 #include "mini_infer/models/gpt.h"
 #include "mini_infer/init.h"
-#include "ops/common/attention_shape.h"
 
 namespace mtensor {
 namespace {
@@ -16,20 +14,12 @@ constexpr float kWeightStddev = 0.02f;
 
 }  // namespace
 
-GPTConfig GPTConfig::validated() const {
-    constexpr const char* message =
-        "GPT expects a vocabulary of at least two, positive dimensions, and an even head width";
-    check_positive_dimensions(message);
-    if (vocab_size < 2) throw std::invalid_argument(message);
-    CheckedDecoderHeads(channels, heads, message);
-    return *this;
-}
-
 GPT::GPT(GPTConfig config, Device device, std::uint32_t seed)
     : GPT(config, device, std::mt19937(seed)) {}
 
 GPT::GPT(GPTConfig config, Device device, std::mt19937 rng)
-    : Module("GPT"), config_(config.validated()) {
+    : Model("GPT"), config_(config) {
+    config_.validate();
     token_embedding_ = register_module("token_embedding", std::make_shared<Embedding>(
         config_.vocab_size, config_.channels, device,
         weight_init::make_normal_initializer(rng, kWeightStddev)));
@@ -43,7 +33,7 @@ GPT::GPT(GPTConfig config, Device device, std::mt19937 rng)
             config_.channels, config_.heads, kNormEps, device, initializer, residual_initializer);
         decoder_layers_.push_back(register_module("decoder_" + std::to_string(layer), decoder));
     }
-    // checkpoint 按顺序存权重，最终归一化必须在 Decoder 之后登记。
+    // MIGPT02 旧格式按顺序存权重，最终归一化必须在 Decoder 之后登记。
     register_module("final_norm", final_norm_);
 }
 

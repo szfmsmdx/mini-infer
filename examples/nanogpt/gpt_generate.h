@@ -6,31 +6,19 @@
 #include <random>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include "mini_infer/autograd.h"
-#include "mini_infer/models/gpt_checkpoint.h"
+#include "mini_infer/io/checkpoint.h"
 
-inline mtensor::Device GptDevice(int argc, char** argv, int position) {
-#ifdef ENABLE_CUDA
-    const std::string_view name = argc > position ? argv[position] : "cuda";
-#else
-    const std::string_view name = argc > position ? argv[position] : "cpu";
-#endif
-    if (name == "cpu") return mtensor::Device::kCPU;
-    if (name == "cuda") return mtensor::Device::kCUDA;
-    throw std::invalid_argument("Device must be cpu or cuda");
-}
-
-inline std::string GenerateGPT(mtensor::GPT& model, const mtensor::Tokenizer& tokenizer,
+inline std::string GenerateGPT(mtensor::Model& model, const mtensor::Tokenizer& tokenizer,
                                const std::string& prompt, mtensor::Device device, std::mt19937& rng) {
     using namespace mtensor;
     NogradNode no_grad;
     auto tokens = tokenizer.encode(prompt);
     const std::size_t prompt_length = tokens.size();
     if (prompt_length == 0) throw std::invalid_argument("Enter a prompt");
-    const auto context = static_cast<std::size_t>(model.config().context_length);
+    const auto context = static_cast<std::size_t>(ModelDimensions(model.config()).context_length);
     const int vocab = tokenizer.vocab_size();
     std::vector<double> weights(vocab);
 

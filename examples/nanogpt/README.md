@@ -1,4 +1,4 @@
-# 训练和加载字符级 GPT
+# 训练和加载 BPE GPT
 
 `train_gpt` 用 Tiny Shakespeare 从零训练两层 GPT。模型用 RoPE、因果注意力、RMSNorm 和 SiLU，词嵌入与输出投影共享权重。[GPT](../../src/models/gpt.cpp) · [SimpleDecoderLayer](../../src/models/layers/simple_decoder_layer.cpp) · [RoPE](../../src/ops/position_embedding/rope.cpp)
 
@@ -10,27 +10,33 @@
 python examples/nanogpt/prepare_shakespeare.py
 cmake -S . -B build/gpt -DBUILD_TESTING=OFF
 cmake --build build/gpt --config Release --target train_gpt chat_gpt
-New-Item -ItemType Directory -Force build/gpt-run | Out-Null
-Set-Location build/gpt-run
-..\gpt\Release\train_gpt.exe ..\gpt-data\input.txt 1600 cuda 4
-..\gpt\Release\chat_gpt.exe .\gpt_final.bin cuda
+.\build\gpt\Release\train_gpt.exe --config .\examples\gpt2.json
+.\build\gpt\Release\chat_gpt.exe --config .\examples\gpt2.json
 ```
 
+两个程序默认从当前目录打开 [examples/gpt2.json](../gpt2.json)。其中 `model.model_dir` 是训练的保存目录，也是续写的加载路径。`training` 指定语料、日志、步数和 batch size；示例配置为 20000 步，每步 4 条序列。`tokenizer.target_vocab_size` 指定 BPE 训练目标，模型使用最终学到的词表大小。续写只需读取 `model_dir` 和设备，架构与 tokenizer 从 checkpoint 恢复。
+
+用 `--config <路径>` 选择 JSON 文件，省略时使用默认配置。路径含空格时用双引号括起来。JSON 内的相对路径以该文件所在目录为基准。`model.device` 可取 `cpu`、`cuda` 或 `auto`；`auto` 在 CUDA 构建中选择 CUDA，在 CPU 构建中选择 CPU。
+
 ## 训练输出
+
+示例配置把以下文件写入 `build/gpt-bpe-run/`。
 
 | 文件 | 内容 |
 | --- | --- |
 | `train_gpt.log` | 每步 loss 和耗时，定期输出固定窗口上的训练和验证 loss |
-| `gpt_final.bin` | 模型配置、字节词表和 FP32 权重。再次成功保存时覆盖此文件 |
+| `gpt_final/model/` | 二进制权重 |
+| `gpt_final/tokenizer/` | 分词器配置和按学习顺序保存的 BPE 合并规则 |
+| `gpt_final/config/` | `model-<id>.json` 保存模型架构和按权重写入顺序排列的 `parameters`（名称、形状、dtype）。`manifest.json` 记录四个数据文件的 SHA-256 |
 
-语料按顺序取前 90% 训练、后 10% 验证。当前模型的上下文窗口是 32 个 token。
+文件名中的编号对应同一次保存。写完所有文件后才替换清单；加载时先核对摘要，再用本次保存的配置、分词器和权重恢复模型。
+
+语料按字节切分，前 90% 用于训练，后 10% 用于验证。BPE 只在训练段学习合并规则，示例目标词表为 2048，再用同一词表分别编码两段。示例上下文窗口为 32 个 token，可在 `model.context_length` 中调整。
 
 ## 加载与续写
 
-在提示符输入英文，模型会按训练语料续写。输入 `/quit` 退出。也可以传入提示词，生成一次后退出。
+`model_dir` 也可以指向已有的 MIGPT02 文件。例如，要用之前训练 2 万步的权重续写，把它设为 `../build/gpt-bpe-20k/gpt_final.bin`。训练时该字段应指向输出目录。
 
-```powershell
-..\gpt\Release\chat_gpt.exe .\gpt_final.bin cuda "ROMEO:"
-```
+默认进入交互模式，可输入英文提示词，输入 `/quit` 退出。如需单次续写，在 JSON 顶层添加 `"prompt": "ROMEO:"`，再用同一条 `chat_gpt --config` 命令启动。
 
-两个程序都接受 `cpu`。Linux 的单配置构建使用 `-DCMAKE_BUILD_TYPE=Release`，可执行文件位于 `build/gpt/`。
+Linux 的单配置构建使用 `-DCMAKE_BUILD_TYPE=Release`，可执行文件位于 `build/gpt/`。
