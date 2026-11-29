@@ -38,6 +38,7 @@ public:
 
     // 按登记顺序递归收集；返回的句柄与原参数共享数据和梯度。
     std::vector<Tensor> parameters() const;
+    std::vector<std::pair<std::string, Tensor>> named_parameters() const;
 
 protected:
     explicit Module(std::string name = "Module") : name_(std::move(name)) {}

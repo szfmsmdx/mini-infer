@@ -7,7 +7,7 @@ target_link_libraries(bpe_tokenizer_test PRIVATE mini_infer)
 add_test(NAME bpe_tokenizer_test COMMAND bpe_tokenizer_test)
 
 add_executable(gpt_checkpoint_test models/gpt_checkpoint_test.cpp)
-target_link_libraries(gpt_checkpoint_test PRIVATE mini_infer)
+target_link_libraries(gpt_checkpoint_test PRIVATE mini_infer nlohmann_json::nlohmann_json picosha2)
 add_test(NAME gpt_checkpoint_test COMMAND gpt_checkpoint_test)
 
 add_executable(transformer_cpu_test ops/transformer_test.cpp)
@@ -131,7 +131,7 @@ set_tests_properties(precision_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
 if(ENABLE_CUDA)
     add_executable(gpt_checkpoint_cuda_test models/gpt_checkpoint_test.cpp)
     target_compile_definitions(gpt_checkpoint_cuda_test PRIVATE GPT_CHECKPOINT_TEST_CUDA)
-    target_link_libraries(gpt_checkpoint_cuda_test PRIVATE mini_infer)
+    target_link_libraries(gpt_checkpoint_cuda_test PRIVATE mini_infer nlohmann_json::nlohmann_json picosha2)
     add_test(NAME gpt_checkpoint_cuda_test COMMAND gpt_checkpoint_cuda_test)
     set_tests_properties(gpt_checkpoint_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
 

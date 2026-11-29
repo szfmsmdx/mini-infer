@@ -35,7 +35,7 @@ ctest --test-dir build/tests -C Release --output-on-failure
 | `transformer_cpu_test` / `transformer_cuda_test` | 重复 token 梯度、索引上下界、RoPE 正逆旋转、Decoder 维度与前后向（输入及 8 份参数梯度）、极端 logits 的交叉熵和非连续输入 |
 | `attention_cpu_test` / `attention_cuda_test` | FP64 前向参考、Q/K/V 梯度的中心差分、非连续输入和上游梯度、因果遮罩及输入版本检查 |
 | `module_test` | 直接子模块、共享模块遍历去重、子树起始登记名和深度、参数顺序和打印；拒绝非法名、重名和空子模块后保留原登记 |
-| `gpt_checkpoint_test` / `gpt_checkpoint_cuda_test` | 旧版参数顺序、子模块和打印、文件覆盖、词表和截断校验；CPU 保存后分别加载到 CPU、CUDA，核对权重设备、内容和前向 logits |
+| `gpt_checkpoint_test` / `gpt_checkpoint_cuda_test` | 按名恢复 Q/K 权重、BPE 和字节 tokenizer 恢复、词表大小校验、旧版参数顺序、子模块和打印、文件覆盖、词表和截断校验；CPU 保存后分别加载到 CPU、CUDA，核对权重设备、内容和前向 logits |
 | `sqrt_cpu_test` / `sqrt_cuda_test` | sqrt、rsqrt 的 8 种输入 dtype、整数提升、跨步视图、特殊值、浮点梯度和原地修改检测；rsqrt 低精度反向失败样本、不同 stride 的输入与上游梯度、跨 block 长度和零维标量 |
 | `exp_cpu_test` / `exp_cuda_test` | exp 的 8 种输入 dtype、转置视图、跨 block 长度，以及复用输出的反向和版本检查 |
 | `log_cpu_test` / `log_cuda_test` | log 的 8 种输入 dtype、转置视图、负值和零的行为、三种浮点 dtype 的非连续输入反向与版本检查 |

@@ -62,4 +62,21 @@ std::vector<Tensor> Module::parameters() const {
     return result;
 }
 
+std::vector<std::pair<std::string, Tensor>> Module::named_parameters() const {
+    std::vector<std::pair<std::string, Tensor>> result;
+    std::vector<std::string> prefixes;
+    std::unordered_set<const Module*> visited;
+    visit_module_tree([&](const Module& module, std::string_view name, std::size_t depth) {
+        // 回到同层的兄弟节点时，保留它们共同的父路径。
+        prefixes.resize(depth);
+        std::string prefix = depth == 0 ? "" : prefixes.back() + std::string(name) + ".";
+        prefixes.push_back(prefix);
+        for (const auto& [local_name, parameter] : module.parameters_) {
+            result.emplace_back(prefix + local_name, parameter);
+        }
+    },
+                      visited);
+    return result;
+}
+
 }  // namespace mtensor

@@ -1,8 +1,11 @@
 #include <stdexcept>
-
-#include "runtime/device_context.h"
 #ifdef ENABLE_CUDA
 #include <cuda_runtime.h>
+#endif
+
+#include "runtime/device_context.h"
+#include "mini_infer/runtime/synchronize.h"
+#ifdef ENABLE_CUDA
 #include "runtime/cuda_check.h"
 #endif
 
@@ -37,6 +40,10 @@ DeviceContext& GetDeviceContext(Device device) {
 #endif
     }
     throw std::invalid_argument("GetDeviceContext: unsupported device");
+}
+
+void Synchronize(Device device) {
+    GetDeviceContext(device).synchronize();
 }
 
 }  // namespace mtensor
