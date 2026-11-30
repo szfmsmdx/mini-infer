@@ -35,7 +35,7 @@ ctest --test-dir build/tests -C Release --output-on-failure
 | `transformer_cpu_test` / `transformer_cuda_test` | 重复 token 梯度、索引上下界、RoPE 正逆旋转、Decoder 维度与前后向（输入及 8 份参数梯度）、极端 logits 的交叉熵和非连续输入 |
 | `attention_cpu_test` / `attention_cuda_test` | FP64 前向参考、Q/K/V 梯度的中心差分、非连续输入和上游梯度、因果遮罩及输入版本检查 |
 | `module_test` | 直接子模块、共享模块遍历去重、子树起始登记名和深度、参数顺序和打印；拒绝非法名、重名和空子模块后保留原登记 |
-| `gpt_checkpoint_test` / `gpt_checkpoint_cuda_test` | 按名恢复 Q/K 权重、BPE 和字节 tokenizer 恢复、词表大小校验、旧版参数顺序、子模块和打印、文件覆盖、词表和截断校验；CPU 保存后分别加载到 CPU、CUDA，核对权重设备、内容和前向 logits |
+| `gpt_checkpoint_test` / `gpt_checkpoint_cuda_test` | 按名恢复 Q/K 权重、BPE 和字节 tokenizer 恢复、词表大小校验、旧版参数顺序、子模块和打印、文件覆盖、词表和截断校验；另覆盖 SHA-256 不匹配、v1/v2 目录迁移、保存失败回滚。CPU 保存后分别加载到 CPU、CUDA，核对权重设备、内容和前向 logits |
 | `sqrt_cpu_test` / `sqrt_cuda_test` | sqrt、rsqrt 的 8 种输入 dtype、整数提升、跨步视图、特殊值、浮点梯度和原地修改检测；rsqrt 低精度反向失败样本、不同 stride 的输入与上游梯度、跨 block 长度和零维标量 |
 | `exp_cpu_test` / `exp_cuda_test` | exp 的 8 种输入 dtype、转置视图、跨 block 长度，以及复用输出的反向和版本检查 |
 | `log_cpu_test` / `log_cuda_test` | log 的 8 种输入 dtype、转置视图、负值和零的行为、三种浮点 dtype 的非连续输入反向与版本检查 |
@@ -50,7 +50,7 @@ ctest --test-dir build/tests -C Release --output-on-failure
 | `layout_cpu_test` | `permute` 的维度排列、共享存储、非法输入、反向梯度位置和端到端传播 |
 | `scalar_test` | 标量转换与构造、零维判断、标量 Tensor 填充、full、共享存储及 SumNode 直接反向 |
 | `autograd_cpu_test` | 梯度开关、元数据共享、直接反向公式、保护路径；端到端反向、共享分支、重复累加、三种浮点 dtype 与有限差分 |
-| `logger_test` | Engine/Worker 独立文件、日志级别、追加写入及无效路径 |
+| `logger_test` | 两个 logger 实例分别写入各自的文件、日志级别、追加写入及无效路径 |
 | `tensor_cpu_test` | 构造、shape 查询、空对象与标量、共享拷贝、移动、索引视图与生命周期、clone、copy_、同设备 to、禁用 CUDA 时的迁移异常、填充、清零、打印和解码 |
 | `elementwise_cpu_test` | `add()` / `sub()` / `mul()` / `div()` / `neg()` 的 Float32、整数回绕与除零边界、FP16/BF16、无穷与 NaN、零维标量与索引视图、输入不变、输出独立，以及空对象、shape、dtype 错误 |
 | `dtype_encode_test` | FP16/BF16 编码、舍入、特殊值、所有非 NaN 编码往返，以及 16 位 Tensor 填充 |
@@ -130,7 +130,7 @@ ctest --test-dir build/tests -C Release --output-on-failure
 
 Linux / Colab 可用 `python3 -m venv build/torch-env` 创建环境，其中 Python 位于 `build/torch-env/bin/python`。GPU 对照需要支持 CUDA 且与驱动兼容的 torch。
 
-CMake 优先使用 `build/torch-env`，也可通过 `-DPython3_EXECUTABLE=<python路径>` 指定。PyTorch 对照需要该环境能导入 `torch`。缺少 Python 或可用 GPU 时，受影响的对照测试会跳过。
+CMake 优先使用 `build/torch-env`，也可通过 `-DPython3_EXECUTABLE=<python路径>` 指定。PyTorch 对照需要该环境能导入 `torch`。缺少 Python 时不会注册依赖解释器的对照脚本；逐元素精度测试保留 C++ 入口并返回跳过码。CUDA 测试能否运行还取决于可用设备和驱动。
 
 单跑 CPU 精度对照：
 
@@ -198,7 +198,7 @@ C++ 导出每组的 `cohorts` 数量，Python 检查分组覆盖完整样本且�
 
 其中 333,318 次是前向和特殊值比较。SiLU 反向的 519 个失败由 FP32 运算顺序修复。改动和复现样本见[算子精度笔记](../note/code/算子精度问题.md)。
 
-本机后续 CPU 和 CUDA 回归各完成 884,818 次比较，均为零失败。`torch_comparator_test` 的 15 项自测也通过。
+2026-11-29 本机后续 CPU 和 CUDA 回归使用 Python 3.11.5、PyTorch 2.8.0+cu126，每个设备 884,818 次比较均为零失败。`torch_comparator_test` 的 15 项自测也通过。
 
 报告保存在 `<构建目录>/tests/torch-cpu/`（CUDA 为 `torch-cuda/`）：
 
@@ -237,7 +237,7 @@ ctest --test-dir build/tests -C Release -R "^tensor_cpu_test$" --output-on-failu
 
 CMake 检测到 Toolkit >= 12.4 和可用 CUDA 编译器时设置 `ENABLE_CUDA`，否则构建 CPU 版。更换工具链时用新构建目录重新检测。GPU 或驱动不可用时跳过 CUDA 测试。
 
-CTest 从构建目录下的 `tests/` 运行正确性测试。默认 Logger 在进程工作目录生成 `.log`。
+CTest 从构建目录下的 `tests/` 运行正确性测试。默认 Logger 首次写日志时才在进程工作目录打开 `.log`。
 
 在有 CUDA Toolkit 和 GPU 的 Colab 环境，从已同步最新源码的仓库根目录运行：
 

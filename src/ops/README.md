@@ -11,7 +11,7 @@
 | `matmul/`、`reduction/`、`norm/` | 矩阵乘、归约、RMSNorm |
 | `attention/`、`embedding/`、`loss_fn/`、`position_embedding/` | 因果注意力、词嵌入、交叉熵、RoPE |
 | `copy/`、`fill/`、`layout/` | 存储复制、设备和 dtype 转换、填充与视图 |
-| `common/` | 输入校验、CPU/CUDA stride 索引 |
+| `common/` | 输入校验、广播与注意力形状检查；stride 索引见 `src/backend/common/` |
 
 算子入口和反向节点按类别放在 `src/ops/`，计算实现放在 `src/backend/cpu/` 和 `src/backend/cuda/`。同一设备上的前后向放在同一个实现文件，例如 `elementwise.cpp` 和 `elementwise.cu`。
 
@@ -23,10 +23,10 @@ RoPE 的公开声明在 [`mini_infer/ops/position_embedding.h`](../../include/mi
 | --- | --- | --- |
 | 连续布局 | `src/tensor/tensor.cpp`、`layout/layout.cpp` | Tensor 构造和 reshape |
 | `PrepareBinaryInputs()` | `elementwise/elementwise.cpp` | add、sub、mul、div 的检查和广播准备 |
-| `Tensor::MakeView()` | `layout/layout.cpp` | 8 种视图操作的共享存储、独立梯度元数据和元素偏移校验 |
-| `GetAllocator()`、`CopyBytes()` | `src/memory/memory.*` | 分配数据、绑定释放器、复制连续字节 |
-| `ForEachOffset()` | `common/cpu_iteration.h` | CPU 逐元素算子和 dtype 转换的 stride 遍历 |
-| `LaunchUnary()`、`LaunchBackward()` | `common/cuda_unary.cuh` | 一元算子的 CUDA 启动参数和 stride 准备 |
+| `Tensor::MakeView()` | `src/tensor/tensor.cpp` | 视图操作的共享存储、独立梯度元数据和元素偏移校验 |
+| `GetAllocator()`、`CopyBytes()` | `src/runtime/memory.*` | 分配数据、绑定释放器、复制连续字节 |
+| `ForEachOffset()` | `src/backend/common/cpu_iteration.h` | CPU 逐元素算子和 dtype 转换的 stride 遍历 |
+| `LaunchUnary()`、`LaunchBackward()` | `src/backend/common/cuda_unary.cuh` | 一元算子的 CUDA 启动参数和 stride 准备 |
 
 视图的形状推导、参数检查和 Node 状态保存仍由对应操作完成。CPU 遍历回调负责元素计算，偏移单位为元素；连续输入的 rsqrt 快路径直接循环。CUDA 启动函数使用编译期 Kernel 参数，共用线程块和布局参数准备。
 
@@ -58,7 +58,7 @@ CPU 和 CUDA 逐元素运算支持不同 stride 的非连续输入；CUDA 输出
 
 ## 反向传播
 
-前向计算完成后，如果建图开关开启且 dtype 支持反向，算子创建一个 Node 并挂到输出上，与输入的 `requires_grad` 无关。Node 和算子入口放在一起：Sigmoid、SiLU 在 `activation/activation.cpp`，Softmax 在 `activation/softmax.cpp`。推理时用守卫关闭建图。
+前向计算完成后，当建图开启、输出 dtype 可求导，且至少一个输入要求梯度或已有 grad_node 时，算子创建 Node 并挂到输出。Node 和算子入口放在一起：Sigmoid、SiLU 在 `activation/activation.cpp`，Softmax 在 `activation/softmax.cpp`。推理时用守卫关闭建图。
 
 | 算子 | Node | 输入梯度 |
 | --- | --- | --- |
@@ -106,7 +106,7 @@ CUDA 启动函数按 dtype 分发 kernel。输入指针指向各视图的首元�
 对外的 `add(const Tensor&, const Tensor&)` 保持普通函数，Tensor 的 dtype 在运行时决定。CPU 入口也使用普通函数，由它在 CPU 文件内选择模板实例：
 
 ```cpp
-// kernels.h：内部后端入口。
+// src/backend/cpu/elementwise.cpp：CPU 侧的内部计算函数。
 void AddCPU(const void* a, const void* b, void* out, Dtype dtype,
             ShapeView shape, StrideView a_stride,
             StrideView b_stride, StrideView out_stride);
@@ -139,10 +139,10 @@ FP16/BF16 使用 16 位编码，不能直接将编码作为整数参与浮点运
 - `mean()` 支持全元素和指定维度归约。前后向都通过 `KernelTable` 分发；后端前向复用 `sum()` 和乘法，反向缩放上游梯度后广播，不物化输入大小的梯度缓冲区。
 - `max()`、`min()` 支持 CPU/CUDA 的全元素和指定维度归约，沿用负维度和 `keepdim`。支持非连续输入，只返回极值，保留输入 dtype 和 device；浮点输入的并列极值平分上游梯度。归约组含 NaN 时返回 NaN，反向只在该组的 NaN 之间平分梯度。
 - 二维 `matmul()` 的 CPU/CUDA 前向支持 8 种 dtype。浮点反向通过 `KernelTable` 分发，后端复用 `matmul_out` 计算 `dA = G @ Bᵀ` 和 `dB = Aᵀ @ G`。
-- FP16/BF16 RMSNorm 在 CPU 上用 `to(Dtype::kFloat32)` 和 Tensor 操作，在 CUDA 上用专用 kernel。两条路径都在 FP32 中计算，最后才写回低精度输出和梯度。SiLU 前向用 double 处理 `x < -80` 的负尾，反向使用 FP32。[精度排查](../../note/code/算子精度问题.md)
+- FP16/BF16 RMSNorm 在 CPU 上按行遍历，在 CUDA 上使用专用 kernel。两条路径都在 FP32 中计算，最后才写回低精度输出和梯度。SiLU 前向用 double 处理 `x < -80` 的负尾，反向对 FP32 输入使用 double 中间量，FP16/BF16 使用 FP32 中间量。[精度排查](../../note/code/算子精度问题.md)
 - 词嵌入、RoPE、因果注意力和交叉熵均接入 CPU/CUDA 前向及反向。[GPT 示例](../../examples/nanogpt/README.md)
 - 交叉熵在 [CPU](../backend/cpu/cross_entropy.cpp) 和 [CUDA](../backend/cuda/cross_entropy.cu) 各有一个前后向实现文件。CPU 反向复用后端 Softmax；调用层不区分设备，统一查表。
-- CPU 因果注意力用 `narrow` 按头和可见前缀取视图，前向复用 `matmul` 和 `softmax`，反向用 Tensor 运算累加 K/V 梯度；CUDA 使用专用 kernel。
+- CPU 因果注意力按头、查询位置和可见前缀遍历，计算缩放点积、Softmax 和 V 的加权和；反向按输入位置累加梯度。CUDA 使用专用 kernel。
 
 ## 待办
 

@@ -8,10 +8,10 @@
 
 | 位置 | 内容 |
 | --- | --- |
-| `include/mini_infer/tensor/` | `tensor.h`、`scalar.h`、`dtype.h` |
+| `include/mini_infer/tensor/` | Tensor、设备、dtype、标量、布局视图、Allocator/DataPtr 和 Storage 的公开声明 |
 | `src/tensor/` | 构造、元数据、校验和打印 |
 | `src/ops/` | `layout/` 管视图，`copy/` 管复制和迁移，`fill/` 管填充和清零 |
-| `src/memory/` | CPU/CUDA 内存分配、主机与设备之间复制 |
+| `src/runtime/` | CPU/CUDA 内存分配、主机与设备之间复制 |
 
 Tensor 拷贝共享同一个 `TensorImpl`；视图创建新 `TensorImpl`，但共享 `Storage` 和写入版本。
 
@@ -117,7 +117,7 @@ Autograd 的数据结构、反向节点和引擎见 [autograd/README.md](../auto
 
 | 成员 / 方法 | 作用 | 要点 |
 | --- | --- | --- |
-| `autograd_meta` | 自动微分状态 | `std::shared_ptr<AutogradMetadata>`；拷贝共享，视图新建 |
+| `autograd_meta` | 自动微分状态 | `std::shared_ptr<AutogradMetadata>`；同一实现上的拷贝共享，视图独立、按需分配 |
 | `requires_grad()` / `requires_grad_(bool)` | 查询和设置 | 控制是否保存梯度；RunBackward 仅接受 Float32/Float16/BFloat16 |
 | `has_grad()` / `grad()` | 查询梯度 | `meta->grad` 是否有值；无梯度返回默认空 Tensor |
 | `zero_grad()` | 清零当前 Tensor 的梯度 | 保留梯度存储和 has_grad 状态；无梯度时不操作，不改变计算图或参数数据 |

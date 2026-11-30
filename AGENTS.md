@@ -59,7 +59,7 @@
 - `Tensor` 共享持有 `TensorImpl`；视图有独立布局，与原 Tensor 共享 Storage。Storage 管分配地址和容量，`data_ptr()` 从基地址和元素偏移计算。shape/stride 是最多 8 维的借用只读视图；`clone()` 深拷贝。CUDA kernel 按值接收布局。
 - `to(Device)` 同设备共享存储，跨设备分配并复制。`copy_()` 写入同设备的现有存储。非连续输入的 `reshape()` 先复制成连续布局。[Tensor 设计](src/tensor/README.md)
 - `TensorImpl` 按需创建 `AutogradMetadata`，保存 `requires_grad`、`grad_node` 和 `grad`。Tensor 拷贝共享同一个实现；视图及 `detach()` 有独立梯度元数据，但共享写入版本。
-- `NogradNode` 控制建图，`requires_grad` 控制是否保存梯度。反向引擎用 DFS 排序，再逆序执行，临时梯度按节点指针汇总。[Autograd 设计](src/autograd/README.md)
+- `NoGradGuard`（别名 `NogradNode`）关闭当前线程的建图。浮点算子在开启建图且至少一个输入要求梯度或已有上游节点时记录反向节点；`requires_grad` 控制该 Tensor 的梯度保存。反向引擎用 DFS 排序，再逆序执行，临时梯度按节点指针汇总。[Autograd 设计](src/autograd/README.md)
 
 ### GPT
 
@@ -70,7 +70,7 @@
 - 待验证的改动可先开 Draft PR。开 PR 或推送新提交时，GitHub Actions 按 lint 和编译、覆盖率、Release 正确性测试的顺序执行。Codex GitHub App 的审查独立运行。
 - 在 [Codex 的 Code Review 设置](https://chatgpt.com/settings/code-review)中，为 `szfmsmdx/mini-infer` 选择 `All PRs` 和 `On every push`，让后续 push 自动触发重审。
 - 合入前核对 PR 最新提交（head SHA）：`C++ correctness` 已通过，Codex 已完成对同一提交的审查。自动审查未触发时，在 PR 评论 `@codex review` 补审。由用户决定是否合并。
-- CI 通过后，Actions 将对应提交的 Draft PR 转为 Ready for review，由用户审核和合并。合入 `main` 后仍跑 CI。覆盖率口径和人工特批见 [CI 说明](ci/README.md)。
+- CI 通过后，`pr-ready.yml` 在运行记录关联到唯一匹配的 open Draft PR 且 head SHA 一致时转为 Ready for review。未匹配时保留 Draft，由用户审核和决定合并。合入 `main` 后仍跑 CI。覆盖率口径和人工特批见 [CI 说明](ci/README.md)。
 
 ## Code Review Rules
 
