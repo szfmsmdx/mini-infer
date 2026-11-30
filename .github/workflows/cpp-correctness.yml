@@ -75,20 +75,8 @@ jobs:
             build/cov/coverage.txt
           if-no-files-found: error
 
-  coverage-waiver:
-    needs: coverage
-    if: github.event_name == 'pull_request' && needs.coverage.outputs.waiver == 'true'
-    environment: coverage-exception
-    runs-on: ubuntu-24.04
-    steps:
-      - run: echo "Coverage exception approved for $HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
-
   correctness:
-    needs: [coverage, coverage-waiver]
-    if: >-
-      !cancelled() && needs.coverage.result == 'success' && (
-      (needs.coverage.outputs.waiver == 'false' && needs.coverage-waiver.result == 'skipped') ||
-      (needs.coverage.outputs.waiver == 'true' && needs.coverage-waiver.result == 'success'))
+    needs: coverage
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -120,9 +108,17 @@ jobs:
             build/ci/tests/*/report.json
           if-no-files-found: ignore
 
+  coverage-waiver:
+    needs: [coverage, correctness]
+    if: github.event_name == 'pull_request' && needs.coverage.outputs.waiver == 'true'
+    environment: coverage-exception
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Coverage exception approved for $HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
+
   # main already requires this exact GitHub Actions check. A skipped job alone would count as green.
   cpp-correctness:
-    needs: [lint, coverage, correctness]
+    needs: [lint, coverage, correctness, coverage-waiver]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -130,4 +126,11 @@ jobs:
           LINT: ${{ needs.lint.result }}
           COVERAGE: ${{ needs.coverage.result }}
           TESTS: ${{ needs.correctness.result }}
-        run: test "$LINT/$COVERAGE/$TESTS" = success/success/success
+          WAIVER_REQUIRED: ${{ needs.coverage.outputs.waiver }}
+          WAIVER_RESULT: ${{ needs.coverage-waiver.result }}
+        run: |
+          test "$LINT/$COVERAGE/$TESTS" = success/success/success
+          case "$WAIVER_REQUIRED/$WAIVER_RESULT" in
+            false/skipped|true/success) exit 0 ;;
+            *) exit 1 ;;
+          esac
