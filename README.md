@@ -9,7 +9,7 @@ mini_infer/
 ├── include/mini_infer/  # Tensor、dtype、Scalar、Autograd、算子和网络模块的公开头文件
 ├── src/
 │   ├── tensor/          # Tensor 存储所有权、元数据与内部校验
-│   ├── ops/             # 按算子类别组织入口、反向节点与 CPU/CUDA 实现
+│   ├── ops/             # 按类别组织算子入口、参数校验与反向节点
 │   ├── modules/         # Module 和持有权重的组件：Linear、RMSNorm、Embedding
 │   ├── init/            # 参数初始化所用的随机采样
 │   ├── config/          # 模型配置识别与校验
@@ -19,8 +19,8 @@ mini_infer/
 │   ├── tokenizer/       # 字节 tokenizer 和 BPE
 │   ├── optim/           # SGD、Adam 的参数更新与优化器状态
 │   ├── autograd/        # 建图开关与反向引擎
-│   ├── memory/          # CPU/CUDA 内存分配、主机与设备之间复制
-│   ├── cuda/            # CUDA 错误检查宏
+│   ├── backend/         # KernelTable 分发、CPU/CUDA 计算实现
+│   ├── runtime/         # 分配器、显存池、复制和设备同步
 │   └── utils/           # 日志
 ├── tests/               # CPU/CUDA 正确性测试与独立 benchmark
 ├── examples/nanogpt/    # BPE GPT 的训练、续写和语料准备
@@ -53,13 +53,13 @@ BPE GPT 的语料准备、CUDA 训练和 checkpoint 加载命令见 [训练和�
 | 已实现 | 内容 |
 | --- | --- |
 | Tensor | 共享存储、stride 视图、复制、设备迁移和常用视图的反向 |
-| 算子 | 逐元素、广播、`sum`、`mean`、矩阵乘、RMSNorm、词嵌入、RoPE、因果注意力和交叉熵 |
+| 算子 | 逐元素、Softmax、广播、`sum`、`mean`、矩阵乘、RMSNorm、词嵌入、RoPE、因果注意力和交叉熵 |
 | 训练 | Autograd、SGD、Adam、Tiny Shakespeare 上的小型 GPT 训练 |
-| 生成 | 按架构恢复模型和 BPE tokenizer，加载权重后续写 |
+| 生成 | 从 checkpoint 恢复模型和 tokenizer，每步对最近的上下文做完整前向并采样 |
 | Tokenizer | GPT 训练与续写使用 BPE |
+
+增量推理的讨论记录在 [Issue #17](https://github.com/szfmsmdx/mini-infer/issues/17)。后续推理框架的范围待讨论。
 
 ### 待办
 
-- [ ] 补独立的 Softmax 等基础算子。
-- [ ] 推理区分 prefill 和 decode，加入 KV Cache，再实现请求调度和 continuous batching。
 - [ ] 测量延迟、吞吐和显存占用，再按结果做算子融合、量化和并行。

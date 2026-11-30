@@ -14,7 +14,7 @@ GitHub 在 PR 打开或更新时运行 `C++ correctness`。分支保护沿用已
 
 GitHub 托管的 Ubuntu runner 无 GPU。生产 `.cu/.cuh` 的新增、修改、删除或改名均需特批。混合 C++ 文件按变更前后两份源码检查：在受 `ENABLE_CUDA`、`__CUDACC__` 或 `__CUDA_ARCH__` 控制的条件组中改动代码或指令，也需特批（区分 `#ifdef`/`#ifndef` 的 CPU 与 CUDA 分支，复合 CUDA 条件保守处理，忽略空行与纯注释）。缺少 CPU 测量的改动生产文件仍需特批。请在相关 PR 附上 GPU 验证结果。基础设施错误、覆盖率采集测试失败、空报告直接阻断流程。
 
-**特批按钮。** 低于门槛时，打开 PR → Checks → 当前 Actions run → **Review deployments**，选 `coverage-exception` 并批准或拒绝。[GitHub 审批说明](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/review-deployments)。环境的唯一 required reviewer 是仓库所有者，允许审自己的 PR，禁用管理员直接跳过。批准仅对当前运行生效，之后仍须通过完整正确性测试。
+**特批按钮。** 触发覆盖率特批时（数值低于门槛、含 CUDA 改动、缺少 CPU 测量或纯文档 PR），打开 PR → Checks → 当前 Actions run → **Review deployments**，选 `coverage-exception` 并批准或拒绝。[GitHub 审批说明](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/review-deployments)。环境的唯一 required reviewer 是仓库所有者，允许审自己的 PR，禁用管理员直接跳过。批准仅对当前运行生效，之后仍须通过完整正确性测试。
 
 **合入后回归。** `main` 的 push 仍计算并公布覆盖率，采集成功后直接运行 Release 测试。人工覆盖率审批仅作用于 PR。
 

@@ -45,28 +45,28 @@ storage_offset + Σ((shape[i] − 1) × stride[i]) < Storage::nbytes() / element
 ```text
 Tensor ─(shared_ptr)─→ TensorImpl
                            ├─ storage_offset / dtype / shape[8] / stride[8]
-                           ├─ version_       (shared_ptr<uint64_t>，视图/detach 共享)
-                           ├─ autograd_meta_ (shared_ptr<AutogradMetadata>，按需懒创建)
-                           └─ storage_       (shared_ptr<Storage>) ──→ DataPtr (基地址 + 设备 + deleter)
+                           ├─ version       (shared_ptr<uint64_t>，视图/detach 共享)
+                           ├─ autograd_meta (shared_ptr<AutogradMetadata>，按需懒创建)
+                           └─ storage        (shared_ptr<Storage>) ──→ DataPtr (基地址 + 设备 + deleter)
 ```
 
 | 操作 | Storage 去向 | 元数据与版本 |
 | --- | --- | --- |
-| 拷贝构造 / 赋值 `b = a` | 共享同一个 `TensorImpl` | 共享 `autograd_meta_` 与 `version_` |
-| 视图（`[]`/`narrow`/`transpose`/`permute`/`broadcast`/`squeeze`/`unsqueeze`） | 新 `TensorImpl`，共享 `Storage` | 独立 `autograd_meta_`，共享 `version_` |
-| `detach()` | 新 `TensorImpl`，共享 `Storage` | 空 `autograd_meta_`，共享 `version_` |
-| `clone()` / 跨设备 `to(device)` / `to(dtype)` / 非连续 `reshape()` | 分配独立 `Storage` | 独立 `autograd_meta_` 与新 `version_` |
+| 拷贝构造 / 赋值 `b = a` | 共享同一个 `TensorImpl` | 共享 `autograd_meta` 与 `version` |
+| 视图（`[]`/`narrow`/`transpose`/`permute`/`broadcast`/`squeeze`/`unsqueeze`） | 新 `TensorImpl`，共享 `Storage` | 独立 `autograd_meta`，共享 `version` |
+| `detach()` | 新 `TensorImpl`，共享 `Storage` | 空 `autograd_meta`，共享 `version` |
+| `clone()` / 跨设备 `to(device)` / 转换到不同 dtype / 非连续 `reshape()` | 分配独立 `Storage` | 独立 `autograd_meta` 与新 `version` |
 
 ### 3. 显存管理与分配策略：`Allocator` 与显存池
 
-Tensor 通过 `runtime::GetAllocator(device)` 申请 `Storage`。在 CUDA 推理和训练中，每次构造临时 Tensor 都直接调用 `cudaMalloc` / `cudaFree` 会触发设备同步并降低吞吐。
+Tensor 通过 `GetAllocator(device)` 申请 `Storage`。CUDA 临时 Tensor 频繁分配与释放，缓存池通过复用已归还的块减少 `cudaMalloc` / `cudaFree` 调用。
 
 因此将分配策略收口到 `src/runtime/`：
 
 - **统一接口**：`Allocator::allocate(std::size_t nbytes) -> DataPtr` 位于 `include/mini_infer/tensor/allocator.h`。
 - **CPU 分配器**：包装 `std::malloc` / `std::free`。
-- **CUDA 分配器与显存池（`CUDACachingAllocator`）**：默认启用按大小分桶的显存块缓存池（256 字节对齐、向上取整到分桶粒度），`DataPtr` 的 deleter 将释放的内存归还给缓存池而非立即 `cudaFree`；显存不足或程序退出时支持 `empty_cache()` 统一回收。
-- **`Tensor` 和 `Storage` 不持有 `cudaStream_t`**：流与临时 workspace 统一归 `runtime::DeviceContext` 管理；`Tensor` 只描述数据位置和设备类型。
+- **CUDA 分配器与显存池（`CUDAAllocator` 与 `CUDAPool`）**：默认启用按大小分桶的显存块缓存池（256 字节对齐、向上取整到分桶粒度），`DataPtr` 的 deleter 将释放的内存归还给缓存池而非立即 `cudaFree`；归还时在默认流上记录事件，事件完成后该块才可复用。`EmptyCUDACache()` 回收缓存块。当前显存池用于当前设备的默认流。
+- **`Tensor` 和 `Storage` 不持有 `cudaStream_t`**：`DeviceContext` 提供默认流和同步接口；`Tensor` 只描述数据位置和设备类型。
 
 ### 4. 形状怎样交给 GPU？
 
@@ -79,7 +79,7 @@ kernel 运行在设备上，无法读取主机上的 `TensorImpl`。当前沿用
 
 如果前向节点保存了输入（或复用输出）的引用，而用户在反向前通过任意共享别名执行了 `fill_()`、`zero_()`、`copy_()`，反向读取到的数据就会失真。
 
-- **写前递增**：所有原地写入操作在校验完成后递增 `version_`。
+- **写前递增**：所有原地写入操作在校验完成后递增 `version`。
 - **统一封装 `SavedTensor`**：替代旧版在各个 `AutogradNode` 里手写 `uint64_t versions[]` 和 `CheckVersion` 的脆弱做法。
 
 ```cpp
@@ -87,16 +87,13 @@ kernel 运行在设备上，无法读取主机上的 `TensorImpl`。当前沿用
 class SavedTensor {
 public:
     SavedTensor() = default;
-    explicit SavedTensor(const Tensor& tensor, bool is_output = false)
-        : tensor_(is_output ? tensor.detach() : tensor),
-          saved_version_(tensor.version()) {}
-
+    explicit SavedTensor(const Tensor& tensor, bool is_output = false);
     Tensor unpack(const char* debug_name = "SavedTensor") const;
 };
 ```
 
 - 保存输出（如 `ExpNode`、`SigmoidNode`、`SoftmaxNode`、`ExtremaNode`）时传入 `is_output = true`，自动执行 `detach()` 切断循环引用并保留版本追踪。
-- 反向 `unpack()` 自动比对 `tensor_.version() != saved_version_`，不一致时抛出 `std::logic_error`（包含 `"modified after forward"` 提示）。
+- 反向 `unpack()` 比对保存的版本与当前 `tensor_->version()`，不一致时抛出 `std::logic_error`（包含 `"modified after forward"` 提示）。
 
 ## 二、Tensor 与算子、后端、Autograd 的边界
 
@@ -116,11 +113,11 @@ L3 算子门面 (src/ops/)
 
 | 层次 | 职责 | 禁止跨越的边界 |
 | --- | --- | --- |
-| `src/tensor/` | `Tensor` 构造、布局查询、元数据与 `autograd_meta_` 槽位 | 不含 CUDA 语法，不直接写算子计算逻辑 |
+| `src/tensor/` | `Tensor` 构造、布局查询、元数据与 `autograd_meta` 槽位 | 不含 CUDA 语法，不直接写算子计算逻辑 |
 | `src/runtime/` | `Allocator`、CUDA 显存池、`DeviceContext`、`CopyBytes`、`CUDA_CHECK` | 不认识算子与 `AutogradNode` |
 | `src/ops/` | 对外/对内算子入口、`*_out` 与 `AutogradNode` 定义 | **严禁出现 `#ifdef ENABLE_CUDA` 或直接写 CPU/CUDA 计算细节** |
-| `src/backend/` | `KernelTable` 分发及 `cpu/`、`cuda/` 纯计算内核（含前向与反向） | **严禁引用 `autograd.h` 或创建 `AutogradNode`** |
-| `src/autograd/` | `GradMode` / `NoGradGuard`、`SavedTensor`、DFS 拓扑反向引擎 | 不感知硬件设备类型 |
+| `src/backend/` | `KernelTable` 分发及 `cpu/`、`cuda/` 纯计算内核（含前向与反向） | 后端完成数值计算，反向节点在算子入口创建 |
+| `src/autograd/` | `NoGradGuard`、`SavedTensor`、DFS 拓扑反向引擎 | 不感知硬件设备类型 |
 
 ## 三、头文件与内部模块结构
 
@@ -135,14 +132,15 @@ include/mini_infer/
 │   ├── layout_view.h     # kMaxDim、ShapeView、StrideView
 │   └── tensor.h          # Tensor 公开句柄
 ├── runtime/
-│   └── memory_pool.h     # 显存池统计与缓存清理接口
+│   ├── memory_pool.h     # 显存池统计与缓存清理接口
+│   └── synchronize.h     # 同步框架默认流
 └── autograd.h            # AutogradMetadata、SavedTensor、AutogradNode、NoGradGuard、RunBackward
 
 src/
 ├── tensor/               # tensor_impl.h, tensor.cpp, check.h/.cpp, print.h/.cpp
 ├── runtime/              # memory.h/.cpp, device_context.h/.cpp, cuda_check.h
-├── autograd/             # autograd.cpp
-├── ops/                  # layout.cpp, tensor_ops.cpp, elementwise.cpp ... (纯 C++)
+├── autograd/             # autograd.cpp, tensor_autograd.cpp
+├── ops/                  # layout/、copy/、fill/、elementwise/ 等算子入口
 └── backend/              # dispatch.h/.cpp + common/ + cpu/ + cuda/
 ```
 

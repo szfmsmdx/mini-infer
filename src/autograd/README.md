@@ -1,11 +1,11 @@
 # autograd 设计
 
-支持训练的算子在前向时挂上反向节点，`loss.backward()` 沿计算图传递梯度。`NogradNode` 关闭建图，`requires_grad` 决定是否保存该 Tensor 的梯度。
+满足建图条件的算子在前向时挂上反向节点，`loss.backward()` 沿计算图传递梯度。`NogradNode` 关闭建图，`requires_grad` 决定是否保存该 Tensor 的梯度。
 
 ## 对象关系
 
 ```text
-Tensor ──持有──→ AutogradMetadata
+Tensor → TensorImpl → AutogradMetadata（按需分配）
                     ├─ bool requires_grad
                     ├─ std::optional<Tensor> grad
                     └─ grad_node ──→ AutogradNode
@@ -14,7 +14,7 @@ Tensor ──持有──→ AutogradMetadata
 ```
 
 - `AutogradMetadata` 保存一个 Tensor 的全部自动微分状态。
-- `Tensor` 用 `std::shared_ptr<AutogradMetadata>` 持有它；Tensor 拷贝共享同一个 meta，视图创建新的 meta。
+- `TensorImpl` 通过 `std::shared_ptr<AutogradMetadata>` 按需持有它。拷贝共享实现；视图有独立实现和梯度状态。
 - `meta.grad_node` 指向**产生这个 Tensor 的 Node**；叶子张量的 `grad_node` 为空。
 - Node 用 `inputs` 连接前向输入。`ExpNode` 还保存 `y.detach()` 和输出版本号：它共享输出数据，但不持有指回节点的 meta。
 - 每个输入 Tensor 又有自己的 meta 和 `grad_node`，图按这个方向串联。
@@ -54,7 +54,7 @@ public:
 ```
 
 - `grad` 用 `std::optional<Tensor>`：默认不构造 Tensor，避免“Tensor 构造 meta、meta 再构造 Tensor”的递归；`has_value()` 直接表示梯度是否存在。
-- 普通构造创建空 meta。拷贝共享它，因此先拷贝再调用 `requires_grad_` 也会更新同一份状态。视图各自创建 meta。
+- 普通构造时元数据指针为空。拷贝共享同一个实现，因此先拷贝再调用 `requires_grad_` 也会更新同一份状态。
 - 引擎遍历时临时持有输出 Tensor 句柄，并从本次反向的临时梯度表读取输出梯度。
 
 ## Tensor 接口
@@ -67,7 +67,7 @@ Tensor grad() const;                  // 无梯度返回默认空 Tensor
 void zero_grad();                     // 已有梯度清零，保留存储和 has_grad 状态
 void backward();                      // 单元素入口，默认上游梯度为 1
 void backward(const Tensor& gradient); // 指定上游梯度，须同 shape/dtype/device
-Tensor detach() const;                // 共享存储，使用新的空 meta
+Tensor detach() const;                // 共享存储，使用独立的梯度状态
 
 // 框架内部
 std::shared_ptr<AutogradNode> grad_node() const;   // meta ? meta->grad_node : nullptr
@@ -81,17 +81,14 @@ void accumulate_grad(const Tensor& grad);
 
 ## 前向建图
 
-以 add 为例：
+以 add 的建图片段为例：
 
 ```cpp
-Tensor add(const Tensor& a, const Tensor& b) {
-    // 现有检查、计算 ...
-    if (EnableGrad() && /* 本次运算支持反向的浮点 dtype */) {
-        auto node = std::make_shared<AddNode>();
-        node->inputs = {a, b};
-        out.set_grad_node(std::move(node));
-    }
-    return out;
+// lhs、rhs 已对齐广播形状，out 是 add_out 填好的结果。
+if (ShouldRecordGrad({&lhs, &rhs}, out.dtype())) {
+    auto node = std::make_shared<AddNode>();
+    node->record_inputs({lhs, rhs});
+    out.set_grad_node(std::move(node));
 }
 
 class AddNode : public AutogradNode {
@@ -100,7 +97,7 @@ public:
 };
 ```
 
-启用建图时，支持反向的浮点运算创建节点。输入的 `requires_grad` 控制梯度保存。整数运算直接返回计算结果。推理时用 `NogradNode` 关闭建图，`EnableGrad()` 可查询当前状态。
+`ShouldRecordGrad` 要求建图已开启、输出 dtype 可求导，且至少一个输入要求保存梯度或已有上游节点。引擎按 `record_inputs` 记录的掩码跳过无需梯度的输入。整数运算直接返回计算结果。推理时用 `NogradNode` 关闭建图，`EnableGrad()` 可查询当前状态。
 
 ## 反向引擎
 
@@ -115,7 +112,7 @@ RunBackward(root, gradient)
      output_grad = 临时梯度表中该节点的梯度
      输出 Tensor 的 requires_grad 为 true 时，先累加到持久 grad（此刻梯度已收齐）
      input_grads = node->backward(output_grad)
-     逐个输入：有 grad_node 的累加到临时表；叶子若 requires_grad 则直接累加到持久 grad
+     跳过 needs_input_grad(i) 为 false 的输入；其余有上游节点的累加到临时表，要求保留梯度的叶子累加到持久 grad
 ```
 
 每次 `backward()` 新建临时梯度表。多次反向会累加保存在 Tensor 上的梯度。用 `zero_grad()` 清零已有梯度，再开始下一轮训练。
@@ -138,7 +135,7 @@ Tensor 通过共享的 `version_` 记录存储修改次数。拷贝、共享视�
 
 `fill_`（普通数值和标量 Tensor）、`zero_`、`copy_` 在校验完成并开始写入前调用 `update_version()`，`NogradNode` 下也更新。空操作、同位置的 `copy_` 和校验失败都保持原版本。开始写入后若失败，保留已递增的版本。`zero_grad()` 更新梯度存储的版本。
 
-`MulNode`、`DivNode` 在前向保存两个输入的版本，反向读取输入数值前通过 `CheckVersion` 检查，不一致时抛 `std::logic_error`。输入是否请求保存梯度不影响检查；`add/sub/neg` 及当前视图、归约反向不读取原输入数值，不检查数据版本。
+`MulNode`、`DivNode` 在前向保存两个输入的版本，反向读取输入数值前通过 `SavedTensor::unpack()` 检查，不一致时抛 `std::logic_error`。输入是否请求保存梯度不影响检查；`add/sub/neg` 及只依赖布局的视图反向无需读取原输入数值。max/min 的反向还需根据输入定位极值。
 
 通过 `data_ptr()` 或自定义 kernel 写内存前，调用方须调用 `update_version()`。反向读取保存的 Tensor 数值时，节点应保存并检查对应的版本。
 
@@ -148,6 +145,6 @@ Tensor 通过共享的 `version_` 记录存储修改次数。拷贝、共享视�
 - 支持 Float32、Float16、BFloat16 梯度；`RunBackward` 拒绝整数 dtype，`requires_grad_` 本身不限制 dtype。
 - `operator[]`、`reshape()`、`narrow()`、`transpose()`、`permute()`、`clone()` 和跨设备 `to()` 接入反向节点。
 - `zero_` / `fill_` / `copy_` 不建图；优化器更新需在 `NogradNode` 下进行。
-- `detach()` 共享存储但使用新的空 meta，其梯度不会回传到原 Tensor。
+- `detach()` 共享存储但使用独立的梯度状态，其梯度不会回传到原 Tensor。
 
 [Autograd 测试](../../tests/README.md#测试覆盖)
