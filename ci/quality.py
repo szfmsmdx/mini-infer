@@ -19,10 +19,6 @@ def git(*args):
     return subprocess.check_output(["git", "--literal-pathspecs", *args]).decode("utf-8")
 
 
-def documents_only(names):
-    return bool(names) and all(Path(name).suffix.lower() in {".md", ".rst", ".drawio"} for name in names)
-
-
 def cuda_lines(source):
     """Track CUDA guards on each revision, including the directives themselves."""
     if not CUDA_MACRO.search(source):
@@ -65,12 +61,11 @@ def cuda_lines(source):
 def changes(base):
     base = git("merge-base", base, "HEAD").strip()
     entries = iter(git("diff", "--name-status", "--find-renames", "-z", base, "HEAD").split("\0")[:-1])
-    names, changed, cuda = set(), {}, set()
+    changed, cuda = {}, set()
     for status in entries:
         old = new = next(entries)
         if status.startswith("R"):
             new = next(entries)
-        names.update((old, new))
         for name in (old, new):
             path = Path(name)
             if path.parts[0] in PRODUCT and path.suffix in {".cu", ".cuh"}:
@@ -98,7 +93,7 @@ def changes(base):
                 lines = cuda_lines(git("show", blob))
                 if any(first <= number <= last for number in lines for first, last in ranges):
                     cuda.add(name)
-    return names, changed, cuda
+    return changed, cuda
 
 
 def lint(changed, build):
@@ -172,18 +167,18 @@ def main():
     parser.add_argument("base")
     parser.add_argument("input", type=Path)
     args = parser.parse_args()
-    names, changed, cuda = changes(args.base)
+    changed, cuda = changes(args.base)
     if args.command == "lint":
         lint(changed, args.input)
         return
     hits, total, ph, pn, missing, waiver = assess(coverage_lines(args.input), changed, cuda)
-    docs_waiver = os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and documents_only(names)
+    is_pr = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
     summary = (f"### CPU line coverage\n\n| Scope | Hits | Minimum |\n|---|---:|---:|\n"
                f"| Production | {ratio(hits, total)} | 60% |\n| PR additions | {ratio(ph, pn)} | 70% |\n")
     if missing:
         summary += "\nCUDA-dependent changes or production files without CPU measurement: " + ", ".join(f"`{p}`" for p in missing) + "\n"
-    if docs_waiver:
-        summary += "\nDocumentation-only PR: the owner can approve the N/A patch measurement in Review deployments.\n"
+    if is_pr and pn == 0:
+        summary += "\nPR additions have no measured executable lines. Coverage exception approval is required.\n"
         waiver = True
     print(summary)
     if "GITHUB_STEP_SUMMARY" in os.environ:
@@ -191,7 +186,7 @@ def main():
             stream.write(summary)
     if "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
-            print("waiver=" + str(waiver and os.environ.get("GITHUB_EVENT_NAME") == "pull_request").lower(), file=stream)
+            print("waiver=" + str(waiver and is_pr).lower(), file=stream)
     elif waiver:
         raise SystemExit(1)
 

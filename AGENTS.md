@@ -67,7 +67,7 @@
 
 ## PR 的 CI 与审查
 
-- 待验证的改动可先开 Draft PR。开 PR 或推送新提交时，GitHub Actions 按 lint 和编译、覆盖率、Release 正确性测试的顺序执行。Codex GitHub App 的审查独立运行。
+- 待验证的改动可先开 Draft PR。开 PR 或推送新提交时，GitHub Actions 依次执行 lint 和编译、覆盖率采集、Release 正确性测试。需要覆盖率特批的 PR 在正确性测试通过后进入审批。Codex GitHub App 的审查独立运行。
 - 在 [Codex 的 Code Review 设置](https://chatgpt.com/settings/code-review)中，为 `szfmsmdx/mini-infer` 选择 `All PRs` 和 `On every push`，让后续 push 自动触发重审。
 - 合入前核对 PR 最新提交（head SHA）：`C++ correctness` 已通过，Codex 已完成对同一提交的审查。自动审查未触发时，在 PR 评论 `@codex review` 补审。由用户决定是否合并。
 - CI 通过后，`pr-ready.yml` 在运行记录关联到唯一匹配的 open Draft PR 且 head SHA 一致时转为 Ready for review。未匹配时保留 Draft，由用户审核和决定合并。合入 `main` 后仍跑 CI。覆盖率口径和人工特批见 [CI 说明](ci/README.md)。

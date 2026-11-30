@@ -18,10 +18,7 @@ class CoveragePolicy(unittest.TestCase):
         lines[7], lines[15], lines[16] = False, True, True  # 60% overall, 60% patch
         self.assertTrue(quality.assess({"src/a.cpp": lines}, changed)[-1])
 
-    def test_docs_and_unmeasured_sources(self):
-        self.assertTrue(quality.documents_only(["README.md", "note/design.drawio"]))
-        self.assertFalse(quality.documents_only(["README.md", "src/module.cpp"]))
-        self.assertFalse(quality.documents_only([]))
+    def test_unmeasured_sources(self):
         files = {"src/a.cpp": {5: True}}
         self.assertEqual(quality.assess(files, {}), (1, 1, 0, 0, [], False))
         for name in ("src/unused.cpp", "include/new.h", "src/backend/cuda/kernel.cu"):
@@ -72,10 +69,10 @@ class GitChanges(unittest.TestCase):
         self.commit()
         new = old.rename("src/renamed.cpp")
         self.commit()
-        self.assertEqual(quality.changes("HEAD~1"), ({"src/a b.cpp", "src/renamed.cpp"}, {}, set()))
+        self.assertEqual(quality.changes("HEAD~1"), ({}, set()))
         new.write_text(new.read_text().replace("variable_4", "replacement"))
         self.commit()
-        self.assertEqual(quality.changes("HEAD~2")[1], {"src/renamed.cpp": [[5, 5]]})
+        self.assertEqual(quality.changes("HEAD~2")[0], {"src/renamed.cpp": [[5, 5]]})
 
     def test_cuda_deletions_and_hidden_lines_in_measured_file(self):
         kernel, header, mixed = map(Path, ("src/kernel.cu", "src/helper.cuh", "src/runtime.cpp"))
@@ -88,16 +85,38 @@ class GitChanges(unittest.TestCase):
         header.unlink()
         mixed.write_text(src.replace("old_gpu", "new_gpu"))
         self.commit()
-        _, changed, cuda = quality.changes("HEAD~1")
+        changed, cuda = quality.changes("HEAD~1")
         self.assertEqual(changed, {"src/runtime.cpp": [[3, 3]]})
         self.assertEqual(cuda, {"src/kernel.cu", "src/helper.cuh", "src/runtime.cpp"})
         self.assertTrue(quality.assess({"src/runtime.cpp": {6: True}}, changed, cuda)[-1])
         mixed.write_text(mixed.read_text().replace("new_gpu();\n", ""))
         self.commit()
-        self.assertEqual(quality.changes("HEAD~1")[1:], ({}, {"src/runtime.cpp"}))
+        self.assertEqual(quality.changes("HEAD~1"), ({}, {"src/runtime.cpp"}))
         mixed.write_text(mixed.read_text().replace("#if OTHER", "// note\n#if OTHER").replace("cpu();", "cpu2();"))
         self.commit()
-        self.assertFalse(quality.changes("HEAD~1")[2])
+        self.assertFalse(quality.changes("HEAD~1")[1])
+
+    def test_na_patch_requires_approval_for_prs(self):
+        Path("src/a.cpp").write_text("void f() {}\n")
+        self.commit()
+        report, output, summary = map(Path, (".git/report.xml", ".git/out", ".git/summary"))
+        report.write_text('<coverage><class filename="src/a.cpp"><lines>'
+                          '<line number="1" hits="1"/></lines></class></coverage>')
+        for filename in ("README.md", ".github/workflows/cpp-correctness.yml"):
+            path = Path(filename)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# Update\n")
+            self.commit()
+            for event, expected in (("pull_request", "true"), ("push", "false")):
+                with self.subTest(filename=filename, event=event), patch.dict(
+                        os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output),
+                        GITHUB_STEP_SUMMARY=str(summary)), patch(
+                        "sys.argv", ["quality.py", "coverage", "HEAD~1", str(report)]):
+                    output.write_text("")
+                    summary.write_text("")
+                    quality.main()
+                    self.assertEqual(output.read_text().strip(), f"waiver={expected}")
+                    self.assertIn("| PR additions | N/A", summary.read_text())
 
     def test_push_reports_low_coverage_without_requesting_approval(self):
         source = Path("src/a.cpp")
