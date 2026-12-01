@@ -1,8 +1,14 @@
 # mini_infer
 
-从零手写一个训推一体的大模型框架，在实现 Tensor、算子、自动微分、模型和运行时的过程中，学习和理解现代框架如何工作。
+`mini_infer` 是一个用 C++17 从零实现的大模型框架。项目从 Tensor 和 CPU/CUDA 算子写起，用小型 GPT 串起自动微分、模型训练、checkpoint 保存和加载续写。
 
 ## 项目结构
+
+训练和推理共用 Tensor、算子和模型。
+
+`ops/` 提供统一的算子入口，由 CPU 或 CUDA 后端执行计算；训练时由 `autograd/` 执行反向传播。
+
+推理引擎负责请求调度和 KV 缓存管理，不依赖训练示例。
 
 ```text
 mini_infer/
@@ -30,36 +36,43 @@ mini_infer/
 └── README.md
 ```
 
-链接 CMake 目标 `mini_infer` 后，可通过 `#include "mini_infer/tensor/tensor.h"` 使用 Tensor。算子后端与具体反向节点的头文件位于 `src/`，供库内部使用。
+## 构建与使用
 
-模块说明见 [Tensor](src/tensor/README.md)、[算子](src/ops/README.md)、[网络模块](src/modules/README.md)、[Autograd](src/autograd/README.md) 和 [测试](tests/README.md)。
+从仓库根目录构建 `mini_infer` 库：
 
-正确性测试覆盖 CPU 和 CUDA。逐元素和 RMSNorm 精度测试对比 FP64 数学参考及 PyTorch。[测试说明](tests/README.md#数值精度检查) · [精度排查记录](note/code/算子精度问题.md)
+```sh
+cmake -S . -B build/lib -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build/lib --config Release --target mini_infer
+```
 
-SGD 和 Adam 支持 CPU/CUDA 的 FP32 参数。模型和优化器共享权重 Tensor，`step()` 原地更新权重。训练循环依次调用 `zero_grad()`、前向与 loss、`backward()`、`step()`。[优化器用法](tests/README.md#优化器测试)
+### 训练示例
 
-## CUDA 开发基线
+用 Tiny Shakespeare 从零训练一个小型 GPT。
 
-- GPU：Ampere 及更新架构（SM80 起）。
-- CUDA Toolkit 最低版本为 12.4。CMake 自动检测 CUDA 编译环境，默认编译 SM80 并保留 PTX，支持更新架构的 GPU。
-- 构建与测试命令见 [tests/README.md](tests/README.md)。
+`train_gpt` 先从训练语料学习 BPE 分词规则，再训练模型预测下一个 token。
 
-## BPE GPT 示例
+在仓库根目录运行（Windows / Visual Studio）：
 
-BPE GPT 的语料准备、CUDA 训练和 checkpoint 加载命令见 [训练和加载 BPE GPT](examples/nanogpt/README.md)。
+```powershell
+py -3 examples/nanogpt/prepare_shakespeare.py
+cmake --build build/lib --config Release --target train_gpt
+.\build\lib\Release\train_gpt.exe --config .\examples\gpt2.json
+```
+
+Linux 用 `python3` 准备语料，启动命令为 `./build/lib/train_gpt --config examples/gpt2.json`。
+
+在 `examples/gpt2.json` 里调整 `training.steps` 和 `training.batch_size`。
+
+训练结束后，模型和分词器保存到 `model.model_dir` 指定的 checkpoint 目录。
 
 ## 项目进度
 
-| 已实现 | 内容 |
-| --- | --- |
-| Tensor | 共享存储、stride 视图、复制、设备迁移和常用视图的反向 |
-| 算子 | 逐元素、Softmax、广播、`sum`、`mean`、矩阵乘、RMSNorm、词嵌入、RoPE、因果注意力和交叉熵 |
-| 训练 | Autograd、SGD、Adam、Tiny Shakespeare 上的小型 GPT 训练 |
-| 生成 | 从 checkpoint 恢复模型和 tokenizer，每步对最近的上下文做完整前向并采样 |
-| Tokenizer | GPT 训练与续写使用 BPE |
-
-增量推理的讨论记录在 [Issue #17](https://github.com/szfmsmdx/mini-infer/issues/17)。后续推理框架的范围待讨论。
-
-### 待办
-
-- [ ] 测量延迟、吞吐和显存占用，再按结果做算子融合、量化和并行。
+| 完成状态 | 功能 / 组件 | 内容 |
+| :---: | --- | --- |
+| ☑ | Tensor 与设备运行时 | Tensor 存储、视图与 CPU/CUDA 设备迁移 |
+| ☑ | 基础算子（Ops） | 逐元素运算、归约、矩阵乘、归一化与注意力 |
+| ☑ | 训练链路 | 自动微分、优化器、小型 GPT 训练与 checkpoint 保存 |
+| ☑ | GPT 续写 | 加载 checkpoint 和 BPE tokenizer，通过完整前向生成文本 |
+| ☐ | 离线推理引擎 | 增量推理、KV cache 与连续批处理 |
+| ☐ | 在线推理 | HTTP 流式接口，复用同一个推理引擎 |
+| ☐ | 推理性能优化 | 测量延迟、吞吐和显存，再按瓶颈优化算子融合、量化与并行 |
