@@ -1,0 +1,34 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "mini_infer/tensor/layout_view.h"
+#include "mini_infer/tensor/tensor.h"
+
+namespace mtensor {
+
+class Request {
+public:
+    explicit Request(std::vector<std::int32_t> prompt);
+
+    const std::vector<std::int32_t>& token_ids() const noexcept { return token_ids_; }
+    std::size_t prompt_len() const noexcept { return prompt_len_; }
+    std::size_t num_computed_tokens() const noexcept { return num_computed_tokens_; }
+
+    // 将本轮 token 复制到指定设备上的一维 Int32 Tensor；count 为 0 时返回空 Tensor。
+    Tensor next_input_tokens(std::size_t count, Device device = Device::kCPU) const;
+    // sample 结束后标记
+    void mark_tokens_computed(std::size_t count);
+    void append_token(std::int32_t token_id);
+    // 批量追加外部结果；token_ids 不得引用本请求的 token 历史。
+    void append_tokens(LayoutView<std::int32_t> token_ids);
+
+private:
+    std::vector<std::int32_t> token_ids_;
+    std::size_t prompt_len_;
+    std::size_t num_computed_tokens_ = 0;
+};
+
+} // namespace mtensor

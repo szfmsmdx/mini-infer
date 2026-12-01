@@ -18,9 +18,11 @@ void CrossEntropyCUDA(const Tensor& logits, const Tensor& targets, Tensor& row_l
 void CrossEntropyBackwardCUDA(const Tensor& logits, const Tensor& targets,
                               const Tensor& grad, Tensor& logits_grad);
 void CausalAttentionCUDA(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
+                         const Tensor& k_cache, const Tensor& v_cache, int cached_token_len,
                          Tensor& prob, Tensor& output);
 void CausalAttentionGradCUDA(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-                             const Tensor& prob, const Tensor& grad,
+                             const Tensor& k_cache, const Tensor& v_cache, int cached_token_len,
+                             const Tensor& prob, const Tensor& output_grad,
                              Tensor& dq, Tensor& dk, Tensor& dv);
 }
 
@@ -145,17 +147,9 @@ void RegisterCUDAKernels(KernelTable& table) {
             const Tensor& grad, Tensor& dx) {
             CrossEntropyBackwardCUDA(logits, targets, grad, dx);
         });
-    table.causal_attention.register_fn(Device::kCUDA,
-        +[](DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v,
-            int heads, Tensor& prob, Tensor& out) {
-            CausalAttentionCUDA(q, k, v, heads, prob, out);
-        });
-    table.causal_attention_backward.register_fn(Device::kCUDA,
-        +[](DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-            const Tensor& prob, const Tensor& grad,
-            Tensor& dq, Tensor& dk, Tensor& dv) {
-            CausalAttentionGradCUDA(q, k, v, heads, prob, grad, dq, dk, dv);
-        });
+    table.causal_attention.register_fn(Device::kCUDA, +[](DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads, const Tensor& k_cache, const Tensor& v_cache, int cached_token_len, Tensor& prob, Tensor& out) { CausalAttentionCUDA(q, k, v, heads, k_cache, v_cache, cached_token_len, prob, out); });
+    table.causal_attention_backward.register_fn(Device::kCUDA, +[](DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads, const Tensor& k_cache, const Tensor& v_cache, int cached_token_len, const Tensor& prob, const Tensor& output_grad, Tensor& dq, Tensor& dk, Tensor& dv) { CausalAttentionGradCUDA(q, k, v, heads, k_cache, v_cache, cached_token_len,
+                                                                                                                                                                                                                                                                                                                                  prob, output_grad, dq, dk, dv); });
     table.rms_norm.register_fn(Device::kCUDA,
         +[](DeviceContext&, const Tensor& x, const Tensor& weight, float eps, Tensor& out) {
             RMSNormCUDA(x, weight, eps, out);

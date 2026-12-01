@@ -10,6 +10,11 @@ add_executable(gpt_checkpoint_test models/gpt_checkpoint_test.cpp)
 target_link_libraries(gpt_checkpoint_test PRIVATE mini_infer nlohmann_json::nlohmann_json picosha2)
 add_test(NAME gpt_checkpoint_test COMMAND gpt_checkpoint_test)
 
+add_executable(incremental_cpu_test inference/incremental_test.cpp)
+target_link_libraries(incremental_cpu_test PRIVATE mini_infer)
+target_include_directories(incremental_cpu_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME incremental_cpu_test COMMAND incremental_cpu_test "${PROJECT_SOURCE_DIR}/examples/gpt.yaml")
+
 add_executable(transformer_cpu_test ops/transformer_test.cpp)
 target_link_libraries(transformer_cpu_test PRIVATE mini_infer)
 add_test(NAME transformer_cpu_test COMMAND transformer_cpu_test)

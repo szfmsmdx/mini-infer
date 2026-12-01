@@ -15,9 +15,11 @@ void RoPECPU(const Tensor& x, int head_width, float base, bool inverse,
 void CrossEntropyCPU(const Tensor& logits, const Tensor& targets, Tensor& row_losses);
 void CrossEntropyBackwardCPU(const Tensor& logits, const Tensor& targets, const Tensor& grad, Tensor& dx);
 void CausalAttentionCPU(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
+                        const Tensor& k_cache, const Tensor& v_cache, int cached_token_len,
                         Tensor& prob, Tensor& output);
 void CausalAttentionGradCPU(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-                            const Tensor& prob, const Tensor& grad,
+                            const Tensor& k_cache, const Tensor& v_cache, int cached_token_len,
+                            const Tensor& prob, const Tensor& output_grad,
                             Tensor& dq, Tensor& dk, Tensor& dv);
 void RMSNormCPU(const Tensor& x, const Tensor& weight, float eps, Tensor& output);
 void RMSNormBackwardCPU(const Tensor& x, const Tensor& weight, const Tensor& grad,
@@ -146,17 +148,9 @@ void RegisterCPUKernels(KernelTable& table) {
             const Tensor& grad, Tensor& dx) {
             CrossEntropyBackwardCPU(logits, targets, grad, dx);
         });
-    table.causal_attention.register_fn(Device::kCPU,
-        +[](DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v,
-            int heads, Tensor& prob, Tensor& out) {
-            CausalAttentionCPU(q, k, v, heads, prob, out);
-        });
-    table.causal_attention_backward.register_fn(Device::kCPU,
-        +[](DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-            const Tensor& prob, const Tensor& grad,
-            Tensor& dq, Tensor& dk, Tensor& dv) {
-            CausalAttentionGradCPU(q, k, v, heads, prob, grad, dq, dk, dv);
-        });
+    table.causal_attention.register_fn(Device::kCPU, +[](DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads, const Tensor& k_cache, const Tensor& v_cache, int cached_token_len, Tensor& prob, Tensor& out) { CausalAttentionCPU(q, k, v, heads, k_cache, v_cache, cached_token_len, prob, out); });
+    table.causal_attention_backward.register_fn(Device::kCPU, +[](DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads, const Tensor& k_cache, const Tensor& v_cache, int cached_token_len, const Tensor& prob, const Tensor& output_grad, Tensor& dq, Tensor& dk, Tensor& dv) { CausalAttentionGradCPU(q, k, v, heads, k_cache, v_cache, cached_token_len,
+                                                                                                                                                                                                                                                                                                                                prob, output_grad, dq, dk, dv); });
     table.rms_norm.register_fn(Device::kCPU,
         +[](DeviceContext&, const Tensor& x, const Tensor& weight, float eps, Tensor& out) {
             RMSNormCPU(x, weight, eps, out);

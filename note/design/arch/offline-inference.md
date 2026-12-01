@@ -37,11 +37,11 @@ classDiagram
         -KVPool kv_pool
         +run(plan) StepResult
     }
-    class RequestState {
+    class Request {
         +RequestId id
-        +TokenIds prompt
-        +TokenIds generated
-        +int computed_tokens
+        +TokenIds token_ids
+        +int prompt_len
+        +int num_computed_tokens
         +int output_limit
         +SamplingParams sampling
     }
@@ -49,16 +49,16 @@ classDiagram
     Engine *-- Scheduler
     Engine *-- ModelRunner
     Scheduler *-- KVCacheManager : 预留与回收
-    Scheduler *-- RequestState : 管理请求
+    Scheduler *-- Request : 管理请求
 
     style Engine fill:#dceaff,stroke:#4978af,color:#142e4b,stroke-width:1.5px
     style Scheduler fill:#eaf2ff,stroke:#4978af,color:#142e4b,stroke-width:1.5px
     style KVCacheManager fill:#e9f7f3,stroke:#438776,color:#173e37,stroke-width:1.5px
     style ModelRunner fill:#e9f7f3,stroke:#438776,color:#173e37,stroke-width:1.5px
-    style RequestState fill:#f4f6f8,stroke:#788697,color:#25354a,stroke-width:1.5px
+    style Request fill:#f4f6f8,stroke:#788697,color:#25354a,stroke-width:1.5px
 ```
 
-**KVCacheManager 管额度和块表；实际的 K/V 张量在 Runner。** Runner 按 `StepPlan` 打包输入、执行模型和采样，不改 `RequestState`。批内请求共享模型权重，但注意力只能读各自的 KV。
+**KVCacheManager 管额度和块表；实际的 K/V 张量在 Runner。** Runner 按 `StepPlan` 打包输入、执行模型和采样，不改 `Request`。批内请求共享模型权重，但注意力只能读各自的 KV。
 
 ## 一轮调度的接口
 
@@ -86,7 +86,7 @@ sequenceDiagram
     K-->>S: 块表
     S-->>E: StepPlan
     E->>R: 执行 StepPlan
-    R->>M: 输入张量、位置和 KV 映射
+    R->>M: forward(ModelInput)
     M-->>R: logits
     R-->>E: StepResult
     E->>S: 提交结果并更新请求进度
@@ -103,7 +103,9 @@ sequenceDiagram
 
 ## 每轮怎么选 token
 
-Scheduler 为每个请求记录 prompt、已生成 token 和已经计算的前缀长度。请求入队后为等待态，拿到 KV 容量后进入运行态，完成或取消后退出。`待算 token 数 = prompt 长度 + 已生成长度 - 已计算长度`；已采样但还没喂回模型的 token 也在待算区间里。
+Scheduler 为每个请求用一个 `token_ids` 保存 prompt 和已生成 token，用 `prompt_len` 标记两者的分界。`待算 token 数 = token_ids 长度 - num_computed_tokens`；已采样但还没喂回模型的 token 也在待算区间里。
+
+请求入队后为等待态，拿到 KV 容量后进入运行态，完成或取消后退出。
 
 调度顺序：先给运行中的 decode 各分配 1 个 token，再推进已经开始的 prefill，最后按到达顺序接纳新请求。活跃请求上限不超过每轮 token 预算，保证运行中的 decode 都能推进；长 prompt 按剩余预算切成 chunk，下一轮继续。
 
@@ -121,7 +123,14 @@ prompt 超过 `context_limit` 就拒绝。生成达到 `output_limit` 或遇到 
 
 Scheduler 在请求入场前，向 KVCacheManager 预留 `ceil(max_length / block_size)` 个块的额度。**能承诺的块数 = 空闲块数 − 已预留但尚未分配的块数。** 额度暂时不够就排队，不抢占；单条请求需要的块数超过整个池就拒绝。实际块在写入前分配，结束或取消时归还已用块和未用额度。已入场的请求不会因其他请求占满 KV 而中断，代价是已承诺但还没用到的额度不能给其他请求。
 
-KV 池按固定大小的块编号。逻辑位置 `p` 对应 `(block_table[p / block_size], p % block_size)`；`block_size` 的单位是 token，`/` 是整数除法。各层用相同的块 ID 查各自的 K/V 池。参考实现按块表收集历史 KV，paged attention 内核直接读块表，两者共用调度接口。
+## 模型输入与 KV 寻址
+
+`CausalLM::forward(const ModelInput&)` 接收整批输入。每个 `ModelInputItem` 持有本轮的一维 Int32 token Tensor，并借用该请求的 K/V 缓存。已有 KV 的有效长度 `kv_len` 就是本轮首个 token 的位置。Scheduler 等前向成功后再推进请求的已计算长度。
+
+Runner 持有 KV 存储。组 batch 只组序列信息，不复制历史 K/V，也不拼临时缓存。Attention 后端按当前层的缓存布局直接读取历史 K/V，并把新 K/V 写回原存储：
+
+- **连续缓存**：按当前层的 K、V 地址读写。已有 3 个 token 的 KV 时，下一次 decode 读取历史位置 `0–2`，把新 K/V 写到位置 `3`。
+- **分页缓存**：序列用 `block_table` 定位，Attention 拿到当前层的 K/V 池基址和块大小。逻辑位置 `p` 对应块 `block_table[p / block_size]`、块内偏移 `p % block_size`；`block_size` 以 token 为单位。各层用同一组块号查各自的池。
 
 ## A 在生成时，B 怎么加入
 
@@ -135,10 +144,18 @@ KV 池按固定大小的块编号。逻辑位置 `p` 对应 `(block_table[p / bl
 
 ## 实现顺序与验收
 
-1. **增量计算。** 用现有 [`GPT`](../../../include/mini_infer/models/gpt.h)、固定权重和构造 token，对照相同位置的增量 logits 与完整 `forward`。保留训练用 `forward` 的契约，引擎不依赖 `examples/nanogpt`。增量计算的切入点见 [Issue #17](https://github.com/szfmsmdx/mini-infer/issues/17)。
+1. **增量计算。** 先实现连续 KV 的 CPU 和 CUDA 路径。用现有 GPT、固定权重和构造 token，在 CPU 上对照相同位置的增量 logits 与完整 `forward`。保留 `forward(const Tensor&)` 的契约，引擎不依赖 `examples/nanogpt`。
 2. **连续批处理。** 跑通上面的 A/B 用例，第 2、3 轮各只调用模型一次。与两条请求单独运行的 logits 对照；验证结束的请求能归还 KV 块，供等待请求复用。记录首 token 延迟、逐 token 延迟、吞吐和 KV 峰值。
 3. **再接真实权重与在线入口。** 优先用现有 checkpoint 验证文本进、文本出（如有可用权重）。`submit()`、`cancel()` 和 `step()` 是核心接口；离线 `generate()` 循环调用它们，HTTP Server 则负责分词、增量解码、流式回包和断连转取消，不另写调度循环。
 
 后续扩展落在不同位置：**prefix caching** 由 KVCacheManager 匹配并共享已计算的只读块，Scheduler 跳过可复用的计算，但仍需生成用于采样的 logits；**CUDA Graph** 由 Runner 管。**推测解码**需要扩展计划和结果，区分候选 token 与验收通过的前缀。跨卡时，再由 Executor 把计划发给 Worker。
 
-参考：[vLLM V1 调度](https://docs.vllm.ai/en/stable/design/arch_overview/#scheduler)与 [SchedulerOutput](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/sched/output.py)、[SGLang 的调度批次到执行批次](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/tp_worker.py)、[nano-vllm Engine](https://github.com/GeeeekExplorer/nano-vllm/blob/main/nanovllm/engine/llm_engine.py)。
+## 参考链接
+
+- [GPT 模型接口](../../../include/mini_infer/models/gpt.h)
+- [增量推理讨论（Issue #17）](https://github.com/szfmsmdx/mini-infer/issues/17)
+- [vLLM V1 调度](https://docs.vllm.ai/en/stable/design/arch_overview/#scheduler)
+- [vLLM SchedulerOutput](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/sched/output.py)
+- [SGLang 的调度批次到执行批次](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/tp_worker.py)
+- [nano-vllm Engine](https://github.com/GeeeekExplorer/nano-vllm/blob/main/nanovllm/engine/llm_engine.py)
+- [FlashAttention 连续与分页 KV 接口](https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/flash_attn_interface.py#L1428-L1511)
