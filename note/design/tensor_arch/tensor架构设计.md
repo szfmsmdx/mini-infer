@@ -144,4 +144,4 @@ src/
 └── backend/              # dispatch.h/.cpp + common/ + cpu/ + cuda/
 ```
 
-类图与依赖关系见 [tensor理想类图.drawio](tensor理想类图.drawio)，全框架五层设计与训推数据流见 [框架架构设计.md](框架架构设计.md)。
+类图与依赖关系见 [tensor理想类图.drawio](tensor理想类图.drawio)，全框架五层设计与训推数据流见 [框架架构设计.md](../arch/框架架构设计.md)。
