@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "mini_infer/config/model_config.h"
+#include "mini_infer/inference/model_input.h"
 #include "mini_infer/modules/module.h"
 
 namespace mtensor {
@@ -16,5 +17,16 @@ protected:
 };
 
 std::unique_ptr<Model> CreateModel(const ModelConfig& config, Device device);
+
+class CausalLM : public Model {
+public:
+    using Model::forward;
+
+    // 增量前向，返回本轮输入 token 各自对应的 logits。
+    virtual Tensor forward(const ModelInput& input) = 0;
+
+protected:
+    using Model::Model;
+};
 
 } // namespace mtensor

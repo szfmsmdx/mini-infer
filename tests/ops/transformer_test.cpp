@@ -116,18 +116,20 @@ void CheckEmbeddingLayer() {
 
 void CheckDecoderDimensions() {
     constexpr float eps = 1e-5f;
-    ExpectError<std::invalid_argument>([=] { SimpleDecoderLayer layer(12, 4, eps, kDevice); },
+    ExpectError<std::invalid_argument>([=] { SimpleDecoderLayer layer(12, 4, eps, 0, kDevice); },
                                        "decoder must reject an odd head width");
-    ExpectError<std::invalid_argument>([=] { SimpleDecoderLayer layer(8, 0, eps, kDevice); },
+    ExpectError<std::invalid_argument>([=] { SimpleDecoderLayer layer(8, 0, eps, 0, kDevice); },
                                        "decoder must reject zero heads");
     constexpr int too_wide = std::numeric_limits<int>::max() / 4 + 1;
-    ExpectError<std::invalid_argument>([=] { SimpleDecoderLayer layer(too_wide, 1, eps, kDevice); },
+    ExpectError<std::invalid_argument>([=] { SimpleDecoderLayer layer(too_wide, 1, eps, 0, kDevice); },
                                        "decoder must reject a 4C overflow before creating sublayers");
 }
 
 void CheckDecoderForwardBackward() {
     constexpr float eps = 1.0f / 128;
-    SimpleDecoderLayer layer(2, 1, eps, kDevice);
+    SimpleDecoderLayer layer(2, 1, eps, 0, kDevice);
+    Tensor k_cache({1, 2, 2}, kFloat, kDevice);
+    Tensor v_cache({1, 2, 2}, kFloat, kDevice);
     auto parameters = layer.parameters();
     struct ParameterCase {
         const char* name;
@@ -156,7 +158,7 @@ void CheckDecoderForwardBackward() {
     const float upstream[] = {-0.25f, 0.5f, 1.0f, -0.375f};
     Tensor input(inputs, {2, 2}, kFloat, kDevice);
     input.requires_grad_(true);
-    Tensor output = layer(input);
+    Tensor output = layer.forward(input, k_cache, v_cache, 0);
     Expect(output.shape() == input.shape() && output.dtype() == kFloat && output.device() == kDevice,
            "decoder output metadata");
     // 独立 FP64 参考：首个 token 只看自己，第二个以 RoPE 角度 1 看两个 token。
@@ -165,7 +167,7 @@ void CheckDecoderForwardBackward() {
 
     NogradNode guard;
     const auto objective = [&] {
-        const auto values = Values(layer(input));
+        const auto values = Values(layer.forward(input, k_cache, v_cache, 0));
         double total = 0.0;
         for (std::size_t i = 0; i < values.size(); ++i) {
             total += static_cast<double>(values[i]) * upstream[i];

@@ -13,12 +13,11 @@
 
 namespace mtensor {
 
-class GPT : public Model {
+class GPT : public CausalLM {
 public:
     GPT(GPTConfig config, Device device, std::uint32_t seed = 1337);
 
-    // 单条序列的 Int32 token [T]，返回每个位置的 logits [T, vocab_size]。
-    Tensor forward(const Tensor& tokens) override;
+    Tensor forward(const ModelInput& input) override;
     ModelConfig config() const override { return config_; }
 
 private:

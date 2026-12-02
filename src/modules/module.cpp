@@ -6,6 +6,10 @@
 
 namespace mtensor {
 
+Tensor Module::forward(const Tensor&) {
+    throw std::logic_error(name_ + " does not support forward with a single Tensor");
+}
+
 void Module::check_registration_name(const std::string& name) const {
     if (name.empty() || name.find('.') != std::string::npos) {
         throw std::invalid_argument("Module: registration name must be nonempty and contain no dots");

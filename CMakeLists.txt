@@ -38,6 +38,16 @@ if(NOT nlohmann_json_FOUND)
     FetchContent_MakeAvailable(nlohmann_json)
 endif()
 
+find_package(yaml-cpp 0.9 CONFIG QUIET)
+if(NOT TARGET yaml-cpp::yaml-cpp)
+    set(YAML_CPP_BUILD_TOOLS OFF CACHE BOOL "Build yaml-cpp tools")
+    FetchContent_Declare(yaml-cpp
+        GIT_REPOSITORY https://github.com/jbeder/yaml-cpp.git
+        GIT_TAG 56e3bb550c91fd7005566f19c079cb7a503223cf # 0.9.0
+    )
+    FetchContent_MakeAvailable(yaml-cpp)
+endif()
+
 FetchContent_Declare(picosha2
     URL https://codeload.github.com/okdshin/PicoSHA2/tar.gz/161cb3fc4170fa7a3eca9e582cebd27cc4d1fe29
     URL_HASH SHA256=6cf473a00c98298d3ddee0aed853e3c799791f49dbc01c996ea46cb248e85802
@@ -67,10 +77,12 @@ add_library(mini_infer STATIC
     src/modules/linear.cpp
     src/modules/rmsnorm.cpp
     src/modules/embedding.cpp
+    src/inference/model_input.cpp
+    src/inference/request.cpp
     src/models/gpt.cpp
+    src/config/config_parser.cpp
+    src/config/inference_config.cpp
     src/config/model_config.cpp
-    src/config/model_config_json.cpp
-    src/config/gpt_config.cpp
     src/models/model.cpp
     src/io/checkpoint.cpp
     src/io/legacy_checkpoint.cpp
@@ -100,7 +112,10 @@ add_library(mini_infer STATIC
     src/runtime/device_context.cpp
 )
 
-target_link_libraries(mini_infer PRIVATE nlohmann_json::nlohmann_json picosha2)
+target_link_libraries(mini_infer
+    PUBLIC yaml-cpp::yaml-cpp
+    PRIVATE nlohmann_json::nlohmann_json picosha2
+)
 target_include_directories(mini_infer
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src

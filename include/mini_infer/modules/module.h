@@ -23,7 +23,7 @@ public:
     using ModuleVisitor = std::function<void(const Module&, std::string_view registered_name, std::size_t depth)>;
 
     virtual ~Module() = default;
-    virtual Tensor forward(const Tensor& x) = 0;
+    virtual Tensor forward(const Tensor& x);
 
     Tensor operator()(const Tensor& x) { return forward(x); }
     const std::string& name() const noexcept { return name_; }
