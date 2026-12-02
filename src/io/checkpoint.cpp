@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -11,7 +12,6 @@
 #include <picosha2.h>
 
 #include "mini_infer/io/checkpoint.h"
-#include "config/model_config_json.h"
 #include "io/legacy_checkpoint.h"
 #include "mini_infer/autograd.h"
 
@@ -44,6 +44,39 @@ Json ReadJson(const fs::path& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::runtime_error("Cannot open " + path.string());
     return Json::parse(input);
+}
+
+Json EncodeModelConfig(const ModelConfig& config) {
+    const auto encode_gpt = [](const GPTConfig& value) -> Json {
+        value.validate();
+        return {
+            {"model_type", GPTConfig::kModelType},
+            {"vocab_size", value.vocab_size},
+            {"context_length", value.context_length},
+            {"channels", value.channels},
+            {"heads", value.heads},
+            {"layers", value.layers},
+        };
+    };
+
+    return std::visit(encode_gpt, config);
+}
+
+ModelConfig ParseModelConfig(const Json& fields) {
+    const auto type = fields.at("model_type").get<std::string>();
+    if (type != GPTConfig::kModelType) throw std::invalid_argument("Unsupported model: " + type);
+    // JSON 数值转 int 时可能截断，先按维度的取值范围检查。
+    const auto dimension = [&](const char* name) {
+        const auto& value = fields.at(name);
+        if (!value.is_number_integer() || value <= 0 || value > std::numeric_limits<int>::max()) {
+            throw std::invalid_argument(std::string("Invalid model dimension: ") + name);
+        }
+        return value.get<int>();
+    };
+    GPTConfig config{dimension("vocab_size"), dimension("context_length"), dimension("channels"),
+                     dimension("heads"), dimension("layers")};
+    config.validate();
+    return config;
 }
 
 Json ReadManifest(const fs::path& path) {
@@ -181,6 +214,10 @@ Checkpoint ReadCheckpoint(const fs::path& directory, const ModelConfig* expected
 }
 
 } // namespace
+
+ModelConfig LoadModelConfig(const fs::path& path) {
+    return ParseModelConfig(ReadJson(path));
+}
 
 void SaveCheckpoint(const fs::path& directory, const Model& model,
                     const Tokenizer& tokenizer) {

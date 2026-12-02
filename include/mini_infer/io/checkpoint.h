@@ -17,5 +17,6 @@ void SaveCheckpoint(const std::filesystem::path& directory, const Model& model,
                     const Tokenizer& tokenizer);
 Checkpoint LoadCheckpoint(const std::filesystem::path& path, Device device);
 Checkpoint LoadCheckpoint(const ModelConfig& expected, const std::filesystem::path& directory, Device device);
+ModelConfig LoadModelConfig(const std::filesystem::path& path);
 
 } // namespace mtensor

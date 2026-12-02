@@ -1,0 +1,19 @@
+model_spec:
+  base_model:
+    # 相对路径由启动调用方按本文件所在目录解析。
+    model_dir: "../build/gpt-bpe-run/gpt_final"
+    vocab_size: 2048  # 必须与 checkpoint 的实际词表大小一致。
+    context_length: 32
+    channels: 48
+    heads: 4
+    layers: 2
+    # 不指定时使用 checkpoint 内的 tokenizer。
+    # tokenizer_dir: "../models/gpt-tokenizer"
+
+setting:
+  device: cpu
+  scheduler:
+    max_seq_len: 1024  # 单条序列总长度上限，包含 prompt。
+    batch_size: 4     # 一次前向最多处理的序列数。
+  generation:
+    max_new_token: 16  # 请求没有指定时的默认值。

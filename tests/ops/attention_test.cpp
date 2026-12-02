@@ -92,51 +92,72 @@ ReferenceValues ReferenceAttention(const InputValues& inputs) {
     return output;
 }
 
-double Objective(const InputValues& inputs) {
+double Objective(const InputValues& inputs, int cached_token_len) {
     const auto output = ReferenceAttention(inputs);
     double result = 0.0;
-    for (int i = 0; i < kSize; ++i) result += output[i] * kGrad[i];
+    for (int i = cached_token_len * kWidth; i < kSize; ++i) result += output[i] * kGrad[i];
     return result;
 }
 
-void CheckAttention() {
+void CheckAttention(int cached_token_len) {
+    const int query_len = kLength - cached_token_len;
+    const int first = cached_token_len * kWidth;
+    const int count = query_len * kWidth;
     std::array<Tensor, 3> inputs;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
-        inputs[i] = MakeTensor(kInputs[i], true);
+        inputs[i] = MakeTensor(kInputs[i], true).narrow(0, cached_token_len, query_len);
         inputs[i].requires_grad_(true);
     }
 
-    Tensor output = causal_attention(inputs[0], inputs[1], inputs[2], kHeads);
-    Require(output.shape() == std::vector<int>{kLength, kWidth}, "attention output shape");
+    Tensor k_cache = Tensor({kWidth, kLength + 1}, kFloat, kDevice).transpose(0, 1);
+    Tensor v_cache = Tensor({kWidth, kLength + 1}, kFloat, kDevice).transpose(0, 1);
+    if (cached_token_len > 0) {
+        const Tensor history_k = MakeTensor(kInputs[1], false).narrow(0, 0, cached_token_len);
+        const Tensor history_v = MakeTensor(kInputs[2], false).narrow(0, 0, cached_token_len);
+        k_cache.narrow(0, 0, cached_token_len).copy_(history_k);
+        v_cache.narrow(0, 0, cached_token_len).copy_(history_v);
+        k_cache.requires_grad_(true);
+        v_cache.requires_grad_(true);
+    }
+
+    Tensor output = causal_attention(inputs[0], inputs[1], inputs[2], kHeads,
+                                     k_cache, v_cache, cached_token_len);
+    Require(output.shape() == std::vector<int>{query_len, kWidth}, "attention output shape");
     const auto node = output.grad_node();
     Require(node != nullptr, "attention must build a backward node");
     const auto expected_output = ReferenceAttention(kInputs);
-    ExpectNear(output, expected_output.data(), kSize, "attention forward differs from FP64 reference");
-    const Tensor upstream = MakeTensor(kGrad, true);
+    ExpectNear(output, expected_output.data() + first, count, "attention forward differs from FP64 reference");
+    const Tensor upstream = MakeTensor(kGrad, true).narrow(0, cached_token_len, query_len);
+    if (cached_token_len > 0) {
+        // 模拟缓存复用：反向应读到前向时的历史数据，而不是清零后的缓存。
+        k_cache.zero_();
+        v_cache.zero_();
+    }
     std::vector<Tensor> direct_grads;
     {
         NogradNode guard;
-        // backward() 会把上游梯度复制成连续布局；直接调用节点覆盖跨步路径。
+        // 直接把非连续的上游梯度交给节点。
         direct_grads = node->backward(upstream);
     }
     output.backward(upstream);
+    Require(!k_cache.has_grad() && !v_cache.has_grad(), "attention must not backpropagate into the cache");
 
     constexpr float epsilon = 1e-3f;
     for (std::size_t which = 0; which < inputs.size(); ++which) {
         ReferenceValues expected{};
         auto perturbed = kInputs;
-        for (int i = 0; i < kSize; ++i) {
+        for (int i = first; i < kSize; ++i) {
             const float plus = kInputs[which][i] + epsilon;
             const float minus = kInputs[which][i] - epsilon;
             perturbed[which][i] = plus;
-            const double a = Objective(perturbed);
+            const double a = Objective(perturbed, cached_token_len);
             perturbed[which][i] = minus;
-            const double b = Objective(perturbed);
+            const double b = Objective(perturbed, cached_token_len);
             perturbed[which][i] = kInputs[which][i];
-            expected[i] = (a - b) / (static_cast<double>(plus) - minus);
+            expected[i - first] = (a - b) / (static_cast<double>(plus) - minus);
         }
-        ExpectNear(inputs[which].grad(), expected.data(), kSize, "attention backward differs from finite difference");
-        ExpectNear(direct_grads.at(which), expected.data(), kSize, "attention backward with strided upstream");
+        ExpectNear(inputs[which].grad(), expected.data(), count, "attention backward differs from finite difference");
+        ExpectNear(direct_grads.at(which), expected.data(), count, "attention backward with strided upstream");
     }
 
     inputs[0].zero_();
@@ -153,8 +174,10 @@ void CheckFutureMask() {
         inputs[1][i] = nan;
         inputs[2][i] = nan;
     }
+    Tensor k_cache({kLength, kWidth}, kFloat, kDevice);
+    Tensor v_cache({kLength, kWidth}, kFloat, kDevice);
     const Tensor output = causal_attention(MakeTensor(inputs[0], false), MakeTensor(inputs[1], false),
-                                           MakeTensor(inputs[2], false), kHeads);
+                                           MakeTensor(inputs[2], false), kHeads, k_cache, v_cache, 0);
     const Tensor prefix = output.narrow(0, 0, kLength - 1);
     const auto expected = ReferenceAttention(kInputs);
     ExpectNear(prefix, expected.data(), (kLength - 1) * kWidth, "attention read a future key or value");
@@ -172,7 +195,9 @@ int main() {
             (status == cudaSuccess && devices == 0)) return 77;
         Require(status == cudaSuccess, "cudaGetDeviceCount failed");
 #endif
-        CheckAttention();
+        CheckAttention(0);
+        CheckAttention(1);
+        CheckAttention(kLength - 1);
         CheckFutureMask();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

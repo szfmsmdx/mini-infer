@@ -404,8 +404,13 @@ void TestCheckpoint(const fs::path& path) {
     Check(restored.tokenizer->encode(text) == ids && restored.tokenizer->decode(ids) == text,
           "Checkpoint token IDs");
     const Tensor prompt(ids.data(), {static_cast<int>(ids.size())}, Dtype::kInt32);
-    const Tensor logits = (*restored.model)(prompt.to(kLoadDevice));
-    const Tensor reference = model(prompt);
+    const auto prefill = [&](CausalLM& lm, Device device) {
+        Tensor k_cache({config.layers, config.context_length, config.channels}, Dtype::kFloat32, device);
+        Tensor v_cache({config.layers, config.context_length, config.channels}, Dtype::kFloat32, device);
+        return lm.forward(ModelInput({ModelInputItem(prompt.to(device), 0, k_cache, v_cache, false)}));
+    };
+    const Tensor logits = prefill(dynamic_cast<CausalLM&>(*restored.model), kLoadDevice);
+    const Tensor reference = prefill(model, Device::kCPU);
     Check(logits.device() == kLoadDevice, "Checkpoint logits are on the wrong device");
     if (kLoadDevice == Device::kCPU) {
         CheckTensor(logits, reference, "Checkpoint logits");

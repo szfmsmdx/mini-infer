@@ -57,10 +57,10 @@ using RoPEKernel = void (*)(DeviceContext&, const Tensor&, int, float, bool, int
 using TernaryBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
                                         const Tensor&, Tensor&);
 using AttentionKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&,
-                                  int, Tensor&, Tensor&);
-using AttentionBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
-                                          const Tensor&, int, const Tensor&, const Tensor&,
-                                          Tensor&, Tensor&, Tensor&);
+                                 int, const Tensor&, const Tensor&, int, Tensor&, Tensor&);
+using AttentionBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&,
+                                         int, const Tensor&, const Tensor&, int,
+                                         const Tensor&, const Tensor&, Tensor&, Tensor&, Tensor&);
 using NormKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, float, Tensor&);
 using NormBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
                                      const Tensor&, float, Tensor&, Tensor&);
