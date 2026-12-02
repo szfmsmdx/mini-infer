@@ -116,18 +116,18 @@ void CheckEmbeddingLayer() {
 
 void CheckDecoderDimensions() {
     constexpr float eps = 1e-5f;
-    ExpectError<std::invalid_argument>([=] { SimpleDecoderLayer layer(12, 4, eps, kDevice); },
+    ExpectError<std::invalid_argument>([=] { SimpleDecoderLayer layer(12, 4, eps, 0, kDevice); },
                                        "decoder must reject an odd head width");
-    ExpectError<std::invalid_argument>([=] { SimpleDecoderLayer layer(8, 0, eps, kDevice); },
+    ExpectError<std::invalid_argument>([=] { SimpleDecoderLayer layer(8, 0, eps, 0, kDevice); },
                                        "decoder must reject zero heads");
     constexpr int too_wide = std::numeric_limits<int>::max() / 4 + 1;
-    ExpectError<std::invalid_argument>([=] { SimpleDecoderLayer layer(too_wide, 1, eps, kDevice); },
+    ExpectError<std::invalid_argument>([=] { SimpleDecoderLayer layer(too_wide, 1, eps, 0, kDevice); },
                                        "decoder must reject a 4C overflow before creating sublayers");
 }
 
 void CheckDecoderForwardBackward() {
     constexpr float eps = 1.0f / 128;
-    SimpleDecoderLayer layer(2, 1, eps, kDevice, {}, {}, 0);
+    SimpleDecoderLayer layer(2, 1, eps, 0, kDevice);
     Tensor k_cache({1, 2, 2}, kFloat, kDevice);
     Tensor v_cache({1, 2, 2}, kFloat, kDevice);
     auto parameters = layer.parameters();

@@ -10,10 +10,10 @@
 
 namespace mtensor {
 
-SimpleDecoderLayer::SimpleDecoderLayer(int channels, int heads, float norm_eps, Device device,
+SimpleDecoderLayer::SimpleDecoderLayer(int channels, int heads, float norm_eps, int kv_cache_slot,
+                                       Device device,
                                        const WeightInitializer& initializer,
-                                       const WeightInitializer& residual_initializer,
-                                       std::optional<int> kv_cache_slot)
+                                       const WeightInitializer& residual_initializer)
     : Module("SimpleDecoderLayer"),
       heads_(CheckedDecoderHeads(channels, heads,
                                  "SimpleDecoderLayer expects positive dimensions and an even head width")),
@@ -33,9 +33,8 @@ SimpleDecoderLayer::SimpleDecoderLayer(int channels, int heads, float norm_eps, 
 
 Tensor SimpleDecoderLayer::forward(
     const Tensor& x, Tensor& k_cache, Tensor& v_cache, std::size_t kv_len) {
-    const int slot = kv_cache_slot_.value();
-    Tensor layer_k_cache = k_cache[slot];
-    Tensor layer_v_cache = v_cache[slot];
+    Tensor layer_k_cache = k_cache[kv_cache_slot_];
+    Tensor layer_v_cache = v_cache[kv_cache_slot_];
 
     if (kv_len > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         throw std::out_of_range("SimpleDecoderLayer: kv_len exceeds the supported position range");

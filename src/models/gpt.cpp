@@ -31,8 +31,8 @@ GPT::GPT(GPTConfig config, Device device, std::mt19937 rng)
     decoder_layers_.reserve(static_cast<std::size_t>(config_.layers));
     for (int layer_idx = 0; layer_idx < config_.layers; ++layer_idx) {
         auto decoder = std::make_shared<SimpleDecoderLayer>(
-            config_.channels, config_.heads, kNormEps, device,
-            initializer, residual_initializer, layer_idx);
+            config_.channels, config_.heads, kNormEps, layer_idx, device,
+            initializer, residual_initializer);
         decoder_layers_.push_back(register_module("decoder_" + std::to_string(layer_idx), decoder));
     }
     // MIGPT02 旧格式按顺序存权重，最终归一化必须在 Decoder 之后登记。
