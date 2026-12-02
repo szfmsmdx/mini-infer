@@ -3,6 +3,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "mini_infer/autograd.h"
 #include "tensor/check.h"
@@ -54,8 +55,8 @@ Tensor SavedTensor::unpack(const char* debug_name) const {
     return *tensor_;
 }
 
-void AutogradNode::record_inputs(std::initializer_list<Tensor> values) {
-    inputs.assign(values);
+void AutogradNode::record_inputs(std::vector<Tensor> values) {
+    inputs = std::move(values);
     input_needs_grad_.clear();
     input_needs_grad_.reserve(inputs.size());
     for (const Tensor& input : inputs) {

@@ -6,11 +6,58 @@
 #include <vector>
 
 #include "mini_infer/tensor/tensor.h"
+#include "ops/layout/stack.h"
 #include "tensor/check.h"
 #include "tensor/tensor_impl.h"
 #include "mini_infer/autograd.h"
 
 namespace mtensor {
+
+namespace {
+
+class StackNode : public AutogradNode {
+public:
+    std::vector<Tensor> backward(const Tensor& output_grad) override {
+        std::vector<Tensor> grads;
+        grads.reserve(inputs.size());
+        for (int i = 0; i < output_grad.size(0); ++i) {
+            grads.push_back(output_grad[i]);
+        }
+        return grads;
+    }
+};
+
+} // namespace
+
+Tensor Stack(std::vector<Tensor> inputs) {
+    if (inputs.empty() || inputs.front().empty() ||
+        inputs.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("Stack requires a nonempty batch of tensors");
+    }
+    const Tensor& first = inputs.front();
+    if (inputs.size() == 1) return first.unsqueeze(0);
+
+    const auto batch = static_cast<int>(inputs.size());
+    auto shape = first.shape().to_vector();
+    shape.insert(shape.begin(), batch);
+    Tensor output(shape, first.dtype(), first.device());
+    bool record_grad = false;
+    {
+        NogradNode no_grad;
+        for (int i = 0; i < batch; ++i) {
+            output[i].copy_(inputs[i]);
+        }
+    }
+    for (const auto& input : inputs) {
+        record_grad |= ShouldRecordGrad({&input}, output.dtype());
+    }
+    if (record_grad) {
+        auto node = std::make_shared<StackNode>();
+        node->record_inputs(std::move(inputs));
+        output.set_grad_node(std::move(node));
+    }
+    return output;
+}
 
 class TransposeNode : public AutogradNode {
 public:

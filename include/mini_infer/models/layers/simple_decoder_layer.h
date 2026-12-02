@@ -2,12 +2,16 @@
 
 #include <cstddef>
 #include <memory>
+#include <vector>
 
 #include "mini_infer/modules/module.h"
 #include "mini_infer/modules/linear.h"
 #include "mini_infer/modules/rmsnorm.h"
+#include "mini_infer/ops/attention.h"
 
 namespace mtensor {
+
+class ModelInput;
 
 class SimpleDecoderLayer : public Module {
 public:
@@ -17,8 +21,11 @@ public:
                        const WeightInitializer& residual_initializer = {});
 
     Tensor forward(const Tensor& x, Tensor& k_cache, Tensor& v_cache, std::size_t kv_len);
+    Tensor forward(const Tensor& x, const ModelInput& input);
 
 private:
+    Tensor forward_batch(const Tensor& x, std::vector<AttentionCache>& caches);
+
     int heads_;
     int kv_cache_slot_;
     std::shared_ptr<RMSNorm> attention_norm_;

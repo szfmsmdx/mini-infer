@@ -8,6 +8,7 @@
 #include "mini_infer/autograd.h"
 #include "ops/common/attention_shape.h"
 #include "ops/common/input_checks.h"
+#include "ops/layout/stack.h"
 #include "tensor/check.h"
 
 namespace mtensor {
@@ -44,6 +45,22 @@ public:
     }
 };
 
+void CheckCache(const Tensor& q, const Tensor& k_cache, const Tensor& v_cache,
+                int num_tokens, int channels, int cached_token_len) {
+    CheckFloatMatrix(k_cache, "causal_attention K cache must be a nonempty FP32 matrix");
+    CheckFloatMatrix(v_cache, "causal_attention V cache must be a nonempty FP32 matrix");
+    CheckSameShape(k_cache, v_cache, "causal_attention K and V caches must have the same shape");
+    CheckSameDevice(q, k_cache, "causal_attention K cache and Q must be on the same device");
+    CheckSameDevice(q, v_cache, "causal_attention V cache and Q must be on the same device");
+    if (k_cache.size(1) != channels) {
+        throw std::invalid_argument("causal_attention cache width must match Q");
+    }
+    const int capacity = k_cache.size(0);
+    if (cached_token_len < 0 || cached_token_len > capacity || num_tokens > capacity - cached_token_len) {
+        throw std::out_of_range("causal_attention input tokens do not fit in the KV cache");
+    }
+}
+
 }  // namespace
 
 Tensor causal_attention(
@@ -60,20 +77,8 @@ Tensor causal_attention(
     CheckSameDevice(q, v, "causal_attention V and Q must be on the same device");
     HeadWidth(q.size(1), heads);
 
-    CheckFloatMatrix(k_cache, "causal_attention K cache must be a nonempty FP32 matrix");
-    CheckFloatMatrix(v_cache, "causal_attention V cache must be a nonempty FP32 matrix");
-    CheckSameShape(k_cache, v_cache, "causal_attention K and V caches must have the same shape");
-    CheckSameDevice(q, k_cache, "causal_attention K cache and Q must be on the same device");
-    CheckSameDevice(q, v_cache, "causal_attention V cache and Q must be on the same device");
-    if (k_cache.size(1) != q.size(1)) {
-        throw std::invalid_argument("causal_attention cache width must match Q");
-    }
-
     const int num_tokens = q.size(0);
-    const int capacity = k_cache.size(0);
-    if (cached_token_len < 0 || cached_token_len > capacity || num_tokens > capacity - cached_token_len) {
-        throw std::out_of_range("causal_attention input tokens do not fit in the KV cache");
-    }
+    CheckCache(q, k_cache, v_cache, num_tokens, q.size(1), cached_token_len);
 
     const int total_kv_len = cached_token_len + num_tokens;
     Tensor prob({heads, num_tokens, total_kv_len}, q.dtype(), q.device());
@@ -104,6 +109,26 @@ Tensor causal_attention(
         v_cache.narrow(0, cached_token_len, num_tokens).copy_(packed_v);
     }
     return output;
+}
+
+Tensor causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
+                        std::vector<AttentionCache>& caches) {
+    if (q.empty() || q.dim() != 3 || caches.size() != static_cast<std::size_t>(q.size(0))) {
+        throw std::invalid_argument("causal_attention requires [batch, tokens, channels] and one cache pair per sequence");
+    }
+    CheckSameShape(q, k, "causal_attention K and Q must have the same shape");
+    CheckSameShape(q, v, "causal_attention V and Q must have the same shape");
+    for (const auto& cache : caches) {
+        CheckCache(q, cache.k, cache.v, q.size(1), q.size(2), cache.cached_token_len);
+    }
+
+    std::vector<Tensor> outputs;
+    outputs.reserve(caches.size());
+    for (int i = 0; i < q.size(0); ++i) {
+        auto& cache = caches[i];
+        outputs.push_back(causal_attention(q[i], k[i], v[i], heads, cache.k, cache.v, cache.cached_token_len));
+    }
+    return Stack(std::move(outputs));
 }
 
 }  // namespace mtensor

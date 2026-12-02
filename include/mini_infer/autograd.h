@@ -44,7 +44,7 @@ public:
 
     std::vector<Tensor> inputs;   // 本次前向的输入
     // 保存图的输入边，并记下每个输入在本次前向时是否需要梯度。
-    void record_inputs(std::initializer_list<Tensor> values);
+    void record_inputs(std::vector<Tensor> values);
     // 手动设置 inputs 的旧节点没有掩码时，默认保留全部输入梯度。
     bool needs_input_grad(std::size_t index) const;
 

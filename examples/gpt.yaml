@@ -17,3 +17,11 @@ setting:
     batch_size: 4     # 一次前向最多处理的序列数。
   generation:
     max_new_token: 16  # 请求没有指定时的默认值。
+
+training:
+  corpus: "../build/gpt-data/input.txt"
+  log: "../build/gpt-bpe-run/train_gpt.log"
+  steps: 20000
+  learning_rate: 0.001
+  beta1: 0.9
+  beta2: 0.99

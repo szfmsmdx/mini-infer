@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <exception>
 #include <iostream>
 #include <random>
@@ -12,18 +13,19 @@ int main(int argc, char** argv) {
     using namespace mtensor;
     try {
         const auto config_path = ConfigPath(argc, argv);
-        const auto root = ReadConfig(config_path);
-        const auto model_dir = ReadPath(root.at("model"), "model_dir", config_path);
-        const Device device = ReadDevice(root.at("model"));
-        const auto initial_prompt = root.value("prompt", std::string{});
-        auto [model, tokenizer] = LoadCheckpoint(model_dir, device);
+        const auto root = ReadYamlConfig(config_path);
+        const auto model_dir = ReadPath(ReadBaseModel(root), "model_dir", config_path);
+        const auto inference = ReadInference(root);
+        const auto initial_prompt = root["prompt"].as<std::string>("");
+        auto [model, tokenizer] = LoadCheckpoint(model_dir, inference.device);
+        auto& lm = dynamic_cast<CausalLM&>(*model);
         std::mt19937 rng(1338);
         if (!initial_prompt.empty()) {
-            std::cout << GenerateGPT(*model, *tokenizer, initial_prompt, device, rng) << '\n';
+            std::cout << GenerateGPT(lm, *tokenizer, initial_prompt, inference, rng) << '\n';
             return 0;
         }
 
-        const auto context = static_cast<std::size_t>(ModelDimensions(model->config()).context_length);
+        const auto context = std::min(inference.max_seq_len, static_cast<std::size_t>(ModelDimensions(lm.config()).context_length));
         std::string history;
         std::cout << "Enter an English prompt. Type /quit to exit.\n";
         for (std::string prompt; std::cout << "> " && std::getline(std::cin, prompt);) {
@@ -31,7 +33,7 @@ int main(int argc, char** argv) {
             if (prompt.empty()) continue;
             try {
                 const std::string input = history + prompt;
-                const std::string generated = GenerateGPT(*model, *tokenizer, input, device, rng);
+                const std::string generated = GenerateGPT(lm, *tokenizer, input, inference, rng);
                 history = input + generated;
                 const auto ids = tokenizer->encode(history);
                 if (ids.size() > context) {
