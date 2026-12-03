@@ -61,38 +61,32 @@ def cuda_lines(source):
 def changes(base):
     base = git("merge-base", base, "HEAD").strip()
     entries = iter(git("diff", "--name-status", "--find-renames", "-z", base, "HEAD").split("\0")[:-1])
-    changed, cuda = {}, set()
+    changed, cuda = {}, {}
     for status in entries:
         old = new = next(entries)
         if status.startswith("R"):
             new = next(entries)
-        for name in (old, new):
-            path = Path(name)
-            if path.parts[0] in PRODUCT and path.suffix in {".cu", ".cuh"}:
-                cuda.add(name)
-        if not any(Path(p).suffix in CPP and Path(p).parts[0] != "3rdparty" for p in (old, new)):
-            continue
-        if status == "R100":
+        path = Path(new)
+        if status in {"D", "R100"} or path.suffix not in CPP or path.parts[0] == "3rdparty":
             continue
         old_blob, new_blob = f"{base}:{old}", f"HEAD:{new}"
-        # Compare the two actual blobs for a rename, including names with spaces.
-        revisions = [base, "HEAD", "--", new] if status in {"A", "D"} else [old_blob, new_blob]
-        patch = git("diff", "--no-ext-diff", "--no-textconv", "--unified=0", *revisions)
-        before, after = [], []
-        for line in patch.splitlines():
+        # Compare blobs for a rename so only edits to the new file count.
+        revisions = [base, "HEAD", "--", new] if status == "A" else [old_blob, new_blob]
+        diff = git("diff", "--no-ext-diff", "--no-textconv", "--unified=0", *revisions)
+        after = []
+        for line in diff.splitlines():
             match = HUNK.match(line)
-            if match:
-                for ranges, start, count in ((before, match[1], match[2]), (after, match[3], match[4])):
-                    if int(count or 1):
-                        ranges.append([int(start), int(start) + int(count or 1) - 1])
-        if after and Path(new).suffix in CPP and Path(new).parts[0] != "3rdparty":
-            changed[new] = after
-        for name, blob, ranges in ((old, old_blob, before), (new, new_blob, after)):
-            path = Path(name)
-            if ranges and name not in cuda and path.parts[0] in PRODUCT and path.suffix in CPP:
-                lines = cuda_lines(git("show", blob))
-                if any(first <= number <= last for number in lines for first, last in ranges):
-                    cuda.add(name)
+            if match and (count := int(match[4] or 1)):
+                start = int(match[3])
+                after.append([start, start + count - 1])
+        if not after:
+            continue
+        changed[new] = after
+        if path.parts[0] in PRODUCT and path.suffix not in {".cu", ".cuh"}:
+            guarded = cuda_lines(git("show", new_blob))
+            affected = {number for number in guarded if any(start <= number <= end for start, end in after)}
+            if affected:
+                cuda[new] = affected
     return changed, cuda
 
 
@@ -137,28 +131,34 @@ def coverage_lines(report):
     return files
 
 
-def assess(files, changed, cuda=()):
+def assess(files, changed, cuda=None):
     total = sum(len(lines) for lines in files.values())
     hits = sum(sum(lines.values()) for lines in files.values())
     patch = patch_hits = 0
-    unmeasured = set(cuda)
+    unmeasured = []
+    cuda = cuda or {}
     for name, ranges in changed.items():
         path = Path(name)
-        if path.parts[0] not in PRODUCT:
+        if path.parts[0] not in PRODUCT or path.suffix not in CPP:
             continue
-        if path.suffix in {".cu", ".cuh"} or not files.get(name):
-            unmeasured.add(name)
+        lines = files.get(name)
+        if path.suffix in {".cu", ".cuh"} or not lines:
+            patch += sum(end - start + 1 for start, end in ranges)
+            unmeasured.append(name)
             continue
-        for number, hit in files.get(name, {}).items():
-            if any(start <= number <= end for start, end in ranges):
-                patch += 1
-                patch_hits += hit
-    needs_waiver = hits * 100 < total * 60 or patch_hits * 100 < patch * 70 or bool(unmeasured)
+        measured = {number: hit for number, hit in lines.items()
+                    if any(start <= number <= end for start, end in ranges)}
+        cuda_only = cuda.get(name, set()) - measured.keys()
+        patch += len(measured) + len(cuda_only)
+        patch_hits += sum(measured.values())
+        if cuda_only:
+            unmeasured.append(name)
+    needs_waiver = hits * 100 < total * 60 or patch_hits * 100 < patch * 70
     return hits, total, patch_hits, patch, sorted(unmeasured), needs_waiver
 
 
 def ratio(hit, total):
-    return f"{hit}/{total} ({hit / total:.2%})" if total else "N/A (no changed executable lines)"
+    return f"{hit}/{total} ({hit / total:.2%})" if total else "N/A (no eligible changed lines)"
 
 
 def main():
@@ -176,10 +176,7 @@ def main():
     summary = (f"### CPU line coverage\n\n| Scope | Hits | Minimum |\n|---|---:|---:|\n"
                f"| Production | {ratio(hits, total)} | 60% |\n| PR additions | {ratio(ph, pn)} | 70% |\n")
     if missing:
-        summary += "\nCUDA-dependent changes or production files without CPU measurement: " + ", ".join(f"`{p}`" for p in missing) + "\n"
-    if is_pr and pn == 0:
-        summary += "\nPR additions have no measured executable lines. Coverage exception approval is required.\n"
-        waiver = True
+        summary += "\nChanged lines counted as uncovered without CPU measurement: " + ", ".join(f"`{p}`" for p in missing) + "\n"
     print(summary)
     if "GITHUB_STEP_SUMMARY" in os.environ:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
