@@ -6,9 +6,9 @@
 #include <vector>
 
 #include "mini_infer/tensor/tensor.h"
+#include "mini_infer/autograd.h"
 #include "tensor/check.h"
 #include "tensor/tensor_impl.h"
-#include "mini_infer/autograd.h"
 
 namespace mtensor {
 
@@ -64,6 +64,10 @@ public:
     std::vector<Tensor> backward(const Tensor& output_grad) override;
 };
 
+class StackNode : public AutogradNode {
+public:
+    std::vector<Tensor> backward(const Tensor& output_grad) override;
+};
 
 namespace {
 std::vector<int> InferReshapeShape(std::vector<int> shape, std::size_t numel) {
@@ -337,6 +341,41 @@ Tensor Tensor::broadcast(ShapeView target_shape) const {
     return result;
 }
 
+Tensor stack(std::vector<Tensor> inputs) {
+    /*
+    使用示例:
+        Tensor batch = stack({a, b}); // a、b 是 [S, C]，batch 是 [2, S, C]
+    */
+    if (inputs.empty() || inputs.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("stack requires between 1 and INT_MAX input tensors");
+    }
+    const Tensor& first = inputs.front();
+    bool record_grad = false;
+    for (const auto& input : inputs) {
+        CheckNotEmpty(input, "stack inputs must not be empty");
+        CheckSameShape(first, input, "stack inputs must have the same shape");
+        CheckSameDtype(first, input, "stack inputs must have the same dtype");
+        CheckSameDevice(first, input, "stack inputs must be on the same device");
+        record_grad = record_grad || ShouldRecordGrad({&input}, first.dtype());
+    }
+
+    const auto batch = static_cast<int>(inputs.size());
+    auto shape = first.shape().to_vector();
+    shape.insert(shape.begin(), batch);
+    Tensor output(shape, first.dtype(), first.device());
+    {
+        NogradNode no_grad;
+        for (int i = 0; i < batch; ++i) {
+            output[i].copy_(inputs[i]);
+        }
+    }
+    if (record_grad) {
+        auto node = std::make_shared<StackNode>();
+        node->record_inputs(std::move(inputs));
+        output.set_grad_node(std::move(node));
+    }
+    return output;
+}
 
 std::vector<Tensor> TransposeNode::backward(const Tensor& output_grad) {
     return { output_grad.transpose(dim0, dim1) };
@@ -390,6 +429,15 @@ std::vector<Tensor> SqueezeNode::backward(const Tensor& output_grad) {
 
 std::vector<Tensor> UnsqueezeNode::backward(const Tensor& output_grad) {
     return {output_grad.squeeze(dim)};
+}
+
+std::vector<Tensor> StackNode::backward(const Tensor& output_grad) {
+    std::vector<Tensor> grads;
+    grads.reserve(inputs.size());
+    for (int i = 0; i < output_grad.size(0); ++i) {
+        grads.push_back(output_grad[i]);
+    }
+    return grads;
 }
 
 }  // namespace mtensor

@@ -172,4 +172,7 @@ inline Tensor full(std::initializer_list<int> shape, const Tensor& value, Dtype 
     return full(ShapeView(shape.begin(), shape.size()), value, dtype, device);
 }
 
+// 沿新建的第 0 维堆叠同 shape、dtype、device 的非空 Tensor，结果不共享输入存储。
+Tensor stack(std::vector<Tensor> inputs);
+
 }  // namespace mtensor

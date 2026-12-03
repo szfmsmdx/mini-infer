@@ -17,6 +17,7 @@ class GPT : public CausalLM {
 public:
     GPT(GPTConfig config, Device device, std::uint32_t seed = 1337);
 
+    // 每条序列的本轮 token 数相同，历史长度独立。单序列返回 [S, V]，批量返回 [B, S, V]。
     Tensor forward(const ModelInput& input) override;
     ModelConfig config() const override { return config_; }
 

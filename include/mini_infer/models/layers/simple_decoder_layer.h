@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstddef>
 #include <memory>
 
 #include "mini_infer/modules/module.h"
@@ -9,6 +8,8 @@
 
 namespace mtensor {
 
+class ModelInput;
+
 class SimpleDecoderLayer : public Module {
 public:
     SimpleDecoderLayer(int channels, int heads, float norm_eps, int kv_cache_slot,
@@ -16,7 +17,8 @@ public:
                        const WeightInitializer& initializer = {},
                        const WeightInitializer& residual_initializer = {});
 
-    Tensor forward(const Tensor& x, Tensor& k_cache, Tensor& v_cache, std::size_t kv_len);
+    // 输入和输出均为 [batch, tokens, channels]。
+    Tensor forward(const Tensor& x, const ModelInput& input);
 
 private:
     int heads_;

@@ -144,9 +144,9 @@ endif()
 
 target_compile_features(mini_infer PUBLIC cxx_std_17)
 add_executable(train_gpt EXCLUDE_FROM_ALL examples/nanogpt/train_gpt.cpp)
-target_link_libraries(train_gpt PRIVATE mini_infer nlohmann_json::nlohmann_json)
+target_link_libraries(train_gpt PRIVATE mini_infer)
 add_executable(chat_gpt EXCLUDE_FROM_ALL examples/nanogpt/chat_gpt.cpp)
-target_link_libraries(chat_gpt PRIVATE mini_infer nlohmann_json::nlohmann_json)
+target_link_libraries(chat_gpt PRIVATE mini_infer)
 if(MSVC)
     target_compile_options(mini_infer PUBLIC
         "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>"

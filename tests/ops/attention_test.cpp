@@ -109,19 +109,21 @@ void CheckAttention(int cached_token_len) {
         inputs[i].requires_grad_(true);
     }
 
-    Tensor k_cache = Tensor({kWidth, kLength + 1}, kFloat, kDevice).transpose(0, 1);
-    Tensor v_cache = Tensor({kWidth, kLength + 1}, kFloat, kDevice).transpose(0, 1);
+    AttentionCache cache{
+        Tensor({kWidth, kLength + 1}, kFloat, kDevice).transpose(0, 1),
+        Tensor({kWidth, kLength + 1}, kFloat, kDevice).transpose(0, 1),
+        cached_token_len,
+    };
     if (cached_token_len > 0) {
         const Tensor history_k = MakeTensor(kInputs[1], false).narrow(0, 0, cached_token_len);
         const Tensor history_v = MakeTensor(kInputs[2], false).narrow(0, 0, cached_token_len);
-        k_cache.narrow(0, 0, cached_token_len).copy_(history_k);
-        v_cache.narrow(0, 0, cached_token_len).copy_(history_v);
-        k_cache.requires_grad_(true);
-        v_cache.requires_grad_(true);
+        cache.k.narrow(0, 0, cached_token_len).copy_(history_k);
+        cache.v.narrow(0, 0, cached_token_len).copy_(history_v);
+        cache.k.requires_grad_(true);
+        cache.v.requires_grad_(true);
     }
 
-    Tensor output = causal_attention(inputs[0], inputs[1], inputs[2], kHeads,
-                                     k_cache, v_cache, cached_token_len);
+    Tensor output = causal_attention(inputs[0], inputs[1], inputs[2], kHeads, cache);
     Require(output.shape() == std::vector<int>{query_len, kWidth}, "attention output shape");
     const auto node = output.grad_node();
     Require(node != nullptr, "attention must build a backward node");
@@ -130,8 +132,8 @@ void CheckAttention(int cached_token_len) {
     const Tensor upstream = MakeTensor(kGrad, true).narrow(0, cached_token_len, query_len);
     if (cached_token_len > 0) {
         // 模拟缓存复用：反向应读到前向时的历史数据，而不是清零后的缓存。
-        k_cache.zero_();
-        v_cache.zero_();
+        cache.k.zero_();
+        cache.v.zero_();
     }
     std::vector<Tensor> direct_grads;
     {
@@ -140,7 +142,7 @@ void CheckAttention(int cached_token_len) {
         direct_grads = node->backward(upstream);
     }
     output.backward(upstream);
-    Require(!k_cache.has_grad() && !v_cache.has_grad(), "attention must not backpropagate into the cache");
+    Require(!cache.k.has_grad() && !cache.v.has_grad(), "attention must not backpropagate into the cache");
 
     constexpr float epsilon = 1e-3f;
     for (std::size_t which = 0; which < inputs.size(); ++which) {
@@ -174,10 +176,13 @@ void CheckFutureMask() {
         inputs[1][i] = nan;
         inputs[2][i] = nan;
     }
-    Tensor k_cache({kLength, kWidth}, kFloat, kDevice);
-    Tensor v_cache({kLength, kWidth}, kFloat, kDevice);
+    AttentionCache cache{
+        Tensor({kLength, kWidth}, kFloat, kDevice),
+        Tensor({kLength, kWidth}, kFloat, kDevice),
+        0,
+    };
     const Tensor output = causal_attention(MakeTensor(inputs[0], false), MakeTensor(inputs[1], false),
-                                           MakeTensor(inputs[2], false), kHeads, k_cache, v_cache, 0);
+                                           MakeTensor(inputs[2], false), kHeads, cache);
     const Tensor prefix = output.narrow(0, 0, kLength - 1);
     const auto expected = ReferenceAttention(kInputs);
     ExpectNear(prefix, expected.data(), (kLength - 1) * kWidth, "attention read a future key or value");

@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "gpt_cli.h"
@@ -29,18 +30,35 @@ namespace {
 using namespace mtensor;
 using TokenIds = std::vector<std::int32_t>;
 
-int ReadPositiveInt(const nlohmann::json& node, const char* key) {
-    const auto& value = node.at(key);
-    if (!value.is_number_integer() || value <= 0 || value > std::numeric_limits<int>::max()) {
-        throw std::invalid_argument(std::string(key) + " must be a positive integer");
-    }
-    return value.get<int>();
+int ReadPositiveInt(const YAML::Node& node, const char* key) {
+    const int value = GetNode(node, key).as<int>();
+    if (value <= 0) throw std::invalid_argument(std::string(key) + " must be a positive integer");
+    return value;
 }
 
-Tensor WindowLoss(GPT& model, const TokenIds& tokens, std::size_t start, int length, Device device) {
-    const Tensor input(tokens.data() + start, {length}, Dtype::kInt32, device);
-    const Tensor target(tokens.data() + start + 1, {length}, Dtype::kInt32, device);
-    return cross_entropy(model(input), target);
+Tensor BatchLoss(GPT& model, const TokenIds& tokens, const std::vector<std::size_t>& starts,
+                 int length, Device device) {
+    if (starts.size() > static_cast<std::size_t>(std::numeric_limits<int>::max() / length)) {
+        throw std::invalid_argument("Training batch is too large");
+    }
+    const auto dims = ModelDimensions(model.config());
+    const auto cache_shape = {dims.layers, length, dims.channels};
+    std::vector<std::pair<Tensor, Tensor>> caches;
+    std::vector<ModelInputItem> items;
+    TokenIds targets;
+    caches.reserve(starts.size());
+    items.reserve(starts.size());
+    targets.reserve(starts.size() * length);
+    for (const auto start : starts) {
+        const Tensor input(tokens.data() + start, {length}, Dtype::kInt32, device);
+        auto& cache = caches.emplace_back(Tensor(cache_shape, Dtype::kFloat32, device),
+                                          Tensor(cache_shape, Dtype::kFloat32, device));
+        items.emplace_back(input, 0, cache.first, cache.second, false);
+        targets.insert(targets.end(), tokens.begin() + start + 1, tokens.begin() + start + length + 1);
+    }
+    const Tensor target(targets.data(), {static_cast<int>(targets.size())}, Dtype::kInt32, device);
+    const Tensor logits = model.forward(ModelInput(std::move(items))).reshape({-1, dims.vocab_size});
+    return cross_entropy(logits, target);
 }
 
 float ReadLoss(const Tensor& loss) {
@@ -56,11 +74,12 @@ double Evaluate(GPT& model, const TokenIds& tokens, std::size_t begin, std::size
     std::mt19937 rng(42);
     std::uniform_int_distribution<std::size_t> window(begin, end - length - 1);
     constexpr int samples = 16;
-    double total = 0.0;
+    std::vector<std::size_t> starts;
+    starts.reserve(samples);
     for (int i = 0; i < samples; ++i) {
-        total += ReadLoss(WindowLoss(model, tokens, window(rng), length, device));
+        starts.push_back(window(rng));
     }
-    return total / samples;
+    return ReadLoss(BatchLoss(model, tokens, starts, length, device));
 }
 
 void EvaluateAndLog(std::ostream& training_log, GPT& model, const TokenIds& tokens, std::size_t train_end,
@@ -81,13 +100,15 @@ int main(int argc, char** argv) {
     using namespace mtensor;
     try {
         const auto config_path = ConfigPath(argc, argv);
-        const auto root = ReadConfig(config_path);
-        const auto& architecture = root.at("model");
+        const auto root = ReadYamlConfig(config_path);
+        const auto architecture = ReadBaseModel(root);
         const auto model_dir = ReadPath(architecture, "model_dir", config_path);
-        const Device device = ReadDevice(architecture);
+        const auto inference = ReadInference(root);
+        const Device device = inference.device;
         const char* backend = device == Device::kCUDA ? "cuda" : "cpu";
-        const auto& training = root.at("training");
-        const int batch_size = ReadPositiveInt(training, "batch_size");
+        const auto training = GetNode(root, "training");
+        const auto setting = root["setting"];
+        const int batch_size = ReadPositiveInt(setting ? GetNode(setting, "scheduler") : training, "batch_size");
         const int steps = ReadPositiveInt(training, "steps");
         const auto corpus_path = ReadPath(training, "corpus", config_path);
         const auto log_path = ReadPath(training, "log", config_path);
@@ -101,7 +122,8 @@ int main(int argc, char** argv) {
         std::ifstream file(corpus_path, std::ios::binary);
         if (!file) throw std::runtime_error("Could not open corpus: " + corpus_path.string());
         const std::string corpus((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        const int target_vocab_size = ReadPositiveInt(root.at("tokenizer"), "target_vocab_size");
+        const auto tokenizer_config = root["tokenizer"];
+        const int target_vocab_size = tokenizer_config ? ReadPositiveInt(tokenizer_config, "target_vocab_size") : ReadPositiveInt(architecture, "vocab_size");
         const std::string_view text(corpus);
         const auto split = text.size() * 9 / 10;
         const auto train_text = text.substr(0, split);
@@ -120,9 +142,8 @@ int main(int argc, char** argv) {
         }
 
         GPT model(config, device);
-        Adam optimizer(model.parameters(), training.at("learning_rate").get<float>(),
-                       training.at("beta1").get<float>(), training.at("beta2").get<float>());
-        const Tensor loss_scale = full({}, 1.0f / batch_size, Dtype::kFloat32, device);
+        Adam optimizer(model.parameters(), GetNode(training, "learning_rate").as<float>(),
+                       GetNode(training, "beta1").as<float>(), GetNode(training, "beta2").as<float>());
         std::filesystem::create_directories(log_path.parent_path());
         std::ofstream training_log;
         training_log.exceptions(std::ios::failbit | std::ios::badbit);
@@ -140,24 +161,22 @@ int main(int argc, char** argv) {
 
         std::mt19937 rng(1337);
         std::uniform_int_distribution<std::size_t> window(0, train_end - context - 1);
+        std::vector<std::size_t> starts(batch_size);
         for (int iteration = 0; iteration < steps; ++iteration) {
             const int step = iteration + 1;
             const auto begin = std::chrono::steady_clock::now();
             optimizer.zero_grad();
-            double loss_sum = 0.0;
-            for (int sequence = 0; sequence < batch_size; ++sequence) {
-                Tensor loss = WindowLoss(model, tokens, window(rng), config.context_length, device);
-                const float value = ReadLoss(loss);
-                if (!std::isfinite(value)) throw std::runtime_error("Training loss is not finite");
-                loss.backward(loss_scale);
-                loss_sum += value;
-            }
+            for (auto& start : starts) start = window(rng);
+            Tensor loss = BatchLoss(model, tokens, starts, config.context_length, device);
+            const float value = ReadLoss(loss);
+            if (!std::isfinite(value)) throw std::runtime_error("Training loss is not finite");
+            loss.backward();
             optimizer.step();
             Synchronize(device);
             const double elapsed_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - begin).count();
             std::ostringstream stats;
-            stats << "step=" << step << '/' << steps << " loss=" << loss_sum / batch_size
+            stats << "step=" << step << '/' << steps << " loss=" << value
                   << " elapsed_ms=" << elapsed_ms;
             training_log << "[INFO] " << stats.str() << std::endl;
             if (step == 1 || step % 20 == 0 || step == steps) std::cout << stats.str() << '\n';
@@ -171,7 +190,7 @@ int main(int argc, char** argv) {
         std::cout << saved << '\n';
         const std::string prompt = corpus.substr(0, 10);
         std::mt19937 sample_rng(1338);
-        const std::string generated = GenerateGPT(model, tokenizer, prompt, device, sample_rng);
+        const std::string generated = GenerateGPT(model, tokenizer, prompt, inference, sample_rng);
         const std::string sample = "[test input]: " + prompt + "\n[test output]: " + generated;
         training_log << "[INFO] " << sample << std::endl;
         std::cout << sample << '\n';
