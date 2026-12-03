@@ -9,7 +9,7 @@
 
 #include "mini_infer/models/gpt.h"
 #include "mini_infer/init.h"
-#include "ops/layout/stack.h"
+#include "mini_infer/tensor/tensor.h"
 
 namespace mtensor {
 namespace {
@@ -59,7 +59,7 @@ Tensor GPT::forward(const ModelInput& model_input) {
         inputs.push_back(item.input_ids());
     }
 
-    const Tensor ids = Stack(std::move(inputs));
+    const Tensor ids = stack(std::move(inputs));
     Tensor x = token_embedding_->forward(ids.reshape({-1})).reshape({ids.size(0), ids.size(1), config_.channels});
     for (const auto& layer : decoder_layers_) {
         x = layer->forward(x, model_input);

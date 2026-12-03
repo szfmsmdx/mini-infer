@@ -81,6 +81,28 @@ void TestErrorsAndBackward() {
     Check(*static_cast<const float*>(scalar.grad().data_ptr()) == 6.0f,
           "incorrect end-to-end gradient");
 }
+
+void TestStack() {
+    const float values_a[] = {1, 2}, values_b[] = {3, 4};
+    Tensor a(values_a, {2}, Dtype::kFloat32), b(values_b, {2}, Dtype::kFloat32);
+    const Tensor single = stack({a});
+    Check(single.shape() == std::vector<int>{1, 2}, "single stack shape");
+    Check(single.data_ptr() != a.data_ptr(), "single stack must not share storage");
+
+    a.requires_grad_(true);
+    b.requires_grad_(true);
+    Tensor out = stack({a, b});
+    Check(out.shape() == std::vector<int>{2, 2}, "stack shape");
+    const auto* values = static_cast<const float*>(out.data_ptr());
+    Check(values[0] == 1 && values[1] == 2 && values[2] == 3 && values[3] == 4, "stack values");
+
+    const float upstream[] = {5, 6, 7, 8};
+    out.backward(Tensor(upstream, {2, 2}, Dtype::kFloat32));
+    Check(a.has_grad() && b.has_grad(), "stack input gradients are missing");
+    const auto* da = static_cast<const float*>(a.grad().data_ptr());
+    const auto* db = static_cast<const float*>(b.grad().data_ptr());
+    Check(da[0] == 5 && da[1] == 6 && db[0] == 7 && db[1] == 8, "stack gradient slices");
+}
 }  // namespace
 
 int main() {
@@ -90,6 +112,7 @@ int main() {
         TestPermute({1, 2, 3, 0});
         TestPermute({3, 1, 0, 2});
         TestErrorsAndBackward();
+        TestStack();
         std::cout << "CPU layout tests passed\n";
         return 0;
     } catch (const std::exception& error) {

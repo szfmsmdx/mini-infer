@@ -6,9 +6,9 @@
 #include "mini_infer/ops/attention.h"
 #include "backend/dispatch.h"
 #include "mini_infer/autograd.h"
+#include "mini_infer/tensor/tensor.h"
 #include "ops/common/attention_shape.h"
 #include "ops/common/input_checks.h"
-#include "ops/layout/stack.h"
 #include "tensor/check.h"
 
 namespace mtensor {
@@ -45,8 +45,8 @@ public:
     }
 };
 
-void CheckCache(const Tensor& q, const Tensor& k_cache, const Tensor& v_cache,
-                int num_tokens, int channels, int cached_token_len) {
+void CheckCache(const Tensor& q, const AttentionCache& cache, int num_tokens, int channels) {
+    const auto& [k_cache, v_cache, cached_token_len] = cache;
     CheckFloatMatrix(k_cache, "causal_attention K cache must be a nonempty FP32 matrix");
     CheckFloatMatrix(v_cache, "causal_attention V cache must be a nonempty FP32 matrix");
     CheckSameShape(k_cache, v_cache, "causal_attention K and V caches must have the same shape");
@@ -63,9 +63,8 @@ void CheckCache(const Tensor& q, const Tensor& k_cache, const Tensor& v_cache,
 
 }  // namespace
 
-Tensor causal_attention(
-    const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-    Tensor& k_cache, Tensor& v_cache, int cached_token_len) {
+Tensor causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
+                        AttentionCache& cache) {
     CheckFloatMatrix(q, "causal_attention Q must be a nonempty FP32 matrix");
     CheckNotEmpty(k, "causal_attention K must not be empty");
     CheckNotEmpty(v, "causal_attention V must not be empty");
@@ -78,8 +77,9 @@ Tensor causal_attention(
     HeadWidth(q.size(1), heads);
 
     const int num_tokens = q.size(0);
-    CheckCache(q, k_cache, v_cache, num_tokens, q.size(1), cached_token_len);
+    CheckCache(q, cache, num_tokens, q.size(1));
 
+    auto& [k_cache, v_cache, cached_token_len] = cache;
     const int total_kv_len = cached_token_len + num_tokens;
     Tensor prob({heads, num_tokens, total_kv_len}, q.dtype(), q.device());
     Tensor output(q.shape(), q.dtype(), q.device());
@@ -119,16 +119,15 @@ Tensor causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int h
     CheckSameShape(q, k, "causal_attention K and Q must have the same shape");
     CheckSameShape(q, v, "causal_attention V and Q must have the same shape");
     for (const auto& cache : caches) {
-        CheckCache(q, cache.k, cache.v, q.size(1), q.size(2), cache.cached_token_len);
+        CheckCache(q, cache, q.size(1), q.size(2));
     }
 
     std::vector<Tensor> outputs;
     outputs.reserve(caches.size());
     for (int i = 0; i < q.size(0); ++i) {
-        auto& cache = caches[i];
-        outputs.push_back(causal_attention(q[i], k[i], v[i], heads, cache.k, cache.v, cache.cached_token_len));
+        outputs.push_back(causal_attention(q[i], k[i], v[i], heads, caches[i]));
     }
-    return Stack(std::move(outputs));
+    return stack(std::move(outputs));
 }
 
 }  // namespace mtensor

@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -9,8 +10,8 @@
 #include "mini_infer/ops/activation.h"
 #include "mini_infer/ops/attention.h"
 #include "mini_infer/ops/position_embedding.h"
+#include "mini_infer/tensor/tensor.h"
 #include "ops/common/attention_shape.h"
-#include "ops/layout/stack.h"
 
 namespace mtensor {
 
@@ -35,31 +36,20 @@ SimpleDecoderLayer::SimpleDecoderLayer(int channels, int heads, float norm_eps, 
         "contract", std::make_shared<Linear>(4 * channels, channels, false, device, residual_initializer));
 }
 
-Tensor SimpleDecoderLayer::forward(
-    const Tensor& x, Tensor& k_cache, Tensor& v_cache, std::size_t kv_len) {
-    if (kv_len > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        throw std::out_of_range("SimpleDecoderLayer: kv_len exceeds the supported position range");
-    }
-    std::vector<AttentionCache> caches{{k_cache[kv_cache_slot_], v_cache[kv_cache_slot_], static_cast<int>(kv_len)}};
-    return forward_batch(x.unsqueeze(0), caches).squeeze(0);
-}
-
 Tensor SimpleDecoderLayer::forward(const Tensor& x, const ModelInput& input) {
     if (x.dim() != 3 || input.items().size() != static_cast<std::size_t>(x.size(0))) {
         throw std::invalid_argument("SimpleDecoderLayer expects [batch, tokens, channels] and matching inputs");
     }
     std::vector<AttentionCache> caches;
-    caches.reserve(input.items().size());
+    caches.reserve(input.items().size()); // 保留大小但不创建对象
     for (const auto& item : input.items()) {
         if (item.kv_len() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
             throw std::out_of_range("SimpleDecoderLayer: kv_len exceeds the supported position range");
         }
-        caches.push_back({item.k_cache()[kv_cache_slot_], item.v_cache()[kv_cache_slot_], static_cast<int>(item.kv_len())});
+        caches.push_back(
+            {item.k_cache()[kv_cache_slot_], item.v_cache()[kv_cache_slot_], static_cast<int>(item.kv_len())});
     }
-    return forward_batch(x, caches);
-}
 
-Tensor SimpleDecoderLayer::forward_batch(const Tensor& x, std::vector<AttentionCache>& caches) {
     const int channels = x.size(2);
     const Tensor flat = x.reshape({-1, channels});
     const Tensor attention_input = attention_norm_->forward(flat);
@@ -74,7 +64,8 @@ Tensor SimpleDecoderLayer::forward_batch(const Tensor& x, std::vector<AttentionC
         rotated_q.push_back(rope(q[i], heads_, 10000.0f, position));
         rotated_k.push_back(rope(k[i], heads_, 10000.0f, position));
     }
-    const Tensor attention = causal_attention(Stack(std::move(rotated_q)), Stack(std::move(rotated_k)), v, heads_, caches);
+    const Tensor attention = causal_attention(
+        stack(std::move(rotated_q)), stack(std::move(rotated_k)), v, heads_, caches);
     const Tensor residual = flat + attention_projection_->forward(attention.reshape({-1, channels}));
     const Tensor mlp_input = mlp_norm_->forward(residual);
     const Tensor expanded = expand_->forward(mlp_input);

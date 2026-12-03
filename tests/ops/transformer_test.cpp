@@ -11,6 +11,7 @@
 #endif
 
 #include "mini_infer/autograd.h"
+#include "mini_infer/inference/model_input.h"
 #include "mini_infer/models/layers/simple_decoder_layer.h"
 #include "mini_infer/modules/embedding.h"
 #include "mini_infer/ops/transformer.h"
@@ -156,18 +157,22 @@ void CheckDecoderForwardBackward() {
 
     const float inputs[] = {0.5f, -0.25f, -0.375f, 0.75f};
     const float upstream[] = {-0.25f, 0.5f, 1.0f, -0.375f};
+    const std::int32_t ids[] = {0, 1};
+    const Tensor token_ids(ids, {2}, Dtype::kInt32, kDevice);
+    const ModelInput model_input({{token_ids, 0, k_cache, v_cache, false}});
     Tensor input(inputs, {2, 2}, kFloat, kDevice);
     input.requires_grad_(true);
-    Tensor output = layer.forward(input, k_cache, v_cache, 0);
-    Expect(output.shape() == input.shape() && output.dtype() == kFloat && output.device() == kDevice,
+    const Tensor batch = input.unsqueeze(0);
+    Tensor output = layer.forward(batch, model_input);
+    Expect(output.shape() == batch.shape() && output.dtype() == kFloat && output.device() == kDevice,
            "decoder output metadata");
     // 独立 FP64 参考：首个 token 只看自己，第二个以 RoPE 角度 1 看两个 token。
     ExpectNear(output, {1.68420063f, -0.69196362f, -0.57009009f, 1.25355682f}, "decoder forward");
-    output.backward(Tensor(upstream, {2, 2}, kFloat, kDevice));
+    output.backward(Tensor(upstream, {1, 2, 2}, kFloat, kDevice));
 
     NogradNode guard;
     const auto objective = [&] {
-        const auto values = Values(layer.forward(input, k_cache, v_cache, 0));
+        const auto values = Values(layer.forward(batch, model_input));
         double total = 0.0;
         for (std::size_t i = 0; i < values.size(); ++i) {
             total += static_cast<double>(values[i]) * upstream[i];
