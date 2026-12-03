@@ -1,7 +1,7 @@
 #include <cstdint>
 
 #include "mini_infer/ops/elementwise.h"
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/tensor/tensor.h"
 #include "ops/activation/kernels.h"
 
 namespace mtensor {

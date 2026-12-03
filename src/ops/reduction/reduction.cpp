@@ -7,8 +7,8 @@
 
 #include "mini_infer/ops/reduction.h"
 #include "backend/dispatch.h"
-#include "tensor/check.h"
-#include "mini_infer/autograd.h"
+#include "core/tensor/check.h"
+#include "mini_infer/core/autograd/autograd.h"
 #include "ops/reduction/nodes.h"
 #include "ops/reduction/kernels.h"
 

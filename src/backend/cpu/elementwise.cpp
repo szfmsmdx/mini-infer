@@ -8,7 +8,7 @@
 #include <type_traits>
 
 #include "ops/elementwise/kernels.h"
-#include "backend/common/cpu_iteration.h"
+#include "backend/cpu/cpu_iteration.h"
 #include "mini_infer/ops/elementwise.h"
 
 namespace mtensor {

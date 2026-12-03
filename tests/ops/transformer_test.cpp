@@ -10,10 +10,10 @@
 #include <cuda_runtime.h>
 #endif
 
-#include "mini_infer/autograd.h"
+#include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/inference/model_input.h"
-#include "mini_infer/models/layers/simple_decoder_layer.h"
-#include "mini_infer/modules/embedding.h"
+#include "mini_infer/nn/models/layers/simple_decoder_layer.h"
+#include "mini_infer/nn/modules/embedding.h"
 #include "mini_infer/ops/transformer.h"
 
 namespace {

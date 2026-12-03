@@ -1,0 +1,41 @@
+#pragma once
+
+#include <optional>
+#include <type_traits>
+
+#include "mini_infer/nn/modules/module.h"
+
+namespace mtensor {
+
+class Linear : public Module {
+public:
+    // 按尺寸创建可训练的 Float32 参数。
+    Linear(int in_features, int out_features, bool bias = true, Device device = Device::kCPU,
+           WeightInitializer initializer = {});
+
+    // Linear(in, out, "normal")；限制参数类型，避免字符串字面量被当作 bias=true。
+    template <class Name, std::enable_if_t<std::is_convertible_v<Name, std::string_view>, int> = 0>
+    Linear(int in_features, int out_features, Name&& init_name, bool bias = true, Device device = Device::kCPU)
+        : Module("Linear", init_name), in_features_(in_features), out_features_(out_features),
+          use_bias_(bias), device_(device) { init(); }
+
+    // weight: [out_features, in_features]；可选 bias: [out_features]。
+    explicit Linear(Tensor weight, std::optional<Tensor> bias = std::nullopt);
+
+    // x: [batch, in_features] -> [batch, out_features]
+    Tensor forward(const Tensor& x) override;
+
+private:
+    void init() override;
+    void register_parameters();
+
+    int in_features_;
+    int out_features_;
+    bool use_bias_;
+    Device device_;
+    WeightInitializer initializer_;
+    Tensor weight_;
+    std::optional<Tensor> bias_;
+};
+
+}  // namespace mtensor

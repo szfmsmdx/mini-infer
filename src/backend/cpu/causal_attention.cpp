@@ -4,7 +4,7 @@
 #include <limits>
 #include <vector>
 
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/tensor/tensor.h"
 
 namespace mtensor {
 namespace {

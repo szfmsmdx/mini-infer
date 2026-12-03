@@ -13,7 +13,7 @@
 
 #include "mini_infer/io/checkpoint.h"
 #include "io/legacy_checkpoint.h"
-#include "mini_infer/autograd.h"
+#include "mini_infer/core/autograd/autograd.h"
 
 namespace mtensor {
 namespace {

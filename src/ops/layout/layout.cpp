@@ -5,10 +5,10 @@
 #include <utility>
 #include <vector>
 
-#include "mini_infer/tensor/tensor.h"
-#include "mini_infer/autograd.h"
-#include "tensor/check.h"
-#include "tensor/tensor_impl.h"
+#include "mini_infer/core/tensor/tensor.h"
+#include "mini_infer/core/autograd/autograd.h"
+#include "core/tensor/check.h"
+#include "core/tensor/tensor_impl.h"
 
 namespace mtensor {
 

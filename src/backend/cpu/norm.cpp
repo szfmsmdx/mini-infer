@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/tensor/tensor.h"
 #include "backend/common/dtype_dispatch.h"
 
 namespace mtensor {

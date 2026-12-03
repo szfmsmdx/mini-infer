@@ -7,9 +7,9 @@
 
 #include "ops/norm/kernels.h"
 #include "backend/common/dtype_dispatch.h"
-#include "mini_infer/tensor/tensor.h"
-#include "backend/common/cuda_index.cuh"
-#include "runtime/cuda_check.h"
+#include "mini_infer/core/tensor/tensor.h"
+#include "backend/cuda/cuda_index.cuh"
+#include "core/runtime/cuda_check.h"
 
 namespace mtensor {
 namespace {

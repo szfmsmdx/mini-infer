@@ -3,7 +3,7 @@
 #include <filesystem>
 #include <memory>
 
-#include "mini_infer/models/model.h"
+#include "mini_infer/nn/models/model.h"
 #include "mini_infer/tokenizer/tokenizer.h"
 
 namespace mtensor {

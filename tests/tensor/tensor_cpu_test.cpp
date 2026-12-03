@@ -9,9 +9,9 @@
 #include <utility>
 #include <vector>
 
-#include "mini_infer/autograd.h"
-#include "mini_infer/runtime/memory_pool.h"
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/autograd/autograd.h"
+#include "mini_infer/core/runtime/memory_pool.h"
+#include "mini_infer/core/tensor/tensor.h"
 
 namespace {
 

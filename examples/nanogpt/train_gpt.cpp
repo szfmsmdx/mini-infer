@@ -18,12 +18,12 @@
 
 #include "gpt_cli.h"
 #include "gpt_generate.h"
-#include "mini_infer/autograd.h"
+#include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/io/checkpoint.h"
-#include "mini_infer/models/gpt.h"
+#include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/ops/loss_fn.h"
 #include "mini_infer/optim/adam.h"
-#include "mini_infer/runtime/synchronize.h"
+#include "mini_infer/core/runtime/synchronize.h"
 #include "mini_infer/tokenizer/bpe_tokenizer.h"
 
 namespace {

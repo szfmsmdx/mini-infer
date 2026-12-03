@@ -5,7 +5,7 @@
 #include <string>
 #include <utility>
 
-#include "mini_infer/tensor/device.h"
+#include "mini_infer/core/tensor/device.h"
 
 namespace mtensor {
 

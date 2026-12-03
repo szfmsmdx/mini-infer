@@ -6,6 +6,7 @@
 
 - 新会话先看 `git status --short` 和相关源码，不覆盖用户的未提交改动。交付时区分本地改动和已推送的改动。
 - 讨论、设计对齐和审阅不改文件；用户明确要求后才修改。用户打算自己写的部分，以引导和审查为主。
+- 正式写代码前，先与用户确认模糊或尚未理解的需求。实现中遇到问题或设计不清时，及时说明受影响的部分和待确认的选择；确认后再改这部分。
 - 解释 C++ 新语法时，用当前代码举例，交代数据所有权、调用方式和为什么这样写。
 - **未经用户明确同意，不修改任何 `README.md`。** 获准后只改指定范围，想改其他内容先问用户。
 - **单测和回归由用户发起。** 改完先汇报；等用户明确要求，再验证这批改动。
@@ -33,6 +34,7 @@
 
 ### CI 与审查
 
+- **每次推送 PR 分支前（包括首次推送），先在本地跑 lint。** 获取最新 `origin/main`，在仓库根目录用 Clang 18 和当前 CPU 构建的 `compile_commands.json` 执行 `python ci/quality.py lint origin/main build/lint`。脚本检查到本地 `HEAD` 为止的整个 PR 差异；待推送的修复须已纳入该提交。未跑或未通过就不推送。
 - PR 更新和 `main` 的 push 触发 `C++ correctness`。覆盖率特批和 Draft 转 Ready 的条件见 `ci/README.md`；CI 不负责触发 Codex 审查。
 - 合入前，确认当前 PR head 对应的必需检查 `cpp-correctness` 已通过，Codex 也已审查同一个 head。
 - 为 `szfmsmdx/mini-infer` 的 Codex Code Review 选用 `All PRs` 和 `On every push`。自动审查没触发时，在 PR 评论 `@codex review` 补审。
@@ -63,9 +65,9 @@
 ## 参考链接
 
 - [项目结构与用法](README.md)
-- [Tensor 存储、布局与迁移](src/tensor/README.md)
+- [Tensor 存储、布局与迁移](src/core/tensor/README.md)
 - [算子入口与后端](src/ops/README.md)
-- [Autograd 与版本检查](src/autograd/README.md)
+- [Autograd 与版本检查](src/core/autograd/README.md)
 - [GPT 训练、checkpoint 与续写](examples/nanogpt/README.md)
 - [构建、测试与基准](tests/README.md)
 - [CI、覆盖率特批和 Draft 状态](ci/README.md)

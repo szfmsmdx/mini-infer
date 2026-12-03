@@ -2,7 +2,7 @@
 #include <cuda_runtime.h>
 
 #include "mini_infer/ops/attention.h"
-#include "runtime/cuda_check.h"
+#include "core/runtime/cuda_check.h"
 
 namespace mtensor {
 namespace {

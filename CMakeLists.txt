@@ -5,6 +5,11 @@ if(CMAKE_HOST_WIN32 AND NOT DEFINED CMAKE_TOOLCHAIN_FILE
 endif()
 project(mini_infer LANGUAGES CXX)
 
+# GCC 16 defaults to C++20; use this project's C++17 dialect unless explicitly overridden.
+if(NOT DEFINED CMAKE_CXX_STANDARD)
+    set(CMAKE_CXX_STANDARD 17)
+endif()
+
 set(ENABLE_CUDA OFF)
 find_package(CUDAToolkit 12.4 QUIET)
 if(CUDAToolkit_FOUND)
@@ -55,61 +60,70 @@ FetchContent_Declare(picosha2
 FetchContent_MakeAvailable(picosha2)
 
 add_library(mini_infer STATIC
-    src/backend/dispatch.cpp
-    src/backend/cpu/register.cpp
-    src/backend/cpu/embedding.cpp
-    src/backend/cpu/rope.cpp
-    src/backend/cpu/cross_entropy.cpp
-    src/backend/cpu/causal_attention.cpp
-    src/backend/cpu/norm.cpp
-    src/autograd/autograd.cpp
-    src/autograd/tensor_autograd.cpp
-    src/ops/activation/activation.cpp
+    src/core/autograd/autograd.cpp
+    src/core/autograd/tensor_autograd.cpp
+    src/core/runtime/device_context.cpp
+    src/core/runtime/logger.cpp
+    src/core/runtime/memory.cpp
+    src/core/tensor/check.cpp
+    src/core/tensor/print.cpp
+    src/core/tensor/tensor.cpp
+
     src/backend/cpu/activation.cpp
+    src/backend/cpu/causal_attention.cpp
+    src/backend/cpu/copy.cpp
+    src/backend/cpu/cross_entropy.cpp
+    src/backend/cpu/elementwise.cpp
+    src/backend/cpu/embedding.cpp
+    src/backend/cpu/fill.cpp
+    src/backend/cpu/matmul.cpp
+    src/backend/cpu/norm.cpp
+    src/backend/cpu/reduction.cpp
+    src/backend/cpu/register.cpp
+    src/backend/cpu/rope.cpp
+    src/backend/dispatch.cpp
+
+    src/ops/activation/activation.cpp
     src/ops/activation/softmax.cpp
+    src/ops/attention/causal_attention.cpp
+    src/ops/copy/copy.cpp
     src/ops/elementwise/elementwise.cpp
+    src/ops/embedding/embedding.cpp
+    src/ops/fill/fill.cpp
+    src/ops/layout/layout.cpp
+    src/ops/loss_fn/cross_entropy.cpp
     src/ops/matmul/matmul.cpp
     src/ops/norm/norm.cpp
+    src/ops/position_embedding/rope.cpp
     src/ops/reduction/reduction.cpp
-    src/ops/layout/layout.cpp
-    src/init/weight_init.cpp
-    src/modules/module.cpp
-    src/modules/linear.cpp
-    src/modules/rmsnorm.cpp
-    src/modules/embedding.cpp
+
+    src/nn/models/gpt.cpp
+    src/nn/models/layers/simple_decoder_layer.cpp
+    src/nn/models/model.cpp
+    src/nn/modules/embedding.cpp
+    src/nn/modules/linear.cpp
+    src/nn/modules/module.cpp
+    src/nn/modules/rmsnorm.cpp
+    src/nn/modules/weight_init.cpp
+
+    src/inference/cache_manager/kv_cache_manager.cpp
     src/inference/model_input.cpp
     src/inference/request.cpp
-    src/models/gpt.cpp
+
     src/config/config_parser.cpp
     src/config/inference_config.cpp
     src/config/model_config.cpp
-    src/models/model.cpp
+
     src/io/checkpoint.cpp
     src/io/legacy_checkpoint.cpp
-    src/models/layers/simple_decoder_layer.cpp
-    src/ops/attention/causal_attention.cpp
-    src/ops/embedding/embedding.cpp
-    src/ops/loss_fn/cross_entropy.cpp
-    src/ops/position_embedding/rope.cpp
-    src/tokenizer/byte_tokenizer.cpp
-    src/tokenizer/tokenizer.cpp
-    src/tokenizer/bpe_tokenizer.cpp
+
+    src/optim/adam.cpp
     src/optim/optimizer.cpp
     src/optim/sgd.cpp
-    src/optim/adam.cpp
-    src/ops/fill/fill.cpp
-    src/ops/copy/copy.cpp
-    src/backend/cpu/copy.cpp
-    src/backend/cpu/elementwise.cpp
-    src/backend/cpu/fill.cpp
-    src/backend/cpu/matmul.cpp
-    src/backend/cpu/reduction.cpp
-    src/tensor/tensor.cpp
-    src/tensor/check.cpp
-    src/tensor/print.cpp
-    src/utils/logger.cpp
-    src/runtime/memory.cpp
-    src/runtime/device_context.cpp
+
+    src/tokenizer/bpe_tokenizer.cpp
+    src/tokenizer/byte_tokenizer.cpp
+    src/tokenizer/tokenizer.cpp
 )
 
 target_link_libraries(mini_infer
@@ -124,7 +138,7 @@ target_include_directories(mini_infer
 if(ENABLE_CUDA)
     target_sources(mini_infer PRIVATE
         src/backend/cuda/register.cu
-        src/backend/common/cuda_layout.cpp
+        src/backend/cuda/cuda_layout.cpp
         src/backend/cuda/activation.cu
         src/backend/cuda/elementwise.cu
         src/backend/cuda/norm.cu

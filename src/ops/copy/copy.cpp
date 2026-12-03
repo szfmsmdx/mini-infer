@@ -4,13 +4,13 @@
 #include <stdexcept>
 #include <utility>
 
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/tensor/tensor.h"
 #include "backend/dispatch.h"
-#include "tensor/check.h"
-#include "mini_infer/autograd.h"
+#include "core/tensor/check.h"
+#include "mini_infer/core/autograd/autograd.h"
 #include "ops/copy/nodes.h"
-#include "runtime/memory.h"
-#include "tensor/tensor_impl.h"
+#include "core/runtime/memory.h"
+#include "core/tensor/tensor_impl.h"
 
 namespace mtensor {
 

@@ -7,9 +7,9 @@
 #include <device_launch_parameters.h>
 
 #include "ops/copy/kernels.h"
-#include "mini_infer/tensor/tensor.h"
-#include "backend/common/cuda_index.cuh"
-#include "runtime/cuda_check.h"
+#include "mini_infer/core/tensor/tensor.h"
+#include "backend/cuda/cuda_index.cuh"
+#include "core/runtime/cuda_check.h"
 
 namespace mtensor {
 

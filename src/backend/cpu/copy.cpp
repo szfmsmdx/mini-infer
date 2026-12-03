@@ -4,8 +4,8 @@
 #include <stdexcept>
 
 #include "ops/copy/kernels.h"
-#include "mini_infer/tensor/tensor.h"
-#include "backend/common/cpu_iteration.h"
+#include "mini_infer/core/tensor/tensor.h"
+#include "backend/cpu/cpu_iteration.h"
 
 namespace mtensor {
 

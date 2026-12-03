@@ -9,8 +9,8 @@
 #include <nlohmann/json.hpp>
 
 #include "io/legacy_checkpoint.h"
-#include "mini_infer/autograd.h"
-#include "mini_infer/models/gpt.h"
+#include "mini_infer/core/autograd/autograd.h"
+#include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/tokenizer/bpe_tokenizer.h"
 
 namespace mtensor {

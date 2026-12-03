@@ -8,7 +8,7 @@
 
 #include "ops/matmul/kernels.h"
 #include "mini_infer/ops/matmul.h"
-#include "runtime/cuda_check.h"
+#include "core/runtime/cuda_check.h"
 
 namespace mtensor {
 namespace {

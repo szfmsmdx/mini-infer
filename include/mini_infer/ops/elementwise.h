@@ -2,8 +2,8 @@
 
 #include <cstddef>
 
-#include "mini_infer/tensor/dtype.h"
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/tensor/dtype.h"
+#include "mini_infer/core/tensor/tensor.h"
 
 namespace mtensor {
 

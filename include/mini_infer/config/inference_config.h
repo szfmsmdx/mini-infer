@@ -3,7 +3,7 @@
 #include <cstddef>
 
 #include "mini_infer/config/common_config.h"
-#include "mini_infer/tensor/device.h"
+#include "mini_infer/core/tensor/device.h"
 
 namespace YAML {
 class Node;

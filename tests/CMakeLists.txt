@@ -40,7 +40,7 @@ add_executable(linear_cpu_test modules/linear_test.cpp)
 target_link_libraries(linear_cpu_test PRIVATE mini_infer)
 add_test(NAME linear_cpu_test COMMAND linear_cpu_test)
 
-add_executable(weight_init_test init/weight_init_test.cpp)
+add_executable(weight_init_test modules/weight_init_test.cpp)
 target_link_libraries(weight_init_test PRIVATE mini_infer)
 add_test(NAME weight_init_test COMMAND weight_init_test)
 

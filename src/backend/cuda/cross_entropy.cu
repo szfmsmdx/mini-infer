@@ -2,8 +2,8 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-#include "mini_infer/tensor/tensor.h"
-#include "runtime/cuda_check.h"
+#include "mini_infer/core/tensor/tensor.h"
+#include "core/runtime/cuda_check.h"
 
 namespace mtensor {
 namespace {

@@ -6,7 +6,7 @@
 #include <limits>
 #include <stdexcept>
 
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/tensor/tensor.h"
 
 namespace {
 
