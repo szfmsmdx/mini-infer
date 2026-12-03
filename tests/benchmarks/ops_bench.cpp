@@ -20,11 +20,11 @@
 #endif
 
 #include "bench_common.h"
-#include "mini_infer/autograd.h"
-#include "mini_infer/modules/linear.h"
+#include "mini_infer/core/autograd/autograd.h"
+#include "mini_infer/nn/modules/linear.h"
 #include "mini_infer/ops.h"
 #ifdef OPS_BENCH_CUDA
-#include "runtime/cuda_check.h"
+#include "core/runtime/cuda_check.h"
 #endif
 
 namespace {

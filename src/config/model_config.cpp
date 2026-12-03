@@ -2,7 +2,7 @@
 
 #include "mini_infer/config/model_config.h"
 #include "mini_infer/config/config_parser.h"
-#include "ops/common/attention_shape.h"
+#include "config/decoder_shape.h"
 
 namespace mtensor {
 

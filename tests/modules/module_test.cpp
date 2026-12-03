@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include "mini_infer/modules/module.h"
+#include "mini_infer/nn/modules/module.h"
 
 namespace {
 using namespace mtensor;

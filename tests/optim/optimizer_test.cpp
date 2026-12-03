@@ -16,8 +16,8 @@
 
 #include "mini_infer/optim/sgd.h"
 #include "mini_infer/optim/adam.h"
-#include "mini_infer/autograd.h"
-#include "mini_infer/modules/linear.h"
+#include "mini_infer/core/autograd/autograd.h"
+#include "mini_infer/nn/modules/linear.h"
 
 namespace {
 using namespace mtensor;

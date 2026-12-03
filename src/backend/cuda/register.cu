@@ -1,5 +1,5 @@
 #include "backend/dispatch.h"
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/tensor/tensor.h"
 #include "ops/activation/kernels.h"
 #include "ops/elementwise/kernels.h"
 #include "ops/copy/kernels.h"
@@ -7,7 +7,7 @@
 #include "ops/matmul/kernels.h"
 #include "ops/reduction/kernels.h"
 #include "ops/norm/kernels.h"
-#include "backend/common/cuda_layout.h"
+#include "backend/cuda/cuda_layout.h"
 
 namespace mtensor {
 void EmbeddingCUDA(const Tensor& weight, const Tensor& indices, Tensor& output);

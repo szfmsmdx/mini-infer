@@ -7,10 +7,10 @@
 #include <stdexcept>
 #include <vector>
 
-#include "mini_infer/autograd.h"
+#include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/ops/elementwise.h"
 #include "mini_infer/ops/reduction.h"
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/tensor/tensor.h"
 #include "reduction_extrema.h"
 
 namespace {

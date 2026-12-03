@@ -1,5 +1,5 @@
 #include "backend/dispatch.h"
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/tensor/tensor.h"
 #include "ops/activation/kernels.h"
 #include "ops/elementwise/kernels.h"
 #include "ops/copy/kernels.h"

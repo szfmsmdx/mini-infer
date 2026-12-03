@@ -4,9 +4,9 @@
 
 #include "mini_infer/ops/embedding.h"
 #include "backend/dispatch.h"
-#include "mini_infer/autograd.h"
+#include "mini_infer/core/autograd/autograd.h"
 #include "ops/common/input_checks.h"
-#include "tensor/check.h"
+#include "core/tensor/check.h"
 
 namespace mtensor {
 

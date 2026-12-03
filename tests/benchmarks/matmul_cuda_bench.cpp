@@ -16,8 +16,8 @@
 
 #include "bench_common.h"
 #include "ops/matmul/kernels.h"
-#include "mini_infer/tensor/tensor.h"
-#include "runtime/cuda_check.h"
+#include "mini_infer/core/tensor/tensor.h"
+#include "core/runtime/cuda_check.h"
 
 namespace {
 constexpr int kSamples = 10;

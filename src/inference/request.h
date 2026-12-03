@@ -4,8 +4,8 @@
 #include <cstdint>
 #include <vector>
 
-#include "mini_infer/tensor/layout_view.h"
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/tensor/layout_view.h"
+#include "mini_infer/core/tensor/tensor.h"
 
 namespace mtensor {
 

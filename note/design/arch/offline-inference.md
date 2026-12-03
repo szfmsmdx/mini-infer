@@ -152,7 +152,7 @@ Runner 持有 KV 存储。组 batch 只组序列信息，不复制历史 K/V，�
 
 ## 参考链接
 
-- [GPT 模型接口](../../../include/mini_infer/models/gpt.h)
+- [GPT 模型接口](../../../include/mini_infer/nn/models/gpt.h)
 - [增量推理讨论（Issue #17）](https://github.com/szfmsmdx/mini-infer/issues/17)
 - [vLLM V1 调度](https://docs.vllm.ai/en/stable/design/arch_overview/#scheduler)
 - [vLLM SchedulerOutput](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/sched/output.py)

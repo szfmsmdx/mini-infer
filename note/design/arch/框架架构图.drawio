@@ -33,7 +33,7 @@
                     <mxGeometry x="680" y="305" width="370" height="110" as="geometry"/>
                 </mxCell>
 
-                <mxCell id="l2" value="L2 自动微分层 src/autograd/" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=10;spacingTop=6;fontSize=13;fontStyle=1;fillColor=#fff0e0;strokeColor=#d79b00;dashed=1;" vertex="1" parent="1">
+                <mxCell id="l2" value="L2 自动微分层 src/core/autograd/" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=10;spacingTop=6;fontSize=13;fontStyle=1;fillColor=#fff0e0;strokeColor=#d79b00;dashed=1;" vertex="1" parent="1">
                     <mxGeometry x="1110" y="260" width="490" height="180" as="geometry"/>
                 </mxCell>
                 <mxCell id="l2_eng" value="&lt;b&gt;Autograd Engine&lt;/b&gt;&lt;br&gt;NoGradGuard (兼容 NogradNode) / ShouldRecordGrad&lt;br&gt;DFS 拓扑排序、input_needs_grad 剪枝、梯度累加&lt;br&gt;SavedTensor 版本校验" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" vertex="1" parent="1">
@@ -53,10 +53,10 @@
                     <mxGeometry x="1080" y="520" width="490" height="165" as="geometry"/>
                 </mxCell>
 
-                <mxCell id="l0" value="L0 核心底座与运行时层 src/tensor/ + src/runtime/" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=10;spacingTop=6;fontSize=13;fontStyle=1;fillColor=#e6f4ea;strokeColor=#82b366;dashed=1;" vertex="1" parent="1">
+                <mxCell id="l0" value="L0 核心底座与运行时层 src/core/tensor/ + src/core/runtime/" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=10;spacingTop=6;fontSize=13;fontStyle=1;fillColor=#e6f4ea;strokeColor=#82b366;dashed=1;" vertex="1" parent="1">
                     <mxGeometry x="60" y="750" width="1540" height="210" as="geometry"/>
                 </mxCell>
-                <mxCell id="l0_tensor" value="&lt;b&gt;Tensor 核心对象 (src/tensor/)&lt;/b&gt;&lt;br&gt;Tensor / TensorImpl / Storage / DataPtr&lt;br&gt;Dtype / Device / Scalar / ShapeView / StrideView&lt;br&gt;Check / Print" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
+                <mxCell id="l0_tensor" value="&lt;b&gt;Tensor 核心对象 (src/core/tensor/)&lt;/b&gt;&lt;br&gt;Tensor / TensorImpl / Storage / DataPtr&lt;br&gt;Dtype / Device / Scalar / ShapeView / StrideView&lt;br&gt;Check / Print" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
                     <mxGeometry x="90" y="800" width="680" height="130" as="geometry"/>
                 </mxCell>
                 <mxCell id="l0_runtime" value="&lt;b&gt;Runtime&lt;/b&gt;&lt;br&gt;CPUAllocator / CUDAAllocator / CUDAPool&lt;br&gt;DeviceContext / Synchronize / CopyBytes" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="1">

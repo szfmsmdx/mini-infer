@@ -6,7 +6,7 @@
 
 训练和推理共用 Tensor、算子和模型。
 
-`ops/` 提供统一的算子入口，由 CPU 或 CUDA 后端执行计算；训练时由 `autograd/` 执行反向传播。
+`ops/` 提供统一的算子入口，由 CPU 或 CUDA 后端执行计算；训练时由 `core/autograd/` 执行反向传播。
 
 推理引擎负责请求调度和 KV 缓存管理，不依赖训练示例。
 
@@ -14,20 +14,20 @@
 mini_infer/
 ├── include/mini_infer/  # Tensor、dtype、Scalar、Autograd、算子和网络模块的公开头文件
 ├── src/
-│   ├── tensor/          # Tensor 存储所有权、元数据与内部校验
+│   ├── core/
+│   │   ├── tensor/      # Tensor 存储所有权、元数据与内部校验
+│   │   ├── autograd/    # 建图开关与反向引擎
+│   │   └── runtime/     # 分配器、显存池、复制、设备同步与日志
 │   ├── ops/             # 按类别组织算子入口、参数校验与反向节点
-│   ├── modules/         # Module 和持有权重的组件：Linear、RMSNorm、Embedding
-│   ├── init/            # 参数初始化所用的随机采样
+│   ├── backend/         # KernelTable 分发、CPU/CUDA 计算实现
+│   ├── nn/
+│   │   ├── modules/     # Module、网络组件与参数初始化
+│   │   └── models/      # 模型构造与前向；layers/ 存放组合层
+│   ├── inference/       # 请求、模型输入与 cache_manager/
 │   ├── config/          # 模型配置识别与校验
 │   ├── io/              # checkpoint 保存与加载
-│   ├── models/          # 模型构造与前向
-│   │   └── layers/      # 组合模块实现模型层，如 SimpleDecoderLayer
 │   ├── tokenizer/       # 字节 tokenizer 和 BPE
-│   ├── optim/           # SGD、Adam 的参数更新与优化器状态
-│   ├── autograd/        # 建图开关与反向引擎
-│   ├── backend/         # KernelTable 分发、CPU/CUDA 计算实现
-│   ├── runtime/         # 分配器、显存池、复制和设备同步
-│   └── utils/           # 日志
+│   └── optim/           # SGD、Adam 的参数更新与优化器状态
 ├── tests/               # CPU/CUDA 正确性测试与独立 benchmark
 ├── examples/nanogpt/    # BPE GPT 的训练、续写和语料准备
 ├── 3rdparty/            # benchmark 使用的 ggml

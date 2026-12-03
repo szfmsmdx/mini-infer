@@ -63,9 +63,9 @@
 ## 参考链接
 
 - [项目结构与用法](README.md)
-- [Tensor 存储、布局与迁移](src/tensor/README.md)
+- [Tensor 存储、布局与迁移](src/core/tensor/README.md)
 - [算子入口与后端](src/ops/README.md)
-- [Autograd 与版本检查](src/autograd/README.md)
+- [Autograd 与版本检查](src/core/autograd/README.md)
 - [GPT 训练、checkpoint 与续写](examples/nanogpt/README.md)
 - [构建、测试与基准](tests/README.md)
 - [CI、覆盖率特批和 Draft 状态](ci/README.md)

@@ -11,7 +11,7 @@
 | `matmul/`、`reduction/`、`norm/` | 矩阵乘、归约、RMSNorm |
 | `attention/`、`embedding/`、`loss_fn/`、`position_embedding/` | 因果注意力、词嵌入、交叉熵、RoPE |
 | `copy/`、`fill/`、`layout/` | 存储复制、设备和 dtype 转换、填充与视图 |
-| `common/` | 输入校验、广播与注意力形状检查；stride 索引见 `src/backend/common/` |
+| `common/` | 输入校验、广播与注意力形状检查；stride 索引见 `src/backend/cpu/` 和 `src/backend/cuda/` |
 
 算子入口和反向节点按类别放在 `src/ops/`，计算实现放在 `src/backend/cpu/` 和 `src/backend/cuda/`。同一设备上的前后向放在同一个实现文件，例如 `elementwise.cpp` 和 `elementwise.cu`。
 
@@ -21,12 +21,12 @@ RoPE 的公开声明在 [`mini_infer/ops/position_embedding.h`](../../include/mi
 
 | 公共步骤 | 位置 | 调用范围 |
 | --- | --- | --- |
-| 连续布局 | `src/tensor/tensor.cpp`、`layout/layout.cpp` | Tensor 构造和 reshape |
+| 连续布局 | `src/core/tensor/tensor.cpp`、`layout/layout.cpp` | Tensor 构造和 reshape |
 | `PrepareBinaryInputs()` | `elementwise/elementwise.cpp` | add、sub、mul、div 的检查和广播准备 |
-| `Tensor::MakeView()` | `src/tensor/tensor.cpp` | 视图操作的共享存储、独立梯度元数据和元素偏移校验 |
-| `GetAllocator()`、`CopyBytes()` | `src/runtime/memory.*` | 分配数据、绑定释放器、复制连续字节 |
-| `ForEachOffset()` | `src/backend/common/cpu_iteration.h` | CPU 逐元素算子和 dtype 转换的 stride 遍历 |
-| `LaunchUnary()`、`LaunchBackward()` | `src/backend/common/cuda_unary.cuh` | 一元算子的 CUDA 启动参数和 stride 准备 |
+| `Tensor::MakeView()` | `src/core/tensor/tensor.cpp` | 视图操作的共享存储、独立梯度元数据和元素偏移校验 |
+| `GetAllocator()`、`CopyBytes()` | `src/core/runtime/memory.*` | 分配数据、绑定释放器、复制连续字节 |
+| `ForEachOffset()` | `src/backend/cpu/cpu_iteration.h` | CPU 逐元素算子和 dtype 转换的 stride 遍历 |
+| `LaunchUnary()`、`LaunchBackward()` | `src/backend/cuda/cuda_unary.cuh` | 一元算子的 CUDA 启动参数和 stride 准备 |
 
 视图的形状推导、参数检查和 Node 状态保存仍由对应操作完成。CPU 遍历回调负责元素计算，偏移单位为元素；连续输入的 rsqrt 快路径直接循环。CUDA 启动函数使用编译期 Kernel 参数，共用线程块和布局参数准备。
 
@@ -99,7 +99,7 @@ add(a, b)                                src/ops/elementwise/elementwise.cpp
 
 CUDA 启动函数按 dtype 分发 kernel。输入指针指向各视图的首元素，shape 和 stride 作为 `CUDALayout` 按值传入。
 
-`mini_infer/ops/elementwise.h` 包含 `mini_infer/tensor/tensor.h`。Tensor 运算符在头文件里声明，在 `src/ops/elementwise/elementwise.cpp` 中转发给对应算子。
+`mini_infer/ops/elementwise.h` 包含 `mini_infer/core/tensor/tensor.h`。Tensor 运算符在头文件里声明，在 `src/ops/elementwise/elementwise.cpp` 中转发给对应算子。
 
 ### 按 dtype 分发
 

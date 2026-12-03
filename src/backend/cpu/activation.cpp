@@ -6,8 +6,8 @@
 #include <type_traits>
 
 #include "ops/activation/kernels.h"
-#include "mini_infer/tensor/tensor.h"
-#include "backend/common/cpu_iteration.h"
+#include "mini_infer/core/tensor/tensor.h"
+#include "backend/cpu/cpu_iteration.h"
 #include "mini_infer/ops/elementwise.h"
 
 namespace mtensor {

@@ -3,7 +3,7 @@
 #include <utility>
 
 #include "mini_infer/optim/sgd.h"
-#include "mini_infer/autograd.h"
+#include "mini_infer/core/autograd/autograd.h"
 
 namespace mtensor {
 

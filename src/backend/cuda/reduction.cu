@@ -7,11 +7,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/tensor/tensor.h"
 #include "mini_infer/ops/elementwise.h"
 #include "ops/reduction/kernels.h"
-#include "backend/common/cuda_index.cuh"
-#include "runtime/cuda_check.h"
+#include "backend/cuda/cuda_index.cuh"
+#include "core/runtime/cuda_check.h"
 
 namespace mtensor {
 namespace {

@@ -2,7 +2,7 @@
 #include <cuda_runtime.h>
 
 #include "mini_infer/ops/position_embedding.h"
-#include "runtime/cuda_check.h"
+#include "core/runtime/cuda_check.h"
 
 namespace mtensor {
 namespace {

@@ -9,10 +9,10 @@
 #include <cuda_runtime_api.h>
 #endif
 
-#include "mini_infer/autograd.h"
+#include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/config/config_parser.h"
 #include "mini_infer/config/inference_config.h"
-#include "mini_infer/models/gpt.h"
+#include "mini_infer/nn/models/gpt.h"
 #include "inference/request.h"
 
 namespace {

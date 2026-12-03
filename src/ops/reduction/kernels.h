@@ -2,9 +2,9 @@
 
 #include <cstddef>
 
-#include "backend/common/cuda_layout.h"
-#include "mini_infer/tensor/layout_view.h"
-#include "mini_infer/tensor/dtype.h"
+#include "backend/cuda/cuda_layout.h"
+#include "mini_infer/core/tensor/layout_view.h"
+#include "mini_infer/core/tensor/dtype.h"
 
 namespace mtensor {
 

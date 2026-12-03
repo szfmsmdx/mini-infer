@@ -3,8 +3,8 @@
 #include <utility>
 
 #include "mini_infer/optim/optimizer.h"
-#include "mini_infer/autograd.h"
-#include "tensor/check.h"
+#include "mini_infer/core/autograd/autograd.h"
+#include "core/tensor/check.h"
 
 namespace mtensor {
 

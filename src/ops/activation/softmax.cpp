@@ -3,8 +3,8 @@
 
 #include "mini_infer/ops/activation.h"
 #include "backend/dispatch.h"
-#include "mini_infer/autograd.h"
-#include "tensor/check.h"
+#include "mini_infer/core/autograd/autograd.h"
+#include "core/tensor/check.h"
 
 namespace mtensor {
 

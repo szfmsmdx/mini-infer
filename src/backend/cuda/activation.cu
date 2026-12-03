@@ -8,9 +8,9 @@
 #include <cuda_runtime.h>
 
 #include "ops/activation/kernels.h"
-#include "mini_infer/tensor/tensor.h"
-#include "backend/common/cuda_index.cuh"
-#include "backend/common/cuda_unary.cuh"
+#include "mini_infer/core/tensor/tensor.h"
+#include "backend/cuda/cuda_index.cuh"
+#include "backend/cuda/cuda_unary.cuh"
 #include "mini_infer/ops/elementwise.h"
 
 namespace mtensor {

@@ -61,9 +61,9 @@ Tensor ─(shared_ptr)─→ TensorImpl
 
 Tensor 通过 `GetAllocator(device)` 申请 `Storage`。CUDA 临时 Tensor 频繁分配与释放，缓存池通过复用已归还的块减少 `cudaMalloc` / `cudaFree` 调用。
 
-因此将分配策略收口到 `src/runtime/`：
+因此将分配策略收口到 `src/core/runtime/`：
 
-- **统一接口**：`Allocator::allocate(std::size_t nbytes) -> DataPtr` 位于 `include/mini_infer/tensor/allocator.h`。
+- **统一接口**：`Allocator::allocate(std::size_t nbytes) -> DataPtr` 位于 `include/mini_infer/core/tensor/allocator.h`。
 - **CPU 分配器**：包装 `std::malloc` / `std::free`。
 - **CUDA 分配器与显存池（`CUDAAllocator` 与 `CUDAPool`）**：默认启用按大小分桶的显存块缓存池（256 字节对齐、向上取整到分桶粒度），`DataPtr` 的 deleter 将释放的内存归还给缓存池而非立即 `cudaFree`；归还时在默认流上记录事件，事件完成后该块才可复用。`EmptyCUDACache()` 回收缓存块。当前显存池用于当前设备的默认流。
 - **`Tensor` 和 `Storage` 不持有 `cudaStream_t`**：`DeviceContext` 提供默认流和同步接口；`Tensor` 只描述数据位置和设备类型。
@@ -73,7 +73,7 @@ Tensor 通过 `GetAllocator(device)` 申请 `Storage`。CUDA 临时 Tensor 频�
 kernel 运行在设备上，无法读取主机上的 `TensorImpl`。当前沿用按值传参方案：
 
 - 维数上限 `kMaxDim = 8`，由 `ShapeView` / `StrideView` 在 CPU 侧借用只读视图。
-- 启动 CUDA kernel 时，由 `src/backend/common/cuda_layout.h` 将 `dim`、`contiguous`、`shape[8]`、`stride[8]` 打包进 POD 结构 `CUDALayout` 按值传入 kernel，不在显存中维护额外的布局副本。
+- 启动 CUDA kernel 时，由 `src/backend/cuda/cuda_layout.h` 将 `dim`、`contiguous`、`shape[8]`、`stride[8]` 打包进 POD 结构 `CUDALayout` 按值传入 kernel，不在显存中维护额外的布局副本。
 
 ### 5. 原地修改与 `SavedTensor` 版本检查
 
@@ -83,7 +83,7 @@ kernel 运行在设备上，无法读取主机上的 `TensorImpl`。当前沿用
 - **统一封装 `SavedTensor`**：替代旧版在各个 `AutogradNode` 里手写 `uint64_t versions[]` 和 `CheckVersion` 的脆弱做法。
 
 ```cpp
-// include/mini_infer/autograd.h
+// include/mini_infer/core/autograd/autograd.h
 class SavedTensor {
 public:
     SavedTensor() = default;
@@ -113,11 +113,11 @@ L3 算子门面 (src/ops/)
 
 | 层次 | 职责 | 禁止跨越的边界 |
 | --- | --- | --- |
-| `src/tensor/` | `Tensor` 构造、布局查询、元数据与 `autograd_meta` 槽位 | 不含 CUDA 语法，不直接写算子计算逻辑 |
-| `src/runtime/` | `Allocator`、CUDA 显存池、`DeviceContext`、`CopyBytes`、`CUDA_CHECK` | 不认识算子与 `AutogradNode` |
+| `src/core/tensor/` | `Tensor` 构造、布局查询、元数据与 `autograd_meta` 槽位 | 不含 CUDA 语法，不直接写算子计算逻辑 |
+| `src/core/runtime/` | `Allocator`、CUDA 显存池、`DeviceContext`、`CopyBytes`、`CUDA_CHECK` | 不认识算子与 `AutogradNode` |
 | `src/ops/` | 对外/对内算子入口、`*_out` 与 `AutogradNode` 定义 | **严禁出现 `#ifdef ENABLE_CUDA` 或直接写 CPU/CUDA 计算细节** |
 | `src/backend/` | `KernelTable` 分发及 `cpu/`、`cuda/` 纯计算内核（含前向与反向） | 后端完成数值计算，反向节点在算子入口创建 |
-| `src/autograd/` | `NoGradGuard`、`SavedTensor`、DFS 拓扑反向引擎 | 不感知硬件设备类型 |
+| `src/core/autograd/` | `NoGradGuard`、`SavedTensor`、DFS 拓扑反向引擎 | 不感知硬件设备类型 |
 
 ## 三、头文件与内部模块结构
 

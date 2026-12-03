@@ -9,7 +9,7 @@
 #endif
 
 #include "mini_infer/ops/activation.h"
-#include "mini_infer/autograd.h"
+#include "mini_infer/core/autograd/autograd.h"
 
 namespace {
 using namespace mtensor;

@@ -7,7 +7,7 @@
 #include <cuda_runtime.h>
 #endif
 
-#include "mini_infer/modules/linear.h"
+#include "mini_infer/nn/modules/linear.h"
 
 namespace {
 using namespace mtensor;

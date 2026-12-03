@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "mini_infer/autograd.h"
+#include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/ops/reduction.h"
 
 namespace mtensor::test {

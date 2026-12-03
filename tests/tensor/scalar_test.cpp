@@ -5,10 +5,10 @@
 #include <stdexcept>
 #include <type_traits>
 
-#include "mini_infer/autograd.h"
+#include "mini_infer/core/autograd/autograd.h"
 #include "ops/reduction/nodes.h"
-#include "mini_infer/tensor/scalar.h"
-#include "mini_infer/tensor/tensor.h"
+#include "mini_infer/core/tensor/scalar.h"
+#include "mini_infer/core/tensor/tensor.h"
 
 namespace {
 

@@ -3,9 +3,9 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include "mini_infer/autograd.h"
-#include "mini_infer/tensor/tensor.h"
-#include "tensor/check.h"
+#include "mini_infer/core/autograd/autograd.h"
+#include "mini_infer/core/tensor/tensor.h"
+#include "core/tensor/check.h"
 
 namespace mtensor {
 

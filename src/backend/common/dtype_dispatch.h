@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include "mini_infer/tensor/dtype.h"
+#include "mini_infer/core/tensor/dtype.h"
 
 namespace mtensor {
 

@@ -78,7 +78,7 @@ ctest --test-dir build/tests -C Release -R '^optimizer' --output-on-failure
 模型和优化器都保存参数的共享 Tensor 句柄。
 
 ```cpp
-#include "mini_infer/modules/linear.h"
+#include "mini_infer/nn/modules/linear.h"
 #include "mini_infer/optim/adam.h"
 
 // x、target、weight、bias 已在选定设备上创建为 FP32 Tensor。
