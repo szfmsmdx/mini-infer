@@ -23,7 +23,16 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(quality.assess(files, {}), (1, 1, 0, 0, [], False))
         for name in ("src/unused.cpp", "include/new.h", "src/backend/cuda/kernel.cu"):
             with self.subTest(name=name):
-                self.assertEqual(quality.assess(files, {name: [[1, 3]]})[-2:], ([name], True))
+                self.assertEqual(quality.assess(files, {name: [[1, 3]]}), (1, 1, 0, 3, [name], True))
+
+    def test_cuda_uses_the_same_patch_threshold(self):
+        files = {"src/cpu.cpp": dict.fromkeys(range(1, 8), True)}
+        changed = {"src/cpu.cpp": [[1, 7]], "src/kernel.cu": [[1, 3]],
+                   "examples/config.yaml": [[1, 20]], "README.md": [[1, 20]],
+                   "tests/kernel_test.cu": [[1, 20]]}
+        self.assertEqual(quality.assess(files, changed), (7, 7, 7, 10, ["src/kernel.cu"], False))
+        changed["src/kernel.cu"] = [[1, 4]]
+        self.assertTrue(quality.assess(files, changed)[-1])
 
     def test_report_merges_hits_and_rejects_empty_measurement(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -69,7 +78,7 @@ class GitChanges(unittest.TestCase):
         self.commit()
         new = old.rename("src/renamed.cpp")
         self.commit()
-        self.assertEqual(quality.changes("HEAD~1"), ({}, set()))
+        self.assertEqual(quality.changes("HEAD~1"), ({}, {}))
         new.write_text(new.read_text().replace("variable_4", "replacement"))
         self.commit()
         self.assertEqual(quality.changes("HEAD~2")[0], {"src/renamed.cpp": [[5, 5]]})
@@ -87,16 +96,17 @@ class GitChanges(unittest.TestCase):
         self.commit()
         changed, cuda = quality.changes("HEAD~1")
         self.assertEqual(changed, {"src/runtime.cpp": [[3, 3]]})
-        self.assertEqual(cuda, {"src/kernel.cu", "src/helper.cuh", "src/runtime.cpp"})
-        self.assertTrue(quality.assess({"src/runtime.cpp": {6: True}}, changed, cuda)[-1])
+        self.assertEqual(cuda, {"src/runtime.cpp": {3}})
+        self.assertEqual(quality.assess({"src/runtime.cpp": {6: True}}, changed, cuda),
+                         (1, 1, 0, 1, ["src/runtime.cpp"], True))
         mixed.write_text(mixed.read_text().replace("new_gpu();\n", ""))
         self.commit()
-        self.assertEqual(quality.changes("HEAD~1"), ({}, {"src/runtime.cpp"}))
+        self.assertEqual(quality.changes("HEAD~1"), ({}, {}))
         mixed.write_text(mixed.read_text().replace("#if OTHER", "// note\n#if OTHER").replace("cpu();", "cpu2();"))
         self.commit()
         self.assertFalse(quality.changes("HEAD~1")[1])
 
-    def test_na_patch_requires_approval_for_prs(self):
+    def test_na_patch_does_not_require_approval(self):
         Path("src/a.cpp").write_text("void f() {}\n")
         self.commit()
         report, output, summary = map(Path, (".git/report.xml", ".git/out", ".git/summary"))
@@ -107,7 +117,7 @@ class GitChanges(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("# Update\n")
             self.commit()
-            for event, expected in (("pull_request", "true"), ("push", "false")):
+            for event in ("pull_request", "push"):
                 with self.subTest(filename=filename, event=event), patch.dict(
                         os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output),
                         GITHUB_STEP_SUMMARY=str(summary)), patch(
@@ -115,7 +125,7 @@ class GitChanges(unittest.TestCase):
                     output.write_text("")
                     summary.write_text("")
                     quality.main()
-                    self.assertEqual(output.read_text().strip(), f"waiver={expected}")
+                    self.assertEqual(output.read_text().strip(), "waiver=false")
                     self.assertIn("| PR additions | N/A", summary.read_text())
 
     def test_push_reports_low_coverage_without_requesting_approval(self):
