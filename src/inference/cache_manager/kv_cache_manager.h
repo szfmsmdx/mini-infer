@@ -4,4 +4,4 @@ namespace mtensor {
 
 class KVCacheManager;
 
-}  // namespace mtensor
+} // namespace mtensor

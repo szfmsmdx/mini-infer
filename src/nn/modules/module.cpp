@@ -7,13 +7,19 @@
 
 namespace mtensor {
 
-Module::Module(std::string name, std::string_view initializer_name) : name_(std::move(name)) {
+Module::Module(std::string name, std::string_view initializer_name)
+    : name_(std::move(name)) {
     if (initializer_name.empty()) return;
-    if (initializer_name == "normal") init_kind_ = Init::kNormal;
-    else if (initializer_name == "uniform") init_kind_ = Init::kUniform;
-    else if (initializer_name == "kaiming_normal") init_kind_ = Init::kKaimingNormal;
-    else if (initializer_name == "kaiming_uniform") init_kind_ = Init::kKaimingUniform;
-    else throw std::invalid_argument(name_ + ": unknown weight initializer: " + std::string(initializer_name));
+    if (initializer_name == "normal")
+        init_kind_ = Init::kNormal;
+    else if (initializer_name == "uniform")
+        init_kind_ = Init::kUniform;
+    else if (initializer_name == "kaiming_normal")
+        init_kind_ = Init::kKaimingNormal;
+    else if (initializer_name == "kaiming_uniform")
+        init_kind_ = Init::kKaimingUniform;
+    else
+        throw std::invalid_argument(name_ + ": unknown weight initializer: " + std::string(initializer_name));
 }
 
 void Module::initialize_named_weight(float* values, std::size_t count, int fan_in, int fan_out) const {
@@ -28,8 +34,10 @@ void Module::initialize_named_weight(float* values, std::size_t count, int fan_i
             count % fan_in != 0) {
             throw std::invalid_argument(name_ + ": Kaiming initialization requires a two-dimensional weight");
         }
-        if (init_kind_ == Init::kKaimingNormal) weight_init::kaiming_normal_(values, rng, fan_in, fan_out);
-        else weight_init::kaiming_uniform_(values, rng, fan_in, fan_out);
+        if (init_kind_ == Init::kKaimingNormal)
+            weight_init::kaiming_normal_(values, rng, fan_in, fan_out);
+        else
+            weight_init::kaiming_uniform_(values, rng, fan_in, fan_out);
     }
 }
 

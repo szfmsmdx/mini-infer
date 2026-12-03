@@ -62,7 +62,11 @@ private:
     void check_registration_name(const std::string& name) const;
 
     std::string name_;
-    enum class Init { kDefault, kNormal, kUniform, kKaimingNormal, kKaimingUniform };
+    enum class Init { kDefault,
+                      kNormal,
+                      kUniform,
+                      kKaimingNormal,
+                      kKaimingUniform };
     Init init_kind_ = Init::kDefault;
     std::vector<std::pair<std::string, Tensor>> parameters_;
     std::vector<NamedChild> children_;

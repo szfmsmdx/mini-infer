@@ -28,5 +28,5 @@ void kaiming_normal_(float* values, std::mt19937& rng, int fan_in, int fan_out,
 // 调用方持有 rng；层在构造期间立即消费初始化器。
 WeightInitializer make_normal_initializer(std::mt19937& rng, float stddev);
 
-}  // namespace weight_init
-}  // namespace mtensor
+} // namespace weight_init
+} // namespace mtensor

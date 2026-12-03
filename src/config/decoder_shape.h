@@ -16,4 +16,4 @@ inline int CheckedDecoderHeads(int channels, int heads, const char* message) {
     return heads;
 }
 
-}  // namespace mtensor
+} // namespace mtensor

@@ -68,15 +68,18 @@ void CheckNamedInitializers() {
     const RMSNorm random_scale(16, 1e-5f, Device::kCPU, "uniform");
     check_range(random_scale.parameters()[0], 0.0f, 1.0f);
     const auto expect_invalid = [](auto make_layer) {
-        try { make_layer(); }
-        catch (const std::invalid_argument&) { return; }
+        try {
+            make_layer();
+        } catch (const std::invalid_argument&) {
+            return;
+        }
         throw std::runtime_error("invalid initializer accepted");
     };
     expect_invalid([] { Linear invalid(8, 4, "unknown"); });
     expect_invalid([] { RMSNorm scale(8, 1e-5f, Device::kCPU, "kaiming_normal"); });
 }
 
-}  // namespace
+} // namespace
 
 int main() {
     try {
