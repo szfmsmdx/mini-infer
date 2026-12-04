@@ -106,9 +106,11 @@ add_library(mini_infer STATIC
     src/nn/modules/rmsnorm.cpp
     src/nn/modules/weight_init.cpp
 
-    src/inference/cache_manager/kv_cache_manager.cpp
+    src/inference/block_manager.cpp
+    src/inference/cache_manager.cpp
     src/inference/model_input.cpp
     src/inference/request.cpp
+    src/inference/scheduler.cpp
 
     src/config/config_parser.cpp
     src/config/inference_config.cpp
