@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "inference/block_manager.h"
 #include "mini_infer/core/tensor/layout_view.h"
 #include "mini_infer/core/tensor/tensor.h"
 
@@ -16,6 +17,7 @@ public:
     const std::vector<std::int32_t>& token_ids() const noexcept { return token_ids_; }
     std::size_t prompt_len() const noexcept { return prompt_len_; }
     std::size_t num_computed_tokens() const noexcept { return num_computed_tokens_; }
+    std::size_t num_blocks() const noexcept { return block_ids_.size(); }
 
     // 将本轮 token 复制到指定设备上的一维 Int32 Tensor；count 为 0 时返回空 Tensor。
     Tensor next_input_tokens(std::size_t count, Device device = Device::kCPU) const;
@@ -26,7 +28,9 @@ public:
     void append_tokens(LayoutView<std::int32_t> token_ids);
 
 private:
+    friend class CacheManager;
     std::vector<std::int32_t> token_ids_;
+    std::vector<BlockId> block_ids_; // 按 token 顺序记录请求实际持有的 KV 块号。
     std::size_t prompt_len_;
     std::size_t num_computed_tokens_ = 0;
 };

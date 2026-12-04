@@ -1,0 +1,140 @@
+#include <array>
+#include <initializer_list>
+#include <limits>
+#include <picosha2.h>
+#include <stdexcept>
+
+#include "inference/block_manager.h"
+#include "core/runtime/memory.h"
+
+namespace mtensor {
+namespace {
+
+std::size_t BlockBytes(std::size_t block_size, int num_layers, int kv_width, Dtype dtype) {
+    const std::size_t element_bytes = dtype_size(dtype);
+    if (block_size == 0 || num_layers <= 0 || kv_width <= 0 || element_bytes == 0) {
+        throw std::invalid_argument("Invalid KV block dimensions or dtype");
+    }
+
+    std::size_t bytes = 2 * element_bytes; // 每个位置同时存 K 和 V。
+    for (std::size_t extent : {block_size, static_cast<std::size_t>(num_layers), static_cast<std::size_t>(kv_width)}) {
+        if (bytes > std::numeric_limits<std::size_t>::max() / extent) {
+            throw std::overflow_error("KV block byte size exceeds size_t");
+        }
+        bytes *= extent;
+    }
+    return bytes;
+}
+
+std::int64_t HashBlock(std::int64_t prefix_hash, const std::vector<std::int32_t>& block_token_ids) {
+    // 固定小端编码：先写 8 字节前驱哈希，再按顺序写每个 4 字节 token ID。
+    picosha2::hash256_one_by_one hash;
+    auto write_le = [&hash](auto word) {
+        std::array<std::uint8_t, sizeof(word)> bytes;
+        for (auto& byte : bytes) {
+            byte = static_cast<std::uint8_t>(word);
+            word >>= 8;
+        }
+        hash.process(bytes.begin(), bytes.end());
+    };
+    write_le(static_cast<std::uint64_t>(prefix_hash));
+    for (auto id : block_token_ids) write_le(static_cast<std::uint32_t>(id));
+    hash.finish();
+
+    // 沿用前驱字段的 int64_t 类型：取摘要的前 63 位，-1 始终保留给根。
+    std::array<std::uint8_t, 8> digest;
+    hash.get_hash_bytes(digest.begin(), digest.end());
+    std::uint64_t key = 0;
+    for (auto byte : digest) key = (key << 8) | byte;
+    return static_cast<std::int64_t>(key >> 1);
+}
+
+} // namespace
+
+// ----------------------------- Block -----------------------------
+Block::Block(BlockId id, std::size_t block_bytes, const Allocator& allocator)
+    : id_(id), data_ptr_(allocator.allocate(block_bytes)) {}
+
+std::int64_t Block::get_hash() const {
+    if (!is_full()) throw std::logic_error("Cannot hash a block before it is full");
+    return HashBlock(prefix_block_hash_, token_ids_);
+}
+
+bool Block::is_pinned() const noexcept {
+    return ref_count_ > 0;
+}
+
+void Block::reset() noexcept {
+    token_ids_.clear();
+    prefix_block_hash_ = -1;
+}
+
+// ----------------------------- Block Manager -----------------------------
+BlockManager::BlockManager(std::size_t budget_bytes, std::size_t block_size, int num_layers, int kv_width,
+                           Dtype dtype, Device device) {
+    const std::size_t block_bytes = BlockBytes(block_size, num_layers, kv_width, dtype);
+    if (Block::block_size() != 0 && Block::block_size() != block_size) {
+        throw std::invalid_argument("All block pools must use the same token capacity");
+    }
+    const std::size_t count = budget_bytes / block_bytes;
+    const Allocator& allocator = GetAllocator(device);
+
+    blocks_.reserve(count);
+    for (BlockId id = 0; id < count; ++id) {
+        blocks_.emplace_back(id, block_bytes, allocator);
+        free_blocks.push_back(id);
+    }
+    if (Block::block_size() == 0) Block::block_size_ = block_size;
+}
+
+std::size_t BlockManager::block_size() const noexcept {
+    return Block::block_size();
+}
+
+std::size_t BlockManager::num_blocks() const noexcept {
+    return blocks_.size();
+}
+
+std::size_t BlockManager::num_free_blocks() const noexcept {
+    return free_blocks.size();
+}
+
+bool BlockManager::can_allocate(std::size_t needed_blocks) const noexcept {
+    return needed_blocks <= num_free_blocks();
+}
+
+std::optional<std::vector<BlockId>> BlockManager::allocate(std::size_t num_blocks) {
+    if (!can_allocate(num_blocks)) return std::nullopt;
+
+    std::vector<BlockId> allocated_block_ids;
+    allocated_block_ids.reserve(num_blocks);
+    while (allocated_block_ids.size() < num_blocks) {
+        const BlockId id = free_blocks.front();
+        Block& block = blocks_[id];
+        // 相同前缀可能有多个物理副本，只删指向当前块号的映射。
+        if (!hash_to_id.empty() && block.is_full()) {
+            const auto cached = hash_to_id.find(block.get_hash());
+            if (cached != hash_to_id.end() && cached->second == id) {
+                hash_to_id.erase(cached);
+            }
+        }
+        block.reset();
+        ++block.ref_count_;
+        free_blocks.pop_front();
+        allocated_block_ids.push_back(id);
+    }
+    return allocated_block_ids;
+}
+
+std::optional<BlockId> BlockManager::match_block(std::int64_t& prefix_hash,
+                                                 const std::vector<std::int32_t>& block_token_ids) const {
+    if (block_token_ids.size() != block_size()) throw std::invalid_argument("Expected one full block of token IDs");
+    const auto block_hash = HashBlock(prefix_hash, block_token_ids);
+    const auto it = hash_to_id.find(block_hash);
+    if (it == hash_to_id.end()) return std::nullopt;
+
+    prefix_hash = block_hash;
+    return it->second;
+}
+
+} // namespace mtensor
