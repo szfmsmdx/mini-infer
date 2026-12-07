@@ -15,7 +15,7 @@
 #include "core/runtime/memory.h"
 #include "mini_infer/core/runtime/memory_pool.h"
 #include "core/runtime/cuda_check.h"
-#include "core/runtime/logger.h"
+#include "utils/logger.h"
 
 namespace mtensor {
 namespace {
