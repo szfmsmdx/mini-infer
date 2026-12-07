@@ -63,7 +63,6 @@ add_library(mini_infer STATIC
     src/core/autograd/autograd.cpp
     src/core/autograd/tensor_autograd.cpp
     src/core/runtime/device_context.cpp
-    src/core/runtime/logger.cpp
     src/core/runtime/memory.cpp
     src/core/tensor/check.cpp
     src/core/tensor/print.cpp
@@ -106,9 +105,11 @@ add_library(mini_infer STATIC
     src/nn/modules/rmsnorm.cpp
     src/nn/modules/weight_init.cpp
 
-    src/inference/cache_manager/kv_cache_manager.cpp
+    src/inference/block_manager.cpp
+    src/inference/cache_manager.cpp
     src/inference/model_input.cpp
     src/inference/request.cpp
+    src/inference/scheduler.cpp
 
     src/config/config_parser.cpp
     src/config/inference_config.cpp
@@ -124,6 +125,8 @@ add_library(mini_infer STATIC
     src/tokenizer/bpe_tokenizer.cpp
     src/tokenizer/byte_tokenizer.cpp
     src/tokenizer/tokenizer.cpp
+
+    src/utils/logger.cpp
 )
 
 target_link_libraries(mini_infer

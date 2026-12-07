@@ -20,6 +20,11 @@ if(ENABLE_CUDA)
     set_tests_properties(incremental_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+add_executable(kv_cache_cpu_test inference/kv_cache_test.cpp)
+target_link_libraries(kv_cache_cpu_test PRIVATE mini_infer)
+target_include_directories(kv_cache_cpu_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME kv_cache_cpu_test COMMAND kv_cache_cpu_test)
+
 add_executable(transformer_cpu_test ops/transformer_test.cpp)
 target_link_libraries(transformer_cpu_test PRIVATE mini_infer)
 add_test(NAME transformer_cpu_test COMMAND transformer_cpu_test)
