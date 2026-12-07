@@ -1,11 +1,58 @@
+from contextlib import redirect_stdout
+import io
+import json
 from pathlib import Path
 import os
 import subprocess
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
 import quality
+
+
+class LintPolicy(unittest.TestCase):
+    def test_lint_sources_include_project_users_of_headers_but_not_fetchcontent(self):
+        root = Path.cwd()
+        units = [
+            {"directory": str(root), "file": "src/a.cpp"},
+            {"directory": str(root / "src"), "file": "a.cpp"},
+            {"directory": str(root), "file": "tests/a_test.cpp"},
+            {"directory": str(root), "file": "build/generated/local.cpp"},
+            {"directory": str(root), "file": "build/lint/_deps/lib-src/a.cpp"},
+            {"directory": str(root.parent), "file": "outside.cpp"},
+        ]
+        self.assertEqual(quality.lint_sources(units, {"include/api.h": [[2, 3]]}), [
+            root / "src/a.cpp", root / "tests/a_test.cpp", root / "build/generated/local.cpp",
+        ])
+        self.assertEqual(quality.lint_sources(units, {"src/a.cpp": [[2, 3]]}), [root / "src/a.cpp"])
+
+    def test_parallel_lint_preserves_line_filter_and_reports_failed_unit(self):
+        changed = {"include/api.h": [[2, 3]]}
+        rendezvous = Barrier(2, timeout=10)
+
+        def run(args, **kwargs):
+            if args[0] == "clang-format-18":
+                return subprocess.CompletedProcess(args, 0)
+            self.assertEqual(args[0], "clang-tidy-18")
+            self.assertEqual(json.loads(args[-2].split("=", 1)[1]),
+                             [{"name": "/include/api.h", "lines": [[2, 3]]}])
+            rendezvous.wait()  # Neither invocation can finish before the other one starts.
+            name = Path(args[-1]).name
+            return subprocess.CompletedProcess(args, int(name == "second.cpp"), stdout=f"{name}\n".encode())
+
+        with tempfile.TemporaryDirectory() as directory, io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as output:
+            build = Path(directory)
+            (build / "compile_commands.json").write_text(json.dumps([
+                {"directory": str(Path.cwd()), "file": name}
+                for name in ("src/first.cpp", "src/second.cpp")
+            ]), encoding="utf-8")
+            with patch.object(quality.subprocess, "run", side_effect=run), redirect_stdout(output):
+                with self.assertRaises(subprocess.CalledProcessError) as failed:
+                    quality.lint(changed, build, jobs=2)
+            self.assertEqual(Path(failed.exception.cmd[-1]).name, "second.cpp")
+            self.assertTrue(output.buffer.getvalue().endswith(b"first.cpp\nsecond.cpp\n"))
 
 
 class CoveragePolicy(unittest.TestCase):

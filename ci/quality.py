@@ -1,11 +1,13 @@
 """Check the lines introduced by this change. Run from the repository root."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 
 
@@ -90,7 +92,22 @@ def changes(base):
     return changed, cuda
 
 
-def lint(changed, build):
+def lint_sources(units, host):
+    root = Path.cwd()
+    headers = any(Path(name).suffix in {".h", ".hpp"} for name in host)
+    sources = {}
+    for unit in units:
+        source = (Path(unit["directory"]) / unit["file"]).resolve()
+        if not source.is_relative_to(root):
+            continue
+        relative = source.relative_to(root)
+        # FetchContent libraries appear in the compilation database as their own targets.
+        if "_deps" not in relative.parts[:-1] and (headers or relative.as_posix() in host):
+            sources[source] = None
+    return list(sources)
+
+
+def lint(changed, build, jobs):
     for name, ranges in changed.items():
         args = [f"--lines={start}:{end}" for start, end in ranges]
         subprocess.run(["clang-format-18", "--dry-run", "--Werror", *args, "--", name], check=True)
@@ -99,18 +116,24 @@ def lint(changed, build):
     if not host:
         return
     filters = [{"name": "/" + name, "lines": ranges} for name, ranges in host.items()]
-    # A header can affect any translation unit. Restrict reported diagnostics to the diff.
-    headers = any(Path(name).suffix in {".h", ".hpp"} for name in host)
+    # A changed header still checks every project translation unit; report only diff diagnostics.
     units = json.loads((build / "compile_commands.json").read_text())
-    checked = set()
-    for unit in units:
-        source = (Path(unit["directory"]) / unit["file"]).resolve()
-        if not source.is_relative_to(Path.cwd()) or source in checked:
-            continue
-        if headers or source.relative_to(Path.cwd()).as_posix() in host:
-            subprocess.run(["clang-tidy-18", "-p", str(build), "--quiet",
-                            "--line-filter=" + json.dumps(filters), str(source)], check=True)
-            checked.add(source)
+    sources = lint_sources(units, host)
+    command = ["clang-tidy-18", "-p", str(build), "--quiet", "--line-filter=" + json.dumps(filters)]
+
+    def run_tidy(source):
+        return subprocess.run([*command, str(source)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    print(f"clang-tidy: {len(sources)} translation units, up to {jobs} parallel jobs", flush=True)
+    first_failure = None
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for result in pool.map(run_tidy, sources):
+            sys.stdout.buffer.write(result.stdout)
+            sys.stdout.flush()
+            if result.returncode and first_failure is None:
+                first_failure = result
+    if first_failure is not None:
+        first_failure.check_returncode()
 
 
 def coverage_lines(report):
@@ -166,10 +189,14 @@ def main():
     parser.add_argument("command", choices=["lint", "coverage"])
     parser.add_argument("base")
     parser.add_argument("input", type=Path)
+    parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1),
+                        help="concurrent clang-tidy jobs for lint (default: up to 4)")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
     changed, cuda = changes(args.base)
     if args.command == "lint":
-        lint(changed, args.input)
+        lint(changed, args.input, args.jobs)
         return
     hits, total, ph, pn, missing, waiver = assess(coverage_lines(args.input), changed, cuda)
     is_pr = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
