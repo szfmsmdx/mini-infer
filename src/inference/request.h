@@ -28,6 +28,7 @@ public:
     Tensor next_input_tokens(std::size_t count, Device device = Device::kCPU) const;
     // sample 结束后标记
     void mark_tokens_computed(std::size_t count);
+    void reset_computed_tokens() noexcept { num_computed_tokens_ = 0; }
     void append_token(std::int32_t token_id);
     // 批量追加外部结果；token_ids 不得引用本请求的 token 历史。
     void append_tokens(LayoutView<std::int32_t> token_ids);

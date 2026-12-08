@@ -4,7 +4,7 @@
             <root>
                 <mxCell id="0"/>
                 <mxCell id="1" parent="0"/>
-                <mxCell id="l4" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=10;spacingTop=6;fontSize=13;fontStyle=1;fillColor=#f5f5f5;strokeColor=#666666;dashed=1;" value="L4 模型、训练与单序列生成（训练与生成共用 GPT 权重）" vertex="1">
+                <mxCell id="l4" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=10;spacingTop=6;fontSize=13;fontStyle=1;fillColor=#f5f5f5;strokeColor=#666666;dashed=1;" value="L4 模型、训练与分页续写（训练与生成共用 GPT 权重）" vertex="1">
                     <mxGeometry height="190" width="1540" x="60" y="40" as="geometry"/>
                 </mxCell>
                 <mxCell id="l4_mod" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" value="&lt;b&gt;modules&lt;/b&gt;&lt;br&gt;Module / Linear / RMSNorm&lt;br&gt;Embedding" vertex="1">
@@ -16,7 +16,7 @@
                 <mxCell id="l4_train" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#82b366;" value="&lt;b&gt;optim (训练)&lt;/b&gt;&lt;br&gt;Optimizer / SGD / Adam&lt;br&gt;在 NoGradGuard 下原地更新参数" vertex="1">
                     <mxGeometry height="110" width="260" x="670" y="90" as="geometry"/>
                 </mxCell>
-                <mxCell id="l4_infer" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#fff2cc;strokeColor=#d6b656;" value="&lt;b&gt;examples/nanogpt&lt;/b&gt;&lt;br&gt;train_gpt / chat_gpt&lt;br&gt;GenerateGPT 按窗口前向和采样" vertex="1">
+                <mxCell id="l4_infer" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#fff2cc;strokeColor=#d6b656;" value="&lt;b&gt;inference / examples/nanogpt&lt;/b&gt;&lt;br&gt;Scheduler / 分页 KV 块池&lt;br&gt;train_gpt / chat_gpt" vertex="1">
                     <mxGeometry height="110" width="290" x="960" y="90" as="geometry"/>
                 </mxCell>
                 <mxCell id="l4_tok" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" value="&lt;b&gt;config / io / tokenizer&lt;/b&gt;&lt;br&gt;ModelConfig / LoadCheckpoint&lt;br&gt;ByteTokenizer / BPETokenizer" vertex="1">
@@ -25,7 +25,7 @@
                 <mxCell id="l3" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=10;spacingTop=6;fontSize=13;fontStyle=1;fillColor=#f3e8ff;strokeColor=#9673a6;dashed=1;" value="L3 算子门面层 src/ops/（纯 C++17，无 #ifdef ENABLE_CUDA，无手写设备分支）" vertex="1">
                     <mxGeometry height="180" width="1020" x="60" y="260" as="geometry"/>
                 </mxCell>
-                <mxCell id="l3_ops" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#e1d5e7;strokeColor=#9673a6;" value="&lt;b&gt;算子入口&lt;/b&gt;&lt;br&gt;elementwise / activation / matmul / norm / reduction&lt;br&gt;embedding / RoPE / causal_attention / cross_entropy&lt;br&gt;layout / copy / fill" vertex="1">
+                <mxCell id="l3_ops" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#e1d5e7;strokeColor=#9673a6;" value="&lt;b&gt;算子入口&lt;/b&gt;&lt;br&gt;elementwise / activation / matmul / norm / reduction&lt;br&gt;embedding / packed_rope / paged_causal_attention / cross_entropy&lt;br&gt;layout / copy / fill" vertex="1">
                     <mxGeometry height="110" width="560" x="90" y="305" as="geometry"/>
                 </mxCell>
                 <mxCell id="l3_nodes" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#e1d5e7;strokeColor=#9673a6;" value="&lt;b&gt;设备无关 AutogradNode&lt;/b&gt;&lt;br&gt;持有 SavedTensor（自动版本核对 + detach）&lt;br&gt;backward() 只调用 ops 或纯反向 KernelSlot" vertex="1">
@@ -80,7 +80,7 @@
                 <mxCell id="train_box" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=10;spacingTop=6;fontSize=13;fontStyle=1;fillColor=#f5f5f5;strokeColor=#82b366;dashed=1;" value="训练数据流：Eager 前向建图 + 设备无关反向传播" vertex="1">
                     <mxGeometry height="390" width="1560" x="60" y="40" as="geometry"/>
                 </mxCell>
-                <mxCell id="t1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" value="&lt;b&gt;GPT::forward(tokens)&lt;/b&gt;&lt;br&gt;Embedding → N × SimpleDecoderLayer&lt;br&gt;RoPE(pos_offset=0) + causal_attention" vertex="1">
+                <mxCell id="t1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" value="&lt;b&gt;GPT::forward(ModelInput)&lt;/b&gt;&lt;br&gt;Embedding → N × Decoder&lt;br&gt;packed_rope + 分页 Attention" vertex="1">
                     <mxGeometry height="100" width="260" x="90" y="95" as="geometry"/>
                 </mxCell>
                 <mxCell id="t2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#e1d5e7;strokeColor=#9673a6;" value="&lt;b&gt;算子入口&lt;/b&gt;&lt;br&gt;检查输入、准备输出&lt;br&gt;KernelTable 槽位按 device 分发" vertex="1">
@@ -98,7 +98,7 @@
                 <mxCell id="t6" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#f8cecc;strokeColor=#b85450;" value="&lt;b&gt;梯度累加与更新&lt;/b&gt;&lt;br&gt;按节点汇总输入梯度；本批反传结束后 Adam 更新权重" vertex="1">
                     <mxGeometry height="90" width="850" x="740" y="270" as="geometry"/>
                 </mxCell>
-                <mxCell id="infer_box" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=10;spacingTop=6;fontSize=13;fontStyle=1;fillColor=#f5f5f5;strokeColor=#d6b656;dashed=1;" value="生成数据流：载入 checkpoint，按最近的上下文窗口循环续写" vertex="1">
+                <mxCell id="infer_box" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=10;spacingTop=6;fontSize=13;fontStyle=1;fillColor=#f5f5f5;strokeColor=#d6b656;dashed=1;" value="分页 KV 续写数据流" vertex="1">
                     <mxGeometry height="390" width="1560" x="60" y="470" as="geometry"/>
                 </mxCell>
                 <mxCell id="i1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#fff2cc;strokeColor=#d6b656;" value="&lt;b&gt;LoadCheckpoint&lt;/b&gt;&lt;br&gt;恢复模型、参数与 tokenizer" vertex="1">
@@ -107,13 +107,13 @@
                 <mxCell id="i2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" value="&lt;b&gt;编码提示词&lt;/b&gt;&lt;br&gt;GenerateGPT 在 NoGradGuard 下&lt;br&gt;取得初始 token 序列" vertex="1">
                     <mxGeometry height="100" width="270" x="450" y="535" as="geometry"/>
                 </mxCell>
-                <mxCell id="i3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" value="&lt;b&gt;取当前窗口&lt;/b&gt;&lt;br&gt;取最近 context_length 个 token&lt;br&gt;构造一维 Int32 输入" vertex="1">
+                <mxCell id="i3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" value="&lt;b&gt;Scheduler::schedule()&lt;/b&gt;&lt;br&gt;首轮 prefill，后续逐 token decode&lt;br&gt;申请 KV 块并组装 ModelInput" vertex="1">
                     <mxGeometry height="100" width="320" x="770" y="535" as="geometry"/>
                 </mxCell>
-                <mxCell id="i4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#f8cecc;strokeColor=#b85450;" value="&lt;b&gt;GPT 完整前向&lt;/b&gt;&lt;br&gt;各层重算窗口内 Q/K/V&lt;br&gt;输出形状 [T, vocab_size]" vertex="1">
+                <mxCell id="i4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#f8cecc;strokeColor=#b85450;" value="&lt;b&gt;GPT 分页前向&lt;/b&gt;&lt;br&gt;按块地址读写 K/V&lt;br&gt;输出形状 [total_tokens, vocab_size]" vertex="1">
                     <mxGeometry height="90" width="640" x="450" y="700" as="geometry"/>
                 </mxCell>
-                <mxCell id="i5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#fff2cc;strokeColor=#d6b656;" value="&lt;b&gt;采样并追加&lt;/b&gt;&lt;br&gt;末位 logits 移到 CPU，按概率采样&lt;br&gt;追加 token；共生成 160 个 token 后解码" vertex="1">
+                <mxCell id="i5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#fff2cc;strokeColor=#d6b656;" value="&lt;b&gt;采样并提交&lt;/b&gt;&lt;br&gt;在 CPU 上对末位 logits 采样&lt;br&gt;update_from_output() 推进 KV 进度&lt;br&gt;窗口写满后重新 prefill" vertex="1">
                     <mxGeometry height="160" width="440" x="1150" y="535" as="geometry"/>
                 </mxCell>
                 <mxCell id="ta1" edge="1" parent="1" source="t1" style="endArrow=open;html=1;strokeWidth=2;" target="t2" value=""/>

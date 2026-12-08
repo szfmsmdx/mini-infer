@@ -219,6 +219,126 @@ void CheckSchedulerUpdateFromOutput() {
     Check(cache.get_computed_blocks(decode_probe).size() == 1, "decode publishes the block it just completed");
 }
 
+void CheckSchedulerReservesFirstDecodeSlot() {
+    auto blocks = MakeBlockPool(2);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache, 2);
+    Request first({11, 12, 13, 14}, 2);
+    Request second({21, 22, 23, 24}, 2);
+    const auto first_id = first.req_id();
+    const auto second_id = second.req_id();
+    scheduler.add_request(std::move(first));
+    scheduler.add_request(std::move(second));
+
+    for (const auto id : {first_id, second_id}) {
+        const auto prefill = scheduler.schedule();
+        Check(prefill.batches().size() == 1 && prefill.batches().front().req_id() == id &&
+                  prefill.batches().front().is_prefill() && blocks.num_free_blocks() == 0,
+              "prefill reserves the next decode block before admitting another request");
+        scheduler.update_from_output(prefill, ModelOutput{{{id, {}, 31}}});
+
+        const auto decode = scheduler.schedule();
+        Check(decode.batches().size() == 1 && decode.batches().front().req_id() == id &&
+                  decode.batches().front().is_decode() && decode.batches().front().kv_len() == 4,
+              "decode can use the reserved block while the pool is full");
+        scheduler.update_from_output(decode, ModelOutput{{{id, {}, 32}}});
+        Check(blocks.num_free_blocks() == 2, "finished request returns its blocks");
+    }
+    Check(!scheduler.has_unfinished_requests(), "both admitted requests finish in FIFO order");
+}
+
+void CheckSchedulerPreemptsAndReplays() {
+    auto blocks = MakeBlockPool(4);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache, 2);
+    Request first({11, 12, 13, 14}, 6);
+    Request second({21, 22, 23, 24}, 6);
+    Request waiting({51, 52, 53, 54, 55});
+    const auto first_id = first.req_id();
+    const auto second_id = second.req_id();
+    const auto waiting_id = waiting.req_id();
+    scheduler.add_request(std::move(first));
+    scheduler.add_request(std::move(second));
+    scheduler.add_request(std::move(waiting));
+
+    for (std::int32_t step = 0; step < 5; ++step) {
+        const auto input = scheduler.schedule();
+        Check(input.batches().size() == 2, "both requests advance until the next block boundary");
+        scheduler.update_from_output(input, ModelOutput{{{first_id, {}, 31 + step}, {second_id, {}, 41 + step}}});
+    }
+
+    const auto decode = scheduler.schedule();
+    Check(decode.batches().size() == 1 && decode.batches().front().req_id() == first_id &&
+              decode.batches().front().kv_len() == 8,
+          "the first request crosses the block boundary after preempting the tail");
+    scheduler.update_from_output(decode, ModelOutput{{{first_id, {}, 36}}});
+
+    const auto replay = scheduler.schedule();
+    Check(replay.batches().size() == 1, "the preempted request takes priority over waiting requests");
+    const auto& item = replay.batches().front();
+    Check(item.req_id() == second_id && item.is_prefill() && item.kv_len() == 0 && item.num_input_tokens() == 9,
+          "replay includes the prompt and previously sampled tokens after prefix eviction");
+    const auto* tokens = static_cast<const std::int32_t*>(item.input_ids().data_ptr());
+    Check(tokens[4] == 41 && tokens[8] == 45, "replay preserves the generated token history");
+    scheduler.update_from_output(replay, ModelOutput{{{second_id, {}, 46}}});
+
+    const auto next = scheduler.schedule();
+    Check(next.batches().size() == 1 && next.batches().front().req_id() == waiting_id,
+          "the resumed request still finishes at its original generation limit");
+    scheduler.update_from_output(next, ModelOutput{{{waiting_id, {}, std::nullopt}}});
+    Check(!scheduler.has_unfinished_requests() && blocks.num_free_blocks() == 4, "all requests finish and return KV");
+}
+
+void CheckSchedulerPreemptsCurrentTail() {
+    auto blocks = MakeBlockPool(3);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache, 2);
+    Request first({11, 12, 13, 14}, 3);
+    Request second({21, 22, 23}, 3);
+    const auto first_id = first.req_id();
+    const auto second_id = second.req_id();
+    scheduler.add_request(std::move(first));
+    scheduler.add_request(std::move(second));
+
+    for (std::int32_t step = 0; step < 2; ++step) {
+        const auto input = scheduler.schedule();
+        Check(input.batches().size() == 2, "both requests fit before the tail needs another block");
+        scheduler.update_from_output(input, ModelOutput{{{first_id, {}, 31 + step}, {second_id, {}, 41 + step}}});
+    }
+
+    const auto decode = scheduler.schedule();
+    Check(decode.batches().size() == 1 && decode.batches().front().req_id() == first_id,
+          "the blocked tail preempts itself without removing the request already in the batch");
+    scheduler.update_from_output(decode, ModelOutput{{{first_id, {}, 33}}});
+
+    const auto replay = scheduler.schedule();
+    Check(replay.batches().size() == 1, "the tail is readmitted for replay");
+    const auto& item = replay.batches().front();
+    Check(item.req_id() == second_id && item.kv_len() == 4 && item.num_input_tokens() == 1 &&
+              *static_cast<const std::int32_t*>(item.input_ids().data_ptr()) == 42,
+          "replay reuses a cached block that includes a generated token");
+    scheduler.update_from_output(replay, ModelOutput{{{second_id, {}, 43}}});
+    Check(!scheduler.has_unfinished_requests() && blocks.num_free_blocks() == 3, "the preempted tail finishes");
+}
+
+void CheckSchedulerRejectsDecodeBeyondPoolCapacity() {
+    auto blocks = MakeBlockPool(1);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache);
+    Request request({11, 12, 13}, 3);
+    const auto id = request.req_id();
+    scheduler.add_request(std::move(request));
+    scheduler.update_from_output(scheduler.schedule(), ModelOutput{{{id, {}, 14}}});
+    scheduler.update_from_output(scheduler.schedule(), ModelOutput{{{id, {}, 15}}});
+
+    try {
+        scheduler.schedule();
+    } catch (const std::length_error&) {
+        return;
+    }
+    throw std::runtime_error("decode beyond the whole KV pool must fail instead of preempting itself");
+}
+
 } // namespace
 
 int main() {
@@ -230,6 +350,10 @@ int main() {
         CheckPrefillCapacity();
         CheckSchedulerPrefill();
         CheckSchedulerUpdateFromOutput();
+        CheckSchedulerReservesFirstDecodeSlot();
+        CheckSchedulerPreemptsAndReplays();
+        CheckSchedulerPreemptsCurrentTail();
+        CheckSchedulerRejectsDecodeBeyondPoolCapacity();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

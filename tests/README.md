@@ -10,6 +10,7 @@
 | `modules/` | Module、Linear 和 RMSNorm |
 | `init/` | 参数初始化 |
 | `models/` | GPT checkpoint |
+| `inference/` | Scheduler、分页 KV、GPT 增量前向与反向 |
 | `autograd/` | CPU/CUDA 自动微分 |
 | `optim/` | SGD、Adam 和训练回归 |
 | `utils/` | 日志 |
@@ -32,8 +33,11 @@ ctest --test-dir build/tests -C Release --output-on-failure
 | --- | --- |
 | `tokenizer_test` | 字节词表顺序、编解码往返和词表恢复 |
 | `bpe_tokenizer_test` | 合并顺序、同频选对、片段边界和规则重建 |
-| `transformer_cpu_test` / `transformer_cuda_test` | 重复 token 梯度、索引上下界、RoPE 正逆旋转、Decoder 维度与前后向（输入及 8 份参数梯度）、极端 logits 的交叉熵和非连续输入 |
+| `transformer_cpu_test` / `transformer_cuda_test` | 重复 token 梯度、索引上下界、RoPE 正逆旋转、Decoder 维度与分页前向、极端 logits 的交叉熵和非连续输入 |
 | `attention_cpu_test` / `attention_cuda_test` | FP64 前向参考、Q/K/V 梯度的中心差分、非连续输入和上游梯度、因果遮罩及输入版本检查 |
+| `incremental_cpu_test` / `incremental_cuda_test` | 增量前向与完整序列对照、混合 prefill/decode、跨块和前缀共享、分页梯度对照及 GPT 的 Q/K/V 权重梯度 |
+| `kv_cache_cpu_test` | 块分配与前缀复用、按请求 ID 提交结果、首次 decode 预留、队尾抢占与自抢占、恢复时重用 KV、超出池容量报错 |
+| `paged_ops_precision_cpu_test` / `paged_ops_precision_cuda_test` | `packed_rope` 的输出与输入梯度、`paged_causal_attention` 的输出与 Q/K/V 梯度，均与 PyTorch FP64 参考比较 |
 | `module_test` | 直接子模块、共享模块遍历去重、子树起始登记名和深度、参数顺序和打印；拒绝非法名、重名和空子模块后保留原登记 |
 | `gpt_checkpoint_test` / `gpt_checkpoint_cuda_test` | 按名恢复 Q/K 权重、BPE 和字节 tokenizer 恢复、词表大小校验、旧版参数顺序、子模块和打印、文件覆盖、词表和截断校验；另覆盖 SHA-256 不匹配、v1/v2 目录迁移、保存失败回滚。CPU 保存后分别加载到 CPU、CUDA，核对权重设备、内容和前向 logits |
 | `sqrt_cpu_test` / `sqrt_cuda_test` | sqrt、rsqrt 的 8 种输入 dtype、整数提升、跨步视图、特殊值、浮点梯度和原地修改检测；rsqrt 低精度反向失败样本、不同 stride 的输入与上游梯度、跨 block 长度和零维标量 |
@@ -103,6 +107,12 @@ SGD 的构造形式为 `SGD(parameters, learning_rate, momentum=0)`，Adam 为 `
 ## 数值精度检查
 
 `precision_cpu_test` / `precision_cuda_test` 先核对 shape、dtype、device，再逐元素比较数学参考和 PyTorch，满足任一容差即可通过。布局、广播、整数语义、版本检查和自动微分由对应的结构测试覆盖。
+
+`paged_ops_precision_cpu_test` / `paged_ops_precision_cuda_test` 使用同一组 FP32 输入。RoPE 用例包含不同的起始位置，分页 Attention 用例包含变长输入和跨块历史 KV。PyTorch FP64 参考独立计算两者的前向和反向，验收容差为 `atol=2e-6`、`rtol=2e-5`。样本和 `report.json` 保存到 `<构建目录>/tests/paged-ops-cpu/` 和 `paged-ops-cuda/`。
+
+```sh
+ctest --test-dir build/tests -C Release -R '^(kv_cache_cpu_test|incremental_(cpu|cuda)_test|paged_ops_precision_(cpu|cuda)_test)$' --output-on-failure
+```
 
 ```text
 precision/precision_test.cpp：生成样本 → 运行 mini-infer 前向、反向

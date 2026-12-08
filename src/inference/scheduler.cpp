@@ -1,14 +1,30 @@
 #include <algorithm>
+#include <cstddef>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "inference/scheduler.h"
+#include "inference/block_manager.h"
 #include "inference/cache_manager.h"
 #include "inference/request.h"
 
 namespace mtensor {
+
+namespace {
+
+void AddToBatch(std::vector<ModelInputItem>& batches, const Request& request, const BlockManager& block_manager,
+                std::size_t end_pos, bool is_decode) {
+    const auto kv_len = request.num_computed_tokens();
+    const auto scheduled_tokens = end_pos - kv_len;
+    const bool need_sample = end_pos - request.prompt_len() < request.max_new_token();
+    batches.emplace_back(request.next_input_tokens(scheduled_tokens, block_manager.device()), kv_len,
+                         block_manager.block_addresses(request.block_ids(), kv_len), is_decode,
+                         request.req_id(), need_sample);
+}
+
+} // namespace
 
 Scheduler::Scheduler(CacheManager& cache_manager, std::size_t batch_size)
     : cache_manager_(cache_manager), max_batch_size_(batch_size) {
@@ -23,38 +39,51 @@ bool Scheduler::has_unfinished_requests() const {
     return !waiting_queue_.empty() || !running_queue_.empty();
 }
 
+void Scheduler::preempt() {
+    // preempt 尚未入队的 running queue 队尾请求
+    auto& request = waiting_queue_.emplace_front(std::move(running_queue_.back()));
+    running_queue_.pop_back();
+    cache_manager_.release(request);
+    request.reset_computed_tokens();
+}
+
 ModelInput Scheduler::schedule() {
     const auto& block_manager = cache_manager_.block_manager();
-    const auto device = block_manager.device();
     if (block_manager.dtype() != Dtype::kFloat32) {
         throw std::invalid_argument("Scheduler paged inference requires FP32 KV blocks");
     }
     std::vector<ModelInputItem> batches;
 
     // decode enqueue
-    for (auto& request : running_queue_) {
-        if (batches.size() == max_batch_size_) break;
-        const auto kv_len = request.num_computed_tokens();
-        const auto scheduled_tokens = request.token_ids().size() - kv_len;
-        if (scheduled_tokens != 0 && cache_manager_.allocate(request, scheduled_tokens)) {
-            const bool need_sample = request.token_ids().size() - request.prompt_len() < request.max_new_token();
-            batches.emplace_back(request.next_input_tokens(scheduled_tokens, device), kv_len,
-                                 block_manager.block_addresses(request.block_ids(), kv_len), true,
-                                 request.req_id(), need_sample);
+    const auto max_kv_tokens = block_manager.num_blocks() * block_manager.block_size();
+    bool preempted = false;
+    for (std::size_t i = 0; i < running_queue_.size() && batches.size() < max_batch_size_;) {
+        auto& request = running_queue_[i];
+        const auto end_pos = request.token_ids().size();
+        const auto scheduled_tokens = end_pos - request.num_computed_tokens();
+        if (scheduled_tokens == 0) {
+            ++i;
+            continue;
         }
+        if (end_pos > max_kv_tokens) throw std::length_error("Decode exceeds KV cache capacity");
+        if (!cache_manager_.allocate(request, scheduled_tokens)) {
+            // 已入批的请求都在 i 之前，回收队尾后可重试当前请求。
+            preempt();
+            preempted = true;
+            continue;
+        }
+        AddToBatch(batches, request, block_manager, end_pos, true);
+        ++i;
     }
 
     // prefill enqueue
-    while (batches.size() < max_batch_size_ && !waiting_queue_.empty()) {
+    // 抢占当轮先让 decode 继续，被抢占的请求从下一轮再恢复。
+    while (!preempted && batches.size() < max_batch_size_ && !waiting_queue_.empty()) {
         auto& request = waiting_queue_.front();
         if (request.prompt_len() == 0) throw std::invalid_argument("Cannot schedule an empty prompt");
         if (!cache_manager_.try_prepare_prefill(request)) break;
 
-        const auto kv_len = request.num_computed_tokens();
-        const auto scheduled_tokens = request.prompt_len() - kv_len;
-        batches.emplace_back(request.next_input_tokens(scheduled_tokens, device), kv_len,
-                             block_manager.block_addresses(request.block_ids(), kv_len), false,
-                             request.req_id(), request.max_new_token() != 0);
+        AddToBatch(batches, request, block_manager, request.token_ids().size(), false);
         running_queue_.push_back(std::move(request));
         waiting_queue_.pop_front();
     }

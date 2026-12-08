@@ -8,7 +8,7 @@
 
 `ops/` 提供统一的算子入口，由 CPU 或 CUDA 后端执行计算；训练时由 `core/autograd/` 执行反向传播。
 
-推理引擎负责请求调度和 KV 缓存管理，不依赖训练示例。
+`src/inference/` 提供请求调度和分页 KV 管理，nanoGPT 续写示例用这些组件逐轮生成。
 
 ```text
 mini_infer/
@@ -23,7 +23,7 @@ mini_infer/
 │   ├── nn/
 │   │   ├── modules/     # Module、网络组件与参数初始化
 │   │   └── models/      # 模型构造与前向；layers/ 存放组合层
-│   ├── inference/       # 请求、模型输入与 cache_manager/
+│   ├── inference/      # 请求、Scheduler、ModelInput 与分页 KV 块管理
 │   ├── config/          # 模型配置识别与校验
 │   ├── io/              # checkpoint 保存与加载
 │   ├── tokenizer/       # 字节 tokenizer 和 BPE
@@ -56,14 +56,14 @@ cmake --build build/lib --config Release --target mini_infer
 ```powershell
 py -3 examples/nanogpt/prepare_shakespeare.py
 cmake --build build/lib --config Release --target train_gpt
-.\build\lib\Release\train_gpt.exe --config .\examples\gpt2.json
+.\build\lib\Release\train_gpt.exe --config .\examples\gpt.yaml
 ```
 
-Linux 用 `python3` 准备语料，启动命令为 `./build/lib/train_gpt --config examples/gpt2.json`。
+Linux 用 `python3` 准备语料，启动命令为 `./build/lib/train_gpt --config examples/gpt.yaml`。
 
-在 `examples/gpt2.json` 里调整 `training.steps` 和 `training.batch_size`。
+在 `examples/gpt.yaml` 里调整 `training.steps` 和 `setting.scheduler.batch_size`。
 
-训练结束后，模型和分词器保存到 `model.model_dir` 指定的 checkpoint 目录。
+训练结束后，模型和分词器保存到 `model_spec.base_model.model_dir` 指定的 checkpoint 目录。
 
 ## 项目进度
 
@@ -72,7 +72,8 @@ Linux 用 `python3` 准备语料，启动命令为 `./build/lib/train_gpt --conf
 | ☑ | Tensor 与设备运行时 | Tensor 存储、视图与 CPU/CUDA 设备迁移 |
 | ☑ | 基础算子（Ops） | 逐元素运算、归约、矩阵乘、归一化与注意力 |
 | ☑ | 训练链路 | 自动微分、优化器、小型 GPT 训练与 checkpoint 保存 |
-| ☑ | GPT 续写 | 加载 checkpoint 和 BPE tokenizer，通过完整前向生成文本 |
-| ☐ | 离线推理引擎 | 增量推理、KV cache 与连续批处理 |
+| ☑ | GPT 续写 | 加载 checkpoint 和 BPE tokenizer，复用分页 KV 增量生成 |
+| ☑ | 请求调度与 KV 管理 | 混合 prefill 和 decode，支持前缀复用与抢占恢复 |
+| ☐ | 离线推理引擎 | 接入通用 ModelRunner/Worker、请求取消和 EOS 停止 |
 | ☐ | 在线推理 | HTTP 流式接口，复用同一个推理引擎 |
 | ☐ | 推理性能优化 | 测量延迟、吞吐和显存，再按瓶颈优化算子融合、量化与并行 |

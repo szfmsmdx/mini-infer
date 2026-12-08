@@ -38,7 +38,11 @@ auto weights = projection.parameters();  // 一份 [256, 128] 的权重
 
 ## 模型和组合层
 
-[`GPT`](../models/gpt.cpp) 组装模型，[`SimpleDecoderLayer`](../models/layers/simple_decoder_layer.cpp) 组装单层前向。两者都持有子模块，由子模块持有权重。RoPE 没有可训练参数，`SimpleDecoderLayer` 直接调用 [`rope()`](../../ops/position_embedding/rope.cpp) 旋转 Q 和 K。
+`GPT` 组装模型，`SimpleDecoderLayer` 组装单层前向。两者都持有子模块，由子模块持有权重。`GPT::forward(ModelInput)` 接收本轮 token 和 KV 块地址，Decoder 用 `packed_rope()` 按序列边界旋转 Q 和 K，再调用分页 Attention。RoPE 没有可训练参数。
+
+- [GPT](../models/gpt.cpp)
+- [SimpleDecoderLayer](../models/layers/simple_decoder_layer.cpp)
+- [RoPE 实现](../../ops/position_embedding/rope.cpp)
 
 `SimpleDecoderLayer` 按通道数和头数构造子层，MLP 在构造函数中组装 `C → 4C → C`。`GPT` 组合 Embedding、多层 decoder 和最终 RMSNorm。GPT 只指定标准差：Embedding、Q/K/V 和 MLP expand 用 `0.02`，两个残差输出投影用 `0.02 / sqrt(2 × 层数)`。各层使用 [`weight_init.cpp`](weight_init.cpp) 中的采样实现，按构造顺序消费同一个由 GPT 的 seed 初始化的生成器。
 
