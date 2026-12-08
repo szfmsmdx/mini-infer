@@ -3,6 +3,7 @@
 #include <iostream>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "inference/block_manager.h"
@@ -183,6 +184,41 @@ void CheckSchedulerPrefill() {
           "prefill carries the first prompt's three writable blocks and no cached history");
 }
 
+void CheckSchedulerUpdateFromOutput() {
+    auto blocks = MakeBlockPool(2);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache, 2);
+    Request generate({11, 12, 13}, 2);
+    Request prefill_only({21, 22, 23, 24});
+    const auto generate_id = generate.req_id();
+    const auto prefill_id = prefill_only.req_id();
+    scheduler.add_request(std::move(generate));
+    scheduler.add_request(std::move(prefill_only));
+
+    const auto prefill = scheduler.schedule();
+    Check(prefill.batches().size() == 2 && prefill.batches()[0].need_sample() && !prefill.batches()[1].need_sample(),
+          "prefill only samples for the generating request");
+    scheduler.update_from_output(prefill, ModelOutput{{{prefill_id, {}, std::nullopt}, {generate_id, {}, 14}}});
+
+    Request prefill_probe({21, 22, 23, 24, 25});
+    Request decode_probe({11, 12, 13, 14, 15});
+    Check(blocks.num_free_blocks() == 1 && cache.get_computed_blocks(prefill_probe).size() == 1,
+          "prefill-only requests publish their full block and return it to the pool");
+    Check(cache.get_computed_blocks(decode_probe).empty(), "prefill must not publish a partially filled block");
+
+    const auto decode = scheduler.schedule();
+    Check(decode.batches().size() == 1, "only the generating request remains");
+    const auto& item = decode.batches().front();
+    Check(item.req_id() == generate_id && item.is_decode() && item.kv_len() == 3 && item.num_input_tokens() == 1 &&
+              *static_cast<const std::int32_t*>(item.input_ids().data_ptr()) == 14,
+          "decode starts at the committed progress with the token sampled for its request ID");
+    scheduler.update_from_output(decode, ModelOutput{{{generate_id, {}, 15}}});
+
+    Check(!scheduler.has_unfinished_requests() && blocks.num_free_blocks() == 2,
+          "reaching the token budget finishes the request and returns its block");
+    Check(cache.get_computed_blocks(decode_probe).size() == 1, "decode publishes the block it just completed");
+}
+
 } // namespace
 
 int main() {
@@ -193,6 +229,7 @@ int main() {
         CheckRequestPrefixReuse();
         CheckPrefillCapacity();
         CheckSchedulerPrefill();
+        CheckSchedulerUpdateFromOutput();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

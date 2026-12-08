@@ -5,13 +5,11 @@
 
 #include "inference/request.h"
 #include "mini_infer/inference/model_input.h"
+#include "mini_infer/inference/model_output.h"
 
 namespace mtensor {
 
 class CacheManager;
-struct StepResult;
-
-struct Events {};
 
 class Scheduler {
 public:
@@ -23,7 +21,8 @@ public:
 
     // 选定本轮请求和输入 token，并准备 KV 块；不把本轮待算的 token 计入计算进度。
     ModelInput schedule();
-    Events update_from_output(const ModelInput& input, const StepResult& output);
+    // 提交成功执行的一轮。调用前，Worker 须完成本轮对 KV 块的访问。
+    void update_from_output(const ModelInput& input, const ModelOutput& output);
 
 private:
     CacheManager& cache_manager_;

@@ -41,24 +41,20 @@ Tensor BatchLoss(GPT& model, const TokenIds& tokens, const std::vector<std::size
     if (starts.size() > static_cast<std::size_t>(std::numeric_limits<int>::max() / length)) {
         throw std::invalid_argument("Training batch is too large");
     }
-    const auto dims = ModelDimensions(model.config());
-    const auto cache_shape = {dims.layers, length, dims.channels};
-    std::vector<std::pair<Tensor, Tensor>> caches;
-    std::vector<ModelInputItem> items;
+    const auto blocks_per_sequence = (length - 1) / kGPTPageSize + 1;
+    auto blocks = MakeGPTBlockPool(model.config(), blocks_per_sequence * starts.size(), device);
+    std::vector<ModelInputItem> batches;
     TokenIds targets;
-    caches.reserve(starts.size());
-    items.reserve(starts.size());
+    batches.reserve(starts.size());
     targets.reserve(starts.size() * length);
     for (const auto start : starts) {
-        const Tensor input(tokens.data() + start, {length}, Dtype::kInt32, device);
-        auto& cache = caches.emplace_back(Tensor(cache_shape, Dtype::kFloat32, device),
-                                          Tensor(cache_shape, Dtype::kFloat32, device));
-        items.emplace_back(input, 0, cache.first, cache.second, false);
+        Tensor ids(tokens.data() + start, {length}, Dtype::kInt32, device);
+        const auto pages = blocks.allocate_block(blocks_per_sequence).value();
+        batches.emplace_back(std::move(ids), 0, blocks.block_addresses(pages, 0), false);
         targets.insert(targets.end(), tokens.begin() + start + 1, tokens.begin() + start + length + 1);
     }
     const Tensor target(targets.data(), {static_cast<int>(targets.size())}, Dtype::kInt32, device);
-    const Tensor logits = model.forward(ModelInput(std::move(items))).reshape({-1, dims.vocab_size});
-    return cross_entropy(logits, target);
+    return cross_entropy(model.forward(ModelInput(std::move(batches))), target);
 }
 
 float ReadLoss(const Tensor& loss) {

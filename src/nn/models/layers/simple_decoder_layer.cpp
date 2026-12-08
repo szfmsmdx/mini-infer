@@ -1,9 +1,9 @@
 #include <cstddef>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 
 #include "mini_infer/nn/models/layers/simple_decoder_layer.h"
-#include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/inference/model_input.h"
 #include "mini_infer/ops/activation.h"
 #include "mini_infer/ops/attention.h"
@@ -35,24 +35,19 @@ SimpleDecoderLayer::SimpleDecoderLayer(int channels, int heads, float norm_eps, 
 }
 
 Tensor SimpleDecoderLayer::forward(const Tensor& x, const ModelInput& input) {
-    NoGradGuard no_grad;
     const auto& offsets = input.cu_seqlens_q();
     if (x.dim() != 2 || x.size(0) != offsets.back()) {
         throw std::invalid_argument("SimpleDecoderLayer expects [total_tokens, channels] for paged input");
     }
     const Tensor attention_input = attention_norm_->forward(x);
-    Tensor q = q_->forward(attention_input);
-    Tensor k = k_->forward(attention_input);
-    const Tensor v = v_->forward(attention_input);
-    for (std::size_t i = 0; i < input.batches().size(); ++i) {
-        const int start = offsets[i];
-        const int count = offsets[i + 1] - start;
-        const int position = static_cast<int>(input.batches()[i].kv_len());
-        auto q_rows = q.narrow(0, start, count);
-        auto k_rows = k.narrow(0, start, count);
-        q_rows.copy_(rope(q_rows, heads_, 10000.0f, position));
-        k_rows.copy_(rope(k_rows, heads_, 10000.0f, position));
+    std::vector<int> positions;
+    positions.reserve(input.batches().size());
+    for (const auto& item : input.batches()) {
+        positions.push_back(static_cast<int>(item.kv_len()));
     }
+    const Tensor q = packed_rope(q_->forward(attention_input), heads_, offsets, positions);
+    const Tensor k = packed_rope(k_->forward(attention_input), heads_, offsets, positions);
+    const Tensor v = v_->forward(attention_input);
     const Tensor attention = paged_causal_attention(q, k, v, heads_, input, kv_cache_slot_);
     const Tensor residual = x + attention_projection_->forward(attention);
     const Tensor mlp_input = mlp_norm_->forward(residual);

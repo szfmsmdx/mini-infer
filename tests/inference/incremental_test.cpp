@@ -15,6 +15,8 @@
 #include "mini_infer/config/config_parser.h"
 #include "mini_infer/config/inference_config.h"
 #include "mini_infer/nn/models/gpt.h"
+#include "mini_infer/ops/attention.h"
+#include "mini_infer/ops/position_embedding.h"
 #include "core/runtime/memory.h"
 #include "inference/cache_manager.h"
 #include "inference/request.h"
@@ -232,6 +234,78 @@ void CheckPagedBatchForward(Device device) {
     cache.release(decode);
 }
 
+void CheckPagedBackward(Device device) {
+    const GPTConfig config{16, 8, 4, 2, 1};
+    auto blocks = MakeBlockPool(config, 3, device);
+    const auto first_pages = blocks.allocate_block(2).value();
+    const auto second_pages = blocks.allocate_block(1).value();
+    const auto first_addresses = blocks.block_addresses(first_pages, 0);
+    const auto second_addresses = blocks.block_addresses(second_pages, 0);
+    const auto matrix = [device](int rows, int seed) {
+        std::vector<float> values(rows * 4);
+        for (int i = 0; i < rows * 4; ++i) values[i] = ((i * seed + 3) % 17 - 8) * 0.125f;
+        return Tensor(values.data(), {rows, 4}, Dtype::kFloat32, device);
+    };
+
+    const Tensor prefix_k = matrix(5, 3);
+    const Tensor prefix_v = matrix(5, 5);
+    const ModelInput prefix({{Tensor({5}, Dtype::kInt32, device), 0, first_addresses, false}});
+    paged_causal_attention(prefix_k, prefix_k, prefix_v, 2, prefix, 0);
+    const ModelInput input({{Tensor({2}, Dtype::kInt32, device), 5, first_addresses, true},
+                            {Tensor({3}, Dtype::kInt32, device), 0, second_addresses, false}});
+    Tensor q = matrix(5, 7), k = matrix(5, 11), v = matrix(5, 13);
+    Tensor q_ref = q.clone(), k_ref = k.clone(), v_ref = v.clone();
+    for (auto* tensor : {&q, &k, &v, &q_ref, &k_ref, &v_ref}) tensor->requires_grad_(true);
+    const auto& offsets = input.cu_seqlens_q();
+    const Tensor output = paged_causal_attention(packed_rope(q, 2, offsets, {5, 0}),
+                                                 packed_rope(k, 2, offsets, {5, 0}), v, 2, input, 0);
+
+    // 原物理页可以被覆盖，反向应使用前向读过的历史 KV。
+    paged_causal_attention(prefix_k, prefix_v, prefix_k, 2, prefix, 0);
+    const Tensor upstream = matrix(5, 9);
+    RunBackward(output, upstream);
+
+    AttentionCache first_cache{Tensor({7, 4}, Dtype::kFloat32, device),
+                               Tensor({7, 4}, Dtype::kFloat32, device), 5};
+    first_cache.k.narrow(0, 0, 5).copy_(prefix_k);
+    first_cache.v.narrow(0, 0, 5).copy_(prefix_v);
+    AttentionCache second_cache{Tensor({3, 4}, Dtype::kFloat32, device),
+                                Tensor({3, 4}, Dtype::kFloat32, device), 0};
+    const Tensor first = causal_attention(rope(q_ref.narrow(0, 0, 2), 2, 10000.0f, 5),
+                                          rope(k_ref.narrow(0, 0, 2), 2, 10000.0f, 5),
+                                          v_ref.narrow(0, 0, 2), 2, first_cache);
+    const Tensor second = causal_attention(rope(q_ref.narrow(0, 2, 3), 2), rope(k_ref.narrow(0, 2, 3), 2),
+                                           v_ref.narrow(0, 2, 3), 2, second_cache);
+    CheckNear(output.narrow(0, 0, 2), first, "paged forward with history", 2e-5f);
+    CheckNear(output.narrow(0, 2, 3), second, "paged forward without history", 2e-5f);
+    RunBackward(first, upstream.narrow(0, 0, 2));
+    RunBackward(second, upstream.narrow(0, 2, 3));
+    CheckNear(q.grad(), q_ref.grad(), "paged Q gradient including packed RoPE", 2e-5f);
+    CheckNear(k.grad(), k_ref.grad(), "paged K gradient including packed RoPE", 2e-5f);
+    CheckNear(v.grad(), v_ref.grad(), "paged V gradient", 2e-5f);
+}
+
+void CheckPagedGPTBackward(Device device) {
+    const GPTConfig config{16, 8, 4, 2, 1};
+    GPT model(config, device, 7);
+    auto blocks = MakeBlockPool(config, 2, device);
+    const auto a = blocks.allocate_block(1).value();
+    const auto b = blocks.allocate_block(1).value();
+    const std::int32_t first[] = {2, 3};
+    const std::int32_t second[] = {4, 5, 6};
+    const ModelInput input({{Tensor(first, {2}, Dtype::kInt32, device), 0, blocks.block_addresses(a, 0), false},
+                            {Tensor(second, {3}, Dtype::kInt32, device), 0, blocks.block_addresses(b, 0), false}});
+    model.forward(input).sum().backward();
+    int attention_weights = 0;
+    for (const auto& [name, parameter] : model.named_parameters()) {
+        if (name == "decoder_0.q.weight" || name == "decoder_0.k.weight" || name == "decoder_0.v.weight") {
+            Check(parameter.has_grad(), "GPT backward reaches the attention projection weight");
+            ++attention_weights;
+        }
+    }
+    Check(attention_weights == 3, "all three attention projection weights are registered");
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -252,6 +326,8 @@ int main(int argc, char* argv[]) {
         CheckIncrementalForward(device);
         CheckBatchDecode(device);
         CheckPagedBatchForward(device);
+        CheckPagedBackward(device);
+        CheckPagedGPTBackward(device);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

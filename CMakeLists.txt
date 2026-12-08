@@ -162,8 +162,10 @@ endif()
 target_compile_features(mini_infer PUBLIC cxx_std_17)
 add_executable(train_gpt EXCLUDE_FROM_ALL examples/nanogpt/train_gpt.cpp)
 target_link_libraries(train_gpt PRIVATE mini_infer)
+target_include_directories(train_gpt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_executable(chat_gpt EXCLUDE_FROM_ALL examples/nanogpt/chat_gpt.cpp)
 target_link_libraries(chat_gpt PRIVATE mini_infer)
+target_include_directories(chat_gpt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(MSVC)
     target_compile_options(mini_infer PUBLIC
         "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>"

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 #include "mini_infer/core/tensor/tensor.h"
@@ -11,7 +12,8 @@ class ModelInputItem {
 public:
     // 按 token 顺序借用当前模型的 KV 块，直到 forward 完成。
     ModelInputItem(Tensor input_ids, std::size_t kv_len, std::vector<float*> block_addresses,
-                   bool is_decode);
+                   bool is_decode, std::optional<std::size_t> req_id = std::nullopt,
+                   bool need_sample = false);
 
     const Tensor& input_ids() const noexcept { return input_ids_; }
     std::size_t num_input_tokens() const noexcept { return input_ids_.numel(); }
@@ -19,12 +21,16 @@ public:
     const std::vector<float*>& block_addresses() const noexcept { return block_addresses_; }
     bool is_decode() const noexcept { return is_decode_; }
     bool is_prefill() const noexcept { return !is_decode_; }
+    std::optional<std::size_t> req_id() const noexcept { return req_id_; }
+    bool need_sample() const noexcept { return need_sample_; }
 
 private:
     Tensor input_ids_;
     std::size_t kv_len_;
     bool is_decode_;
     std::vector<float*> block_addresses_;
+    std::optional<std::size_t> req_id_;
+    bool need_sample_;
 };
 
 class ModelInput {

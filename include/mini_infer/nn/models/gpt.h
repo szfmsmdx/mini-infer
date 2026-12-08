@@ -17,7 +17,7 @@ class GPT : public CausalLM {
 public:
     GPT(GPTConfig config, Device device, std::uint32_t seed = 1337);
 
-    // 分页推理，按 cu_seqlens_q() 的顺序返回 [total_tokens, V]。
+    // 按 cu_seqlens_q() 的顺序返回 [total_tokens, V]。
     Tensor forward(const ModelInput& input) override;
     ModelConfig config() const override { return config_; }
 

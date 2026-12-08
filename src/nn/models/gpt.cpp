@@ -5,7 +5,6 @@
 #include <string>
 
 #include "mini_infer/nn/models/gpt.h"
-#include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/nn/modules/weight_init.h"
 #include "mini_infer/core/tensor/tensor.h"
 
@@ -41,7 +40,6 @@ GPT::GPT(GPTConfig config, Device device, std::mt19937 rng)
 }
 
 Tensor GPT::forward(const ModelInput& model_input) {
-    NoGradGuard no_grad;
     const auto device = token_embedding_->weight().device();
     const auto& batches = model_input.batches();
     if (batches.empty()) throw std::invalid_argument("GPT requires at least one input sequence");

@@ -7,9 +7,9 @@
 namespace mtensor {
 
 ModelInputItem::ModelInputItem(Tensor input_ids, std::size_t kv_len, std::vector<float*> block_addresses,
-                               bool is_decode)
+                               bool is_decode, std::optional<std::size_t> req_id, bool need_sample)
     : input_ids_(std::move(input_ids)), kv_len_(kv_len), is_decode_(is_decode),
-      block_addresses_(std::move(block_addresses)) {
+      block_addresses_(std::move(block_addresses)), req_id_(req_id), need_sample_(need_sample) {
     if (input_ids_.empty() || input_ids_.dim() != 1 || input_ids_.dtype() != Dtype::kInt32) {
         throw std::invalid_argument("ModelInputItem requires a nonempty Int32 token vector");
     }
