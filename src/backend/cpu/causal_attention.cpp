@@ -5,6 +5,8 @@
 #include <vector>
 
 #include "mini_infer/core/tensor/tensor.h"
+#include "backend/dispatch.h"
+#include "mini_infer/inference/model_input.h"
 
 namespace mtensor {
 namespace {
@@ -148,6 +150,73 @@ void CausalAttentionGradCPU(const Tensor& q, const Tensor& k, const Tensor& v, i
                 for (int col = 0; col < head_width; ++col) {
                     dk_data[kv_offset + col] += dot_grad * ReadMatrix(q, row, head_start + col);
                     dv_data[kv_offset + col] += weight * ReadMatrix(output_grad, row, head_start + col);
+                }
+            }
+        }
+    }
+}
+
+void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
+                             const ModelInput& input, std::size_t page_size, std::size_t layer_offset,
+                             Tensor& output) {
+    const auto& batches = input.batches();
+    const auto& cu_seqlens_q = input.cu_seqlens_q();
+    const auto channels = static_cast<std::size_t>(q.size(1));
+    const auto head_width = channels / heads;
+    const auto value_offset = page_size * channels;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_width));
+    const auto* queries = static_cast<const float*>(q.data_ptr());
+    const auto* keys = static_cast<const float*>(k.data_ptr());
+    const auto* values = static_cast<const float*>(v.data_ptr());
+    auto* result = static_cast<float*>(output.data_ptr());
+
+    std::size_t max_kv_len = 0;
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+        const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1] - cu_seqlens_q[i]);
+        max_kv_len = std::max(max_kv_len, batches[i].kv_len() + query_len);
+    }
+    std::vector<float> scores(max_kv_len); // 只复用一行，不存整张注意力矩阵。
+
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+        const auto kv_len = batches[i].kv_len();
+        const auto& block_addresses = batches[i].block_addresses();
+        const auto start = static_cast<std::size_t>(cu_seqlens_q[i]);
+        const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1]) - start;
+        const auto key_at = [&](std::size_t pos) {
+            return block_addresses[pos / page_size] + layer_offset + (pos % page_size) * channels;
+        };
+
+        for (std::size_t row = 0; row < query_len; ++row) {
+            auto* key_row = key_at(kv_len + row);
+            std::copy_n(keys + (start + row) * channels, channels, key_row);
+            std::copy_n(values + (start + row) * channels, channels, key_row + value_offset);
+        }
+
+        for (std::size_t row = 0; row < query_len; ++row) {
+            const auto visible = kv_len + row + 1;
+            for (int head = 0; head < heads; ++head) {
+                const auto offset = (start + row) * channels + head * head_width;
+                const auto* query = queries + offset;
+                float maximum = -std::numeric_limits<float>::infinity();
+                for (std::size_t pos = 0; pos < visible; ++pos) {
+                    const auto* key = key_at(pos) + head * head_width;
+                    float dot = 0.0f;
+                    for (std::size_t col = 0; col < head_width; ++col) dot += query[col] * key[col];
+                    scores[pos] = dot * scale;
+                    maximum = std::max(maximum, scores[pos]);
+                }
+
+                float denominator = 0.0f;
+                for (std::size_t pos = 0; pos < visible; ++pos) {
+                    scores[pos] = std::exp(scores[pos] - maximum);
+                    denominator += scores[pos];
+                }
+                auto* out = result + offset;
+                std::fill_n(out, head_width, 0.0f);
+                for (std::size_t pos = 0; pos < visible; ++pos) {
+                    const auto* value = key_at(pos) + value_offset + head * head_width;
+                    const float weight = scores[pos] / denominator;
+                    for (std::size_t col = 0; col < head_width; ++col) out[col] += weight * value[col];
                 }
             }
         }

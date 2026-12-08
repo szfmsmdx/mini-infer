@@ -27,6 +27,7 @@
 #include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/tokenizer/bpe_tokenizer.h"
 #include "mini_infer/tokenizer/byte_tokenizer.h"
+#include "inference/block_manager.h"
 
 namespace {
 
@@ -405,9 +406,13 @@ void TestCheckpoint(const fs::path& path) {
           "Checkpoint token IDs");
     const Tensor prompt(ids.data(), {static_cast<int>(ids.size())}, Dtype::kInt32);
     const auto prefill = [&](CausalLM& lm, Device device) {
-        Tensor k_cache({config.layers, config.context_length, config.channels}, Dtype::kFloat32, device);
-        Tensor v_cache({config.layers, config.context_length, config.channels}, Dtype::kFloat32, device);
-        return lm.forward(ModelInput({ModelInputItem(prompt.to(device), 0, k_cache, v_cache, false)}));
+        constexpr std::size_t page_size = 4;
+        const auto page_count = (prompt.numel() - 1) / page_size + 1;
+        const auto page_bytes = 2 * page_size * config.layers * config.channels * dtype_size(Dtype::kFloat32);
+        BlockManager blocks(page_count * page_bytes, page_size, config.layers, config.channels, Dtype::kFloat32, device);
+        const auto pages = blocks.allocate_block(page_count);
+        Check(pages.has_value(), "allocate checkpoint prefill pages");
+        return lm.forward(ModelInput({{prompt.to(device), 0, blocks.block_addresses(*pages, 0), false}}));
     };
     const Tensor logits = prefill(dynamic_cast<CausalLM&>(*restored.model), kLoadDevice);
     const Tensor reference = prefill(model, Device::kCPU);

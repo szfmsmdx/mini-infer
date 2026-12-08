@@ -8,6 +8,7 @@
 #include "inference/block_manager.h"
 #include "inference/cache_manager.h"
 #include "inference/request.h"
+#include "inference/scheduler.h"
 
 namespace {
 
@@ -133,6 +134,55 @@ void CheckRequestPrefixReuse() {
     Check(b.num_blocks() == 0 && blocks.num_free_blocks() == 3, "release returns cached and newly allocated blocks");
 }
 
+void CheckPrefillCapacity() {
+    auto blocks = MakeBlockPool(3);
+    CacheManager cache(blocks);
+    Request prefix({11, 12, 13, 14});
+    Check(cache.allocate(prefix, 4), "allocate the cached prefix");
+    const auto prefix_block = prefix.block_ids().front();
+    prefix.mark_tokens_computed(4);
+    cache.publish(prefix, 0);
+    cache.release(prefix);
+
+    const auto occupied = blocks.allocate_block(1);
+    Check(occupied.has_value() && occupied->front() != prefix_block, "occupy an unrelated block");
+    Request request({11, 12, 13, 14, 15, 16, 17, 18, 19});
+    Check(!cache.try_prepare_prefill(request), "pinning a free prefix also consumes a free slot");
+    Check(request.num_blocks() == 0 && request.num_computed_tokens() == 0 && blocks.num_free_blocks() == 2,
+          "insufficient prefill capacity leaves request and pool unchanged");
+
+    blocks.release_block(occupied->front());
+    Check(cache.try_prepare_prefill(request), "prefill fits once all three blocks are available");
+    Check(request.num_blocks() == 3 && request.block_ids().front() == prefix_block &&
+              request.num_computed_tokens() == 4 && blocks.num_free_blocks() == 0,
+          "prefill keeps the cached prefix and only counts its tokens as computed");
+    cache.release(request);
+}
+
+void CheckSchedulerPrefill() {
+    auto blocks = MakeBlockPool(4);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache, 1);
+    Check(!scheduler.has_unfinished_requests() && scheduler.schedule().batches().empty(), "new scheduler is empty");
+
+    const auto occupied = blocks.allocate_block(2);
+    Check(occupied.has_value(), "hold two blocks so only the second waiting prompt could fit");
+    scheduler.add_request(Request({11, 12, 13, 14, 15, 16, 17, 18, 19}));
+    scheduler.add_request(Request({21}));
+    Check(scheduler.has_unfinished_requests() && blocks.num_free_blocks() == 2, "adding work takes no blocks");
+    Check(scheduler.schedule().batches().empty() && blocks.num_free_blocks() == 2,
+          "scheduler leaves a blocked request at the head without skipping it");
+
+    for (auto id : *occupied) blocks.release_block(id);
+    const auto input = scheduler.schedule();
+    Check(input.batches().size() == 1 && input.cu_seqlens_q() == std::vector<int>{0, 9},
+          "the first prompt now fits and the batch limit keeps out the second");
+    const auto& item = input.batches().front();
+    Check(item.is_prefill() && item.kv_len() == 0 && item.block_addresses().size() == 3 &&
+              blocks.num_free_blocks() == 1,
+          "prefill carries the first prompt's three writable blocks and no cached history");
+}
+
 } // namespace
 
 int main() {
@@ -141,6 +191,8 @@ int main() {
         CheckBlockPinAndEviction();
         CheckRequestAllocation();
         CheckRequestPrefixReuse();
+        CheckPrefillCapacity();
+        CheckSchedulerPrefill();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -1,13 +1,11 @@
-#include <cmath>
 #include <cstddef>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
-#include <utility>
-#include <vector>
 
 #include "mini_infer/nn/models/gpt.h"
+#include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/nn/modules/weight_init.h"
 #include "mini_infer/core/tensor/tensor.h"
 
@@ -43,32 +41,24 @@ GPT::GPT(GPTConfig config, Device device, std::mt19937 rng)
 }
 
 Tensor GPT::forward(const ModelInput& model_input) {
-    const auto& items = model_input.items();
-    if (items.empty()) throw std::invalid_argument("GPT requires at least one input sequence");
-    const auto tokens = items.front().num_input_tokens();
+    NoGradGuard no_grad;
+    const auto device = token_embedding_->weight().device();
+    const auto& batches = model_input.batches();
+    if (batches.empty()) throw std::invalid_argument("GPT requires at least one input sequence");
+    const auto& offsets = model_input.cu_seqlens_q();
     const auto context_length = static_cast<std::size_t>(config_.context_length);
-    std::vector<Tensor> inputs;
-    inputs.reserve(items.size());
-    for (const auto& item : items) {
-        if (item.num_input_tokens() != tokens) {
-            throw std::invalid_argument("GPT expects the same number of input tokens in each sequence");
-        }
-        if (item.kv_len() > context_length || tokens > context_length - item.kv_len()) {
+    Tensor ids({offsets.back()}, Dtype::kInt32, device);
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+        const auto& batch = batches[i];
+        if (batch.kv_len() + batch.num_input_tokens() > context_length) {
             throw std::invalid_argument("GPT input sequence exceeds context_length");
         }
-        inputs.push_back(item.input_ids());
+        ids.narrow(0, offsets[i], offsets[i + 1] - offsets[i]).copy_(batch.input_ids());
     }
 
-    const Tensor ids = stack(std::move(inputs));
-    Tensor x = token_embedding_->forward(ids.reshape({-1})).reshape({ids.size(0), ids.size(1), config_.channels});
-    for (const auto& layer : decoder_layers_) {
-        x = layer->forward(x, model_input);
-    }
-    // 输出投影与词嵌入共享参数，两路梯度累加到同一份权重。
-    const Tensor logits = final_norm_->forward(x.reshape({-1, config_.channels}))
-                              .matmul(token_embedding_->weight().transpose(0, 1));
-    if (items.size() == 1) return logits;
-    return logits.reshape({ids.size(0), ids.size(1), config_.vocab_size});
+    Tensor x = token_embedding_->forward(ids);
+    for (const auto& layer : decoder_layers_) x = layer->forward(x, model_input);
+    return final_norm_->forward(x).matmul(token_embedding_->weight().transpose(0, 1));
 }
 
 }  // namespace mtensor

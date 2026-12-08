@@ -24,6 +24,9 @@ void CausalAttentionGradCUDA(const Tensor& q, const Tensor& k, const Tensor& v, 
                              const Tensor& k_cache, const Tensor& v_cache, int cached_token_len,
                              const Tensor& prob, const Tensor& output_grad,
                              Tensor& dq, Tensor& dk, Tensor& dv);
+void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
+                              const ModelInput& input, std::size_t page_size, std::size_t layer_offset,
+                              Tensor& output);
 }
 
 namespace mtensor {
@@ -150,6 +153,7 @@ void RegisterCUDAKernels(KernelTable& table) {
     table.causal_attention.register_fn(Device::kCUDA, +[](DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads, const Tensor& k_cache, const Tensor& v_cache, int cached_token_len, Tensor& prob, Tensor& out) { CausalAttentionCUDA(q, k, v, heads, k_cache, v_cache, cached_token_len, prob, out); });
     table.causal_attention_backward.register_fn(Device::kCUDA, +[](DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads, const Tensor& k_cache, const Tensor& v_cache, int cached_token_len, const Tensor& prob, const Tensor& output_grad, Tensor& dq, Tensor& dk, Tensor& dv) { CausalAttentionGradCUDA(q, k, v, heads, k_cache, v_cache, cached_token_len,
                                                                                                                                                                                                                                                                                                                                   prob, output_grad, dq, dk, dv); });
+    table.paged_causal_attention.register_fn(Device::kCUDA, PagedCausalAttentionCUDA);
     table.rms_norm.register_fn(Device::kCUDA,
         +[](DeviceContext&, const Tensor& x, const Tensor& weight, float eps, Tensor& out) {
             RMSNormCUDA(x, weight, eps, out);

@@ -9,6 +9,25 @@ namespace mtensor {
 CacheManager::CacheManager(BlockManager& block_manager)
     : block_manager_(block_manager) {}
 
+std::size_t CacheManager::blocks_for_tokens(std::size_t token_count) const noexcept {
+    // 最后一个 token 的逻辑块下标加 1，就是本轮结束时所需的总块数。
+    return token_count == 0 ? 0 : (token_count - 1) / block_manager_.block_size() + 1;
+}
+
+bool CacheManager::try_prepare_prefill(Request& req) {
+    const auto prefix_hits = get_computed_blocks(req);
+    const auto new_blocks = blocks_for_tokens(req.prompt_len()) - prefix_hits.size();
+    const auto free_hits = block_manager_.num_free_blocks(prefix_hits);
+    if (!block_manager_.can_allocate(new_blocks + free_hits)) return false;
+
+    pin(req, prefix_hits);
+    const auto scheduled_tokens = req.prompt_len() - req.num_computed_tokens();
+    if (!allocate(req, scheduled_tokens)) {
+        throw std::logic_error("KV block capacity changed while preparing prefill");
+    }
+    return true;
+}
+
 std::vector<BlockId> CacheManager::get_computed_blocks(const Request& req) const {
     const auto& token_ids = req.token_ids();
     const std::size_t prompt_len = req.prompt_len();
@@ -56,8 +75,7 @@ bool CacheManager::allocate(Request& req, std::size_t scheduled_tokens) {
     }
 
     const auto total_tokens = req.num_computed_tokens() + scheduled_tokens;
-    // 最后一个 token 的逻辑块下标加 1，就是本轮结束时所需的总块数。
-    const auto total_blocks = (total_tokens - 1) / block_manager_.block_size() + 1;
+    const auto total_blocks = blocks_for_tokens(total_tokens);
 
     // 即使池里没有空闲块，请求仍可写入自己尾块的空位。
     if (req.num_blocks() >= total_blocks) return true;

@@ -10,6 +10,7 @@
 namespace mtensor {
 
 class DeviceContext;
+class ModelInput;
 class Tensor;
 DeviceContext& GetDeviceContext(Device device);
 
@@ -61,6 +62,8 @@ using AttentionKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, c
 using AttentionBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&,
                                          int, const Tensor&, const Tensor&, int,
                                          const Tensor&, const Tensor&, Tensor&, Tensor&, Tensor&);
+using PagedAttentionKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&, int,
+                                      const ModelInput&, std::size_t, std::size_t, Tensor&);
 using NormKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, float, Tensor&);
 using NormBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
                                      const Tensor&, float, Tensor&, Tensor&);
@@ -99,6 +102,7 @@ struct KernelTable {
     KernelSlot<TernaryBackwardKernel> cross_entropy_backward;
     KernelSlot<AttentionKernel> causal_attention;
     KernelSlot<AttentionBackwardKernel> causal_attention_backward;
+    KernelSlot<PagedAttentionKernel> paged_causal_attention;
     KernelSlot<NormKernel> rms_norm;
     KernelSlot<NormBackwardKernel> rms_norm_backward;
     KernelSlot<UnaryKernel> copy_strided;

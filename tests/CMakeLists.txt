@@ -8,6 +8,7 @@ add_test(NAME bpe_tokenizer_test COMMAND bpe_tokenizer_test)
 
 add_executable(gpt_checkpoint_test models/gpt_checkpoint_test.cpp)
 target_link_libraries(gpt_checkpoint_test PRIVATE mini_infer nlohmann_json::nlohmann_json picosha2)
+target_include_directories(gpt_checkpoint_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME gpt_checkpoint_test COMMAND gpt_checkpoint_test)
 
 add_executable(incremental_cpu_test inference/incremental_test.cpp)
@@ -26,6 +27,7 @@ target_include_directories(kv_cache_cpu_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME kv_cache_cpu_test COMMAND kv_cache_cpu_test)
 
 add_executable(transformer_cpu_test ops/transformer_test.cpp)
+target_include_directories(transformer_cpu_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(transformer_cpu_test PRIVATE mini_infer)
 add_test(NAME transformer_cpu_test COMMAND transformer_cpu_test)
 
@@ -147,10 +149,12 @@ if(ENABLE_CUDA)
     add_executable(gpt_checkpoint_cuda_test models/gpt_checkpoint_test.cpp)
     target_compile_definitions(gpt_checkpoint_cuda_test PRIVATE GPT_CHECKPOINT_TEST_CUDA)
     target_link_libraries(gpt_checkpoint_cuda_test PRIVATE mini_infer nlohmann_json::nlohmann_json picosha2)
+    target_include_directories(gpt_checkpoint_cuda_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME gpt_checkpoint_cuda_test COMMAND gpt_checkpoint_cuda_test)
     set_tests_properties(gpt_checkpoint_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(transformer_cuda_test ops/transformer_test.cpp)
+    target_include_directories(transformer_cuda_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_compile_definitions(transformer_cuda_test PRIVATE TRANSFORMER_TEST_CUDA)
     target_link_libraries(transformer_cuda_test PRIVATE mini_infer)
     add_test(NAME transformer_cuda_test COMMAND transformer_cuda_test)

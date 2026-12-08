@@ -50,6 +50,12 @@ public:
     BlockManager& operator=(const BlockManager&) = delete;
 
     std::size_t block_size() const noexcept;
+    int num_layers() const noexcept { return num_layers_; }
+    int kv_width() const noexcept { return kv_width_; }
+    Dtype dtype() const noexcept { return dtype_; }
+    Device device() const noexcept { return device_; }
+    // 借用已认领的 FP32 块。历史整块只读，之后的块必须可写。
+    std::vector<float*> block_addresses(const std::vector<BlockId>& block_ids, std::size_t kv_len) const;
     std::size_t num_blocks() const noexcept;
     std::size_t num_free_blocks() const noexcept;
     // 只统计指定块号中没有引用的块；块号不得重复。
@@ -73,6 +79,10 @@ public:
                                        const std::vector<std::int32_t>& block_token_ids) const;
 
 private:
+    int num_layers_;
+    int kv_width_;
+    Dtype dtype_;
+    Device device_;
     std::vector<Block> blocks_; // BlockId 是块在池中的固定下标。
     std::deque<BlockId> free_blocks;
     std::unordered_map<std::int64_t, BlockId> hash_to_id;

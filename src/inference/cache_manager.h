@@ -13,6 +13,10 @@ class Request;
 class CacheManager {
 public:
     explicit CacheManager(BlockManager& block_manager_);
+    const BlockManager& block_manager() const noexcept { return block_manager_; }
+
+    // 为新请求准备整段 prefill；容量不足时不认领前缀，也不改变请求进度。
+    bool try_prepare_prefill(Request& req);
 
     // 按请求顺序返回连续命中的前缀块号，不增加块的引用计数。
     std::vector<BlockId> get_computed_blocks(const Request& req) const;
@@ -31,6 +35,8 @@ public:
     void release(Request& req);
 
 private:
+    std::size_t blocks_for_tokens(std::size_t token_count) const noexcept;
+
     BlockManager& block_manager_;
 };
 

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <initializer_list>
 #include <limits>
 #include <picosha2.h>
@@ -72,7 +73,8 @@ void Block::reset() noexcept {
 
 // ----------------------------- Block Manager -----------------------------
 BlockManager::BlockManager(std::size_t budget_bytes, std::size_t block_size, int num_layers, int kv_width,
-                           Dtype dtype, Device device) {
+                           Dtype dtype, Device device)
+    : num_layers_(num_layers), kv_width_(kv_width), dtype_(dtype), device_(device) {
     const std::size_t block_bytes = BlockBytes(block_size, num_layers, kv_width, dtype);
     if (Block::block_size() != 0 && Block::block_size() != block_size) {
         throw std::invalid_argument("All block pools must use the same token capacity");
@@ -90,6 +92,23 @@ BlockManager::BlockManager(std::size_t budget_bytes, std::size_t block_size, int
 
 std::size_t BlockManager::block_size() const noexcept {
     return Block::block_size();
+}
+
+std::vector<float*> BlockManager::block_addresses(const std::vector<BlockId>& block_ids,
+                                                  std::size_t kv_len) const {
+    if (dtype_ != Dtype::kFloat32) throw std::invalid_argument("Paged attention requires FP32 KV blocks");
+    const auto history_blocks = kv_len / block_size();
+    std::vector<float*> addresses;
+    addresses.reserve(block_ids.size());
+    for (const auto id : block_ids) {
+        const auto& block = blocks_.at(id);
+        if (!block.is_pinned()) throw std::invalid_argument("KV cache block is not pinned");
+        if (addresses.size() >= history_blocks && (block.is_full() || block.ref_count_ != 1)) {
+            throw std::invalid_argument("Cannot write to a published or shared KV cache block");
+        }
+        addresses.push_back(static_cast<float*>(block.data_ptr_.get()));
+    }
+    return addresses;
 }
 
 std::size_t BlockManager::num_blocks() const noexcept {
