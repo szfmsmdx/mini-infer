@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        const auto context = std::min(inference.max_seq_len, static_cast<std::size_t>(ModelDimensions(lm.config()).context_length));
+        const auto context = std::min(inference.max_seq_len, static_cast<std::size_t>(GetCommonModelConfig(lm.config()).context_length));
         std::string history;
         std::cout << "Enter an English prompt. Type /quit to exit.\n";
         for (std::string prompt; std::cout << "> " && std::getline(std::cin, prompt);) {

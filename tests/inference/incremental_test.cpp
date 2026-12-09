@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -12,6 +13,7 @@
 #endif
 
 #include "mini_infer/core/autograd/autograd.h"
+#include "mini_infer/core/runtime/memory_pool.h"
 #include "mini_infer/config/config_parser.h"
 #include "mini_infer/config/inference_config.h"
 #include "mini_infer/nn/models/gpt.h"
@@ -51,11 +53,36 @@ void CheckNear(const Tensor& actual, const Tensor& expected, const char* message
     }
 }
 
-constexpr std::size_t kPageSize = 4;
+constexpr std::size_t kBlockSize = 4;
+
+void CheckProfileMemoryPeak(Device device) {
+    const auto& allocator = GetAllocator(device);
+    const auto live = allocator.allocate(4096);
+    const auto stats = [device] {
+        return device == Device::kCPU ? GetCPUMemoryStats() : GetCUDAMemoryStats();
+    };
+    const auto baseline = stats().allocated_bytes;
+    const auto peak = MeasureDeviceMemoryPeak(device, [&] {
+        // 每个临时块在分号处归还。第二块更大，不能复用第一块；池仍保留两块。
+        allocator.allocate(1024);
+        allocator.allocate(2048);
+    });
+    Check(peak == 3072, "profile counts reserved bytes and excludes pre-existing storage");
+    Check(stats().allocated_bytes == baseline && stats().cached_bytes == 0, "profile releases only cached blocks");
+
+    CheckThrows<std::runtime_error>([&] {
+        MeasureDeviceMemoryPeak(device, [&] {
+            const auto temporary = allocator.allocate(1024);
+            throw std::runtime_error("interrupted forward");
+        });
+    }, "profile must propagate a failed forward");
+    Check(stats().allocated_bytes == baseline && stats().cached_bytes == 0, "failed profile cleans up its blocks");
+    Check(MeasureDeviceMemoryPeak(device, [] {}) == 0, "profiling can restart after a failed forward");
+}
 
 BlockManager MakeBlockPool(const GPTConfig& config, std::size_t count, Device device) {
-    const auto page_bytes = 2 * kPageSize * config.layers * config.channels * dtype_size(Dtype::kFloat32);
-    return BlockManager(count * page_bytes, kPageSize, config.layers, config.channels, Dtype::kFloat32, device);
+    const auto page_bytes = 2 * kBlockSize * config.layers * config.channels * dtype_size(Dtype::kFloat32);
+    return BlockManager(count * page_bytes, kBlockSize, config.layers, config.channels, Dtype::kFloat32, device);
 }
 
 void CheckBlockNear(const BlockManager& blocks, const float* actual, const float* expected, std::size_t tokens,
@@ -81,21 +108,33 @@ void CheckConfig(const std::filesystem::path& path) {
               model.heads == 4 && model.layers == 2,
           "YAML model dimensions");
     Check(inference.device == Device::kCPU && inference.max_seq_len == 1024 &&
-              inference.batch_size == 4 && inference.max_new_token == 16,
+              inference.max_batch_size == 4 && inference.max_new_token == 16,
           "YAML inference options");
 
-    const auto setting = YAML::Load("{scheduler: {batch_size: 1}, generation: {max_new_token: 0}}");
+    const auto setting = YAML::Load("{scheduler: {max_batch_size: 1}, generation: {max_new_token: 0}}");
     const auto defaults = InferenceConfig::load_from_yaml(setting);
     Check(defaults.max_seq_len == 1024 && defaults.max_new_token == 0, "inference defaults");
+    auto custom = YAML::Clone(setting);
+    custom["block_manager"]["block_size"] = 8;
+    custom["block_manager"]["kv_cache_budget_bytes"] = 32768;
+    const auto cache_config = InferenceConfig::load_from_yaml(custom);
+    Check(cache_config.block_size == 8 && cache_config.kv_cache_budget_bytes == 32768, "YAML block manager options");
+    custom["block_manager"]["block_size"] = 0;
+    CheckThrows<std::invalid_argument>([&] { InferenceConfig::load_from_yaml(custom); }, "zero block size");
     CheckThrows<std::runtime_error>([&] { ReadYamlConfig(path.string() + ".missing"); }, "missing YAML file");
     CheckThrows<std::invalid_argument>([&] { GetNode(root, "missing"); }, "missing YAML key");
     CheckThrows<std::invalid_argument>([] { GetNode(YAML::Load("[1, 2]"), "setting"); }, "YAML parent must be a mapping");
     CheckThrows<std::invalid_argument>([&] {
         auto invalid = YAML::Clone(setting);
-        invalid["scheduler"]["batch_size"] = 0;
+        invalid["scheduler"]["max_batch_size"] = 0;
         InferenceConfig::load_from_yaml(invalid);
     },
                                        "zero batch size");
+    auto batch_limit = defaults;
+    batch_limit.max_batch_size = std::numeric_limits<int>::max();
+    batch_limit.validate();
+    ++batch_limit.max_batch_size;
+    CheckThrows<std::invalid_argument>([&] { batch_limit.validate(); }, "batch size above INT_MAX");
     CheckThrows<std::invalid_argument>([&] {
         auto invalid = YAML::Clone(setting);
         invalid["device"] = "gpu";
@@ -111,9 +150,11 @@ void CheckIncrementalForward(Device device) {
     auto blocks = MakeBlockPool(config, 2, device);
     CacheManager cache(blocks);
     Request request({2, 4});
+    Check(request.num_generated_tokens() == 0, "prompt tokens are not generated tokens");
     request.append_token(5);
     const std::int32_t next[] = {7};
     request.append_tokens({next, 1});
+    Check(request.num_generated_tokens() == 2, "single and batch appends count toward the generation budget");
     Check(request.prompt_len() == 2 && request.token_ids() == std::vector<std::int32_t>{2, 4, 5, 7}, "request history");
     const Tensor tokens = request.next_input_tokens(4, device);
     const auto full_page = blocks.allocate_block(1);
@@ -216,7 +257,7 @@ void CheckPagedBatchForward(Device device) {
     cache.publish(decode, 0);
     Check(cache.allocate(decode, 1), "allocate the decode write page");
 
-    Scheduler scheduler(cache);
+    Scheduler scheduler(blocks);
     scheduler.add_request(std::move(prefill));
     const auto prefill_input = scheduler.schedule();
     Check(prefill_input.batches().size() == 1, "scheduler returns a model input item");
@@ -323,6 +364,7 @@ int main(int argc, char* argv[]) {
         }
 #endif
         CheckConfig(argv[1]);
+        CheckProfileMemoryPeak(device);
         CheckIncrementalForward(device);
         CheckBatchDecode(device);
         CheckPagedBatchForward(device);

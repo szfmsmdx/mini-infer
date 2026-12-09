@@ -154,24 +154,24 @@ struct PagedQuery {
     std::size_t position;
 };
 
-__device__ float* PageRow(float* const* pages, std::size_t page_size, int channels,
+__device__ float* PageRow(float* const* pages, std::size_t block_size, int channels,
                           std::size_t page_start, std::size_t position) {
-    return pages[page_start + position / page_size] + (position % page_size) * channels;
+    return pages[page_start + position / block_size] + (position % block_size) * channels;
 }
 
 __global__ void WritePagedKV(const float* k, const float* v, float* const* pages, const PagedQuery* queries,
-                             std::size_t page_size, int channels, std::size_t count) {
+                             std::size_t block_size, int channels, std::size_t count) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const auto query = queries[i / channels];
-    auto* dst = PageRow(pages, page_size, channels, query.page_start, query.position) + i % channels;
+    auto* dst = PageRow(pages, block_size, channels, query.page_start, query.position) + i % channels;
     dst[0] = k[i];
-    dst[page_size * channels] = v[i];
+    dst[block_size * channels] = v[i];
 }
 
 // 每线程计算一个 query head；在线 softmax 不需要分配整张注意力矩阵。
 __global__ void PagedCausalAttentionKernel(const float* q, float* const* pages, const PagedQuery* queries,
-                                           std::size_t page_size, int channels, int heads,
+                                           std::size_t block_size, int channels, int heads,
                                            std::size_t rows, float* output) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= rows) return;
@@ -185,8 +185,8 @@ __global__ void PagedCausalAttentionKernel(const float* q, float* const* pages, 
     float denominator = 0.0f;
     for (int col = 0; col < head_width; ++col) out[col] = 0.0f;
     for (std::size_t pos = 0; pos <= query.position; ++pos) {
-        const auto* key = PageRow(pages, page_size, channels, query.page_start, pos) + head_offset;
-        const auto* value = key + page_size * channels;
+        const auto* key = PageRow(pages, block_size, channels, query.page_start, pos) + head_offset;
+        const auto* value = key + block_size * channels;
         const float score = Dot(q_row, key, head_width) * scale;
         const float next_max = fmaxf(maximum, score);
         const float previous_scale = expf(maximum - next_max);
@@ -257,7 +257,7 @@ void CausalAttentionGradCUDA(const Tensor& q, const Tensor& k, const Tensor& v, 
 }
 
 void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-                              const ModelInput& input, std::size_t page_size, std::size_t layer_offset,
+                              const ModelInput& input, std::size_t block_size, std::size_t layer_offset,
                               Tensor& output) {
     const auto& batches = input.batches();
     const auto& cu_seqlens_q = input.cu_seqlens_q();
@@ -268,9 +268,13 @@ void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, 
         const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1] - cu_seqlens_q[i]);
         const auto& block_addresses = batches[i].block_addresses();
         const auto page_start = pages.size();
-        const auto needed_pages = (kv_len + query_len - 1) / page_size + 1;
-        for (std::size_t page = 0; page < needed_pages; ++page) {
-            pages.push_back(block_addresses[page] + layer_offset);
+        const auto needed_pages = (kv_len + query_len - 1) / block_size + 1;
+        if (input.profile_block_size()) {
+            pages.resize(page_start + needed_pages, nullptr);
+        } else {
+            for (std::size_t page = 0; page < needed_pages; ++page) {
+                pages.push_back(block_addresses[page] + layer_offset);
+            }
         }
         for (std::size_t row = 0; row < query_len; ++row) queries.push_back({page_start, kv_len + row});
     }
@@ -286,13 +290,19 @@ void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, 
     const auto* page_table = static_cast<float* const*>(device_pages.get());
     const auto* query_table = static_cast<const PagedQuery*>(device_queries.get());
 
+    if (input.profile_block_size()) {
+        // 试跑保留真实页表、query 表和输出的显存占用，不解引用页表，也不写 KV。
+        CUDA_CHECK(cudaMemsetAsync(output.data_ptr(), 0, output.nbytes(), nullptr));
+        return;
+    }
+
     WritePagedKV<<<Blocks(k.numel()), kThreads>>>(
         static_cast<const float*>(k.data_ptr()), static_cast<const float*>(v.data_ptr()),
-        page_table, query_table, page_size, q.size(1), k.numel());
+        page_table, query_table, block_size, q.size(1), k.numel());
     CUDA_CHECK(cudaGetLastError());
     const auto rows = queries.size() * heads;
     PagedCausalAttentionKernel<<<Blocks(rows), kThreads>>>(
-        static_cast<const float*>(q.data_ptr()), page_table, query_table, page_size, q.size(1), heads, rows,
+        static_cast<const float*>(q.data_ptr()), page_table, query_table, block_size, q.size(1), heads, rows,
         static_cast<float*>(output.data_ptr()));
     CUDA_CHECK(cudaGetLastError());
 }

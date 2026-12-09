@@ -23,11 +23,13 @@
 #endif
 
 #include "mini_infer/core/autograd/autograd.h"
+#include "mini_infer/inference/engine.h"
 #include "mini_infer/io/checkpoint.h"
 #include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/tokenizer/bpe_tokenizer.h"
 #include "mini_infer/tokenizer/byte_tokenizer.h"
 #include "inference/block_manager.h"
+#include "inference/worker.h"
 
 namespace {
 
@@ -52,7 +54,7 @@ void CheckTensor(const Tensor& actual, const Tensor& expected, const char* messa
 }
 
 void CheckV1Parameters(const GPT& model, std::uint32_t seed) {
-    const auto config = ModelDimensions(model.config());
+    const auto config = GetCommonModelConfig(model.config());
     const auto parameters = static_cast<const Module&>(model).parameters();
     Check(parameters.size() == 8u * config.layers + 2u, "GPT v1 parameter count");
 
@@ -91,7 +93,7 @@ void CheckV1Parameters(const GPT& model, std::uint32_t seed) {
 
 void CheckModuleTraversal(const Model& model) {
     const auto& children = model.named_children();
-    Check(children.size() == static_cast<std::size_t>(ModelDimensions(model.config()).layers) + 2,
+    Check(children.size() == static_cast<std::size_t>(GetCommonModelConfig(model.config()).layers) + 2,
           "GPT must enumerate only its direct children");
     Check(children.front().first == "token_embedding" && children[1].first == "decoder_0" &&
               children.back().first == "final_norm",
@@ -106,7 +108,7 @@ void CheckModuleTraversal(const Model& model) {
     Check(q_params.size() == 1, "Linear without bias has only one parameter");
 
     const auto parameters = model.parameters();
-    Check(parameters.size() == 8u * ModelDimensions(model.config()).layers + 2u, "GPT recursive parameter count");
+    Check(parameters.size() == 8u * GetCommonModelConfig(model.config()).layers + 2u, "GPT recursive parameter count");
     Check(parameters[2].data_ptr() == q_params.front().data_ptr(),
           "Recursive traversal must return the original child weight");
 
@@ -177,7 +179,7 @@ void CheckSaveRollback(const fs::path& directory, const GPT& model, const BPETok
 void CheckOldDirectories(const fs::path& directory, const GPT& model, const BPETokenizer& tokenizer) {
     using Json = nlohmann::json;
     fs::create_directory(directory);
-    const auto config = ModelDimensions(model.config());
+    const auto config = GetCommonModelConfig(model.config());
     Json fields = {{"model_type", GPTConfig::kModelType}, {"vocab_size", config.vocab_size}, {"context_length", config.context_length}, {"channels", config.channels}, {"heads", config.heads}, {"layers", config.layers}};
     Json index = Json::array();
     const std::string weights_name = "weights-1.bin";
@@ -238,6 +240,13 @@ void CheckOldDirectories(const fs::path& directory, const GPT& model, const BPET
 void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPETokenizer& tokenizer) {
     SaveCheckpoint(directory, model, tokenizer);
     SaveCheckpoint(directory, model, tokenizer);
+    // 配置与 checkpoint 不在同一目录，model_dir 应相对配置而非进程工作目录解析。
+    const auto config_path = directory.parent_path() / "serve.yaml";
+    std::ofstream(config_path) << "model_spec:\n  base_model:\n    model_dir: " << directory.filename().string()
+                               << "\nsetting:\n  device: " << (kLoadDevice == Device::kCUDA ? "cuda" : "cpu")
+                               << "\n  scheduler: {max_batch_size: 2}\n  generation: {max_new_token: 1}"
+                               << "\n  block_manager: {block_size: 4, kv_cache_budget_bytes: 4096}\n";
+    StartEngine(config_path);
     const auto manifest_path = directory / "config/manifest.json";
     auto manifest = nlohmann::json::parse(std::ifstream(manifest_path));
     const auto id = std::to_string(manifest.at("generation").get<std::uint64_t>());
@@ -357,7 +366,7 @@ void WriteLegacyFixture(const fs::path& path, const GPT& model, const BPETokeniz
     std::ofstream out(path, std::ios::binary);
     out.exceptions(std::ios::badbit | std::ios::failbit);
     out.write("MIGPT02\n", 8);
-    const auto config = ModelDimensions(model.config());
+    const auto config = GetCommonModelConfig(model.config());
     const std::array<std::int32_t, 5> dims{config.vocab_size, config.context_length, config.channels,
                                            config.heads, config.layers};
     out.write(reinterpret_cast<const char*>(dims.data()), dims.size() * sizeof(dims[0]));
@@ -382,9 +391,17 @@ void TestCheckpoint(const fs::path& path) {
     final_scale.fill_(0.5f);
     const BPETokenizer tokenizer("dca\n", 258);
     WriteLegacyFixture(path, model, tokenizer);
+    {
+        Worker worker(path, 2, kLoadDevice);
+        Check(worker.model_config().vocab_size == config.vocab_size, "Worker uses the checkpoint vocabulary");
+        // 块池尚未建立，试跑两条达到模型上下文上限的序列。
+        const auto peak = worker.profile_run(config.context_length + 1, 4);
+        Check(peak >= 2u * config.context_length * config.vocab_size * sizeof(float),
+              "Worker prefill profile includes the logits allocation");
+    }
     auto restored = LoadCheckpoint(path, kLoadDevice);
     CheckModuleTraversal(*restored.model);
-    const auto loaded = ModelDimensions(restored.model->config());
+    const auto loaded = GetCommonModelConfig(restored.model->config());
     Check(loaded.vocab_size == config.vocab_size &&
               loaded.context_length == config.context_length &&
               loaded.channels == config.channels && loaded.heads == config.heads &&
@@ -406,10 +423,10 @@ void TestCheckpoint(const fs::path& path) {
           "Checkpoint token IDs");
     const Tensor prompt(ids.data(), {static_cast<int>(ids.size())}, Dtype::kInt32);
     const auto prefill = [&](CausalLM& lm, Device device) {
-        constexpr std::size_t page_size = 4;
-        const auto page_count = (prompt.numel() - 1) / page_size + 1;
-        const auto page_bytes = 2 * page_size * config.layers * config.channels * dtype_size(Dtype::kFloat32);
-        BlockManager blocks(page_count * page_bytes, page_size, config.layers, config.channels, Dtype::kFloat32, device);
+        constexpr std::size_t block_size = 4;
+        const auto page_count = (prompt.numel() - 1) / block_size + 1;
+        const auto page_bytes = 2 * block_size * config.layers * config.channels * dtype_size(Dtype::kFloat32);
+        BlockManager blocks(page_count * page_bytes, block_size, config.layers, config.channels, Dtype::kFloat32, device);
         const auto pages = blocks.allocate_block(page_count);
         Check(pages.has_value(), "allocate checkpoint prefill pages");
         return lm.forward(ModelInput({{prompt.to(device), 0, blocks.block_addresses(*pages, 0), false}}));
@@ -474,6 +491,7 @@ int main() {
         fs::remove_all(directory / "old-directories", error);
         fs::remove_all(directory / "named", error);
         fs::remove(directory / "model.bin", error);
+        fs::remove(directory / "serve.yaml", error);
         fs::remove(directory, error);
     }
     return result;

@@ -25,7 +25,7 @@ void CausalAttentionGradCUDA(const Tensor& q, const Tensor& k, const Tensor& v, 
                              const Tensor& prob, const Tensor& output_grad,
                              Tensor& dq, Tensor& dk, Tensor& dv);
 void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-                              const ModelInput& input, std::size_t page_size, std::size_t layer_offset,
+                              const ModelInput& input, std::size_t block_size, std::size_t layer_offset,
                               Tensor& output);
 }
 

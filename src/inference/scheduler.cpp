@@ -7,7 +7,6 @@
 
 #include "inference/scheduler.h"
 #include "inference/block_manager.h"
-#include "inference/cache_manager.h"
 #include "inference/request.h"
 
 namespace mtensor {
@@ -18,7 +17,7 @@ void AddToBatch(std::vector<ModelInputItem>& batches, const Request& request, co
                 std::size_t end_pos, bool is_decode) {
     const auto kv_len = request.num_computed_tokens();
     const auto scheduled_tokens = end_pos - kv_len;
-    const bool need_sample = end_pos - request.prompt_len() < request.max_new_token();
+    const bool need_sample = request.num_generated_tokens() < request.max_new_token();
     batches.emplace_back(request.next_input_tokens(scheduled_tokens, block_manager.device()), kv_len,
                          block_manager.block_addresses(request.block_ids(), kv_len), is_decode,
                          request.req_id(), need_sample);
@@ -26,9 +25,9 @@ void AddToBatch(std::vector<ModelInputItem>& batches, const Request& request, co
 
 } // namespace
 
-Scheduler::Scheduler(CacheManager& cache_manager, std::size_t batch_size)
-    : cache_manager_(cache_manager), max_batch_size_(batch_size) {
-    if (batch_size == 0) throw std::invalid_argument("batch_size must be positive");
+Scheduler::Scheduler(BlockManager& blocks, std::size_t max_batch_size)
+    : cache_manager_(blocks), max_batch_size_(max_batch_size) {
+    if (max_batch_size == 0) throw std::invalid_argument("max_batch_size must be positive");
 }
 
 void Scheduler::add_request(Request request) {
@@ -118,8 +117,7 @@ void Scheduler::update_from_output(const ModelInput& input, const ModelOutput& o
         cache_manager_.publish(*request, item.kv_len());
         if (sample_token) request->append_token(*sample_token);
 
-        const auto generated = request->token_ids().size() - request->prompt_len();
-        if (generated >= request->max_new_token()) {
+        if (request->num_generated_tokens() >= request->max_new_token()) {
             cache_manager_.release(*request);
             request = running_queue_.erase(request);
         } else {

@@ -22,7 +22,7 @@ void CausalAttentionGradCPU(const Tensor& q, const Tensor& k, const Tensor& v, i
                             const Tensor& prob, const Tensor& output_grad,
                             Tensor& dq, Tensor& dk, Tensor& dv);
 void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-                             const ModelInput& input, std::size_t page_size, std::size_t layer_offset,
+                             const ModelInput& input, std::size_t block_size, std::size_t layer_offset,
                              Tensor& output);
 void RMSNormCPU(const Tensor& x, const Tensor& weight, float eps, Tensor& output);
 void RMSNormBackwardCPU(const Tensor& x, const Tensor& weight, const Tensor& grad,

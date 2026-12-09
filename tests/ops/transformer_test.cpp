@@ -156,8 +156,8 @@ void CheckPagedDecoderForward() {
 
     const float inputs[] = {0.5f, -0.25f, -0.375f, 0.75f};
     const std::int32_t ids[] = {0, 1};
-    constexpr std::size_t page_size = 2;
-    BlockManager blocks(2 * page_size * 2 * dtype_size(kFloat), page_size, 1, 2, kFloat, kDevice);
+    constexpr std::size_t block_size = 2;
+    BlockManager blocks(2 * block_size * 2 * dtype_size(kFloat), block_size, 1, 2, kFloat, kDevice);
     const auto pages = blocks.allocate_block(1);
     Expect(pages.has_value(), "allocate decoder KV page");
     const Tensor token_ids(ids, {2}, Dtype::kInt32, kDevice);

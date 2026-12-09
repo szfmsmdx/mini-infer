@@ -20,6 +20,7 @@ public:
     std::size_t max_new_token() const noexcept { return max_new_token_; }
     const std::vector<std::int32_t>& token_ids() const noexcept { return token_ids_; }
     std::size_t prompt_len() const noexcept { return prompt_len_; }
+    std::size_t num_generated_tokens() const noexcept { return token_ids_.size() - prompt_len_; }
     std::size_t num_computed_tokens() const noexcept { return num_computed_tokens_; }
     std::size_t num_blocks() const noexcept { return block_ids_.size(); }
     const std::vector<BlockId>& block_ids() const noexcept { return block_ids_; }

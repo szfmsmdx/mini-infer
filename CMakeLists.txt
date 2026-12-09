@@ -107,9 +107,11 @@ add_library(mini_infer STATIC
 
     src/inference/block_manager.cpp
     src/inference/cache_manager.cpp
+    src/inference/engine.cpp
     src/inference/model_input.cpp
     src/inference/request.cpp
     src/inference/scheduler.cpp
+    src/inference/worker.cpp
 
     src/config/config_parser.cpp
     src/config/inference_config.cpp

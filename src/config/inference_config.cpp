@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -12,10 +13,18 @@ InferenceConfig InferenceConfig::load_from_yaml(const YAML::Node& setting) {
     const auto generation = GetNode(setting, "generation");
 
     InferenceConfig config;
-    config.batch_size = GetNode(scheduler, "batch_size").as<std::size_t>();
+    config.max_batch_size = GetNode(scheduler, "max_batch_size").as<std::size_t>();
     config.max_new_token = GetNode(generation, "max_new_token").as<std::size_t>();
     if (const auto max_seq_len = scheduler["max_seq_len"]) {
         config.max_seq_len = max_seq_len.as<std::size_t>();
+    }
+    if (const auto block_manager = setting["block_manager"]) {
+        if (const auto block_size = block_manager["block_size"]) {
+            config.block_size = block_size.as<std::size_t>();
+        }
+        if (const auto budget = block_manager["kv_cache_budget_bytes"]) {
+            config.kv_cache_budget_bytes = budget.as<std::size_t>();
+        }
     }
     if (const auto device = setting["device"]) {
         const auto name = device.as<std::string>();
@@ -30,7 +39,10 @@ InferenceConfig InferenceConfig::load_from_yaml(const YAML::Node& setting) {
 
 void InferenceConfig::validate() const {
     if (max_seq_len == 0) throw std::invalid_argument("max_seq_len must be positive");
-    if (batch_size == 0) throw std::invalid_argument("batch_size must be positive");
+    if (block_size == 0) throw std::invalid_argument("block_size must be positive");
+    if (max_batch_size == 0 || max_batch_size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("max_batch_size must be in [1, INT_MAX]");
+    }
 #ifndef ENABLE_CUDA
     if (device == Device::kCUDA) throw std::invalid_argument("device cuda requires a CUDA build");
 #endif

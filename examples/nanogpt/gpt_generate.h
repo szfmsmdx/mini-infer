@@ -10,20 +10,19 @@
 #include <vector>
 
 #include "inference/block_manager.h"
-#include "inference/cache_manager.h"
 #include "inference/scheduler.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/config/inference_config.h"
 #include "mini_infer/io/checkpoint.h"
 
-inline constexpr std::size_t kGPTPageSize = 16;
+inline constexpr std::size_t kGPTBlockSize = 16;
 
 inline mtensor::BlockManager MakeGPTBlockPool(const mtensor::ModelConfig& config, std::size_t num_blocks,
                                               mtensor::Device device) {
     using namespace mtensor;
-    const auto dims = ModelDimensions(config);
-    const auto block_bytes = 2 * kGPTPageSize * dims.layers * dims.channels * dtype_size(Dtype::kFloat32);
-    return BlockManager(num_blocks * block_bytes, kGPTPageSize, dims.layers, dims.channels, Dtype::kFloat32, device);
+    const auto model_config = GetCommonModelConfig(config);
+    const auto block_bytes = 2 * kGPTBlockSize * model_config.layers * model_config.channels * dtype_size(Dtype::kFloat32);
+    return BlockManager(num_blocks * block_bytes, kGPTBlockSize, model_config.layers, model_config.channels, Dtype::kFloat32, device);
 }
 
 inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenizer& tokenizer,
@@ -34,11 +33,10 @@ inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenize
     auto tokens = tokenizer.encode(prompt);
     const std::size_t prompt_length = tokens.size();
     if (prompt_length == 0) throw std::invalid_argument("Enter a prompt");
-    const auto dims = ModelDimensions(model.config());
-    const auto context = std::min(inference.max_seq_len, static_cast<std::size_t>(dims.context_length));
-    auto blocks = MakeGPTBlockPool(model.config(), (context - 1) / kGPTPageSize + 1, inference.device);
-    CacheManager cache(blocks);
-    Scheduler scheduler(cache);
+    const auto model_config = GetCommonModelConfig(model.config());
+    const auto context = std::min(inference.max_seq_len, static_cast<std::size_t>(model_config.context_length));
+    auto blocks = MakeGPTBlockPool(model.config(), (context - 1) / kGPTBlockSize + 1, inference.device);
+    Scheduler scheduler(blocks);
     const int vocab = tokenizer.vocab_size();
     std::vector<double> weights(vocab);
 

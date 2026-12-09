@@ -14,7 +14,7 @@
     "corpus": "../build/gpt-data/input.txt",
     "log": "../build/gpt-bpe-run/train_gpt.log",
     "steps": 20000,
-    "batch_size": 4,
+    "max_batch_size": 4,
     "learning_rate": 0.001,
     "beta1": 0.9,
     "beta2": 0.99

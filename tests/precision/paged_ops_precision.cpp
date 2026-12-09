@@ -24,7 +24,7 @@ using nlohmann::json;
 
 constexpr int kHeads = 2;
 constexpr int kChannels = 8;
-constexpr std::size_t kPageSize = 4;
+constexpr std::size_t kBlockSize = 4;
 
 Tensor Matrix(int rows, int seed, Device device) {
     std::vector<float> values(rows * kChannels);
@@ -50,8 +50,8 @@ json PackedRoPE(Device device) {
 }
 
 json PagedAttention(Device device) {
-    const auto page_bytes = 2 * kPageSize * kChannels * dtype_size(Dtype::kFloat32);
-    BlockManager blocks(3 * page_bytes, kPageSize, 1, kChannels, Dtype::kFloat32, device);
+    const auto page_bytes = 2 * kBlockSize * kChannels * dtype_size(Dtype::kFloat32);
+    BlockManager blocks(3 * page_bytes, kBlockSize, 1, kChannels, Dtype::kFloat32, device);
     const auto first = blocks.block_addresses(blocks.allocate_block(2).value(), 0);
     const auto second = blocks.block_addresses(blocks.allocate_block(1).value(), 0);
     const Tensor prefix_k = Matrix(5, 3, device);
