@@ -19,7 +19,8 @@ public:
     // 启动时在本 Worker 的设备上跑一轮最大 prefill，返回额外内存峰值（字节），不分配 KV 块。
     std::size_t profile_run(std::size_t max_seq_len, std::size_t block_size);
 
-    // 同步执行非空批次；返回时设备已用完本轮借用的 KV 块。
+    // 执行非空批次。有采样时读回 token；无采样时 CUDA 工作可能仍在默认流上执行。
+    // 后续使用同一 KV 块时，须与本轮访问保持执行顺序。
     // 第 i 项的 logits 是 logits_buffer_[i] 的视图，下轮执行时可能被覆盖。
     ModelOutput execute(const ModelInput& input);
 

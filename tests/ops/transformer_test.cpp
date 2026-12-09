@@ -14,6 +14,7 @@
 #include "mini_infer/inference/model_input.h"
 #include "mini_infer/nn/models/layers/simple_decoder_layer.h"
 #include "mini_infer/nn/modules/embedding.h"
+#include "mini_infer/ops/sample.h"
 #include "mini_infer/ops/transformer.h"
 
 namespace {
@@ -76,6 +77,31 @@ void CheckEmbedding() {
         const Tensor bad_indices(mixed, {2}, Dtype::kInt32, kDevice);
         ExpectError<std::out_of_range>([&] { embedding(weight, bad_indices); }, "embedding bounds");
     }
+}
+
+void CheckGreedySample() {
+    constexpr int vocab_size = 521;
+    std::vector<float> values(vocab_size * 3, -10.0f);
+    values[520 * 3] = -2.0f;
+    values[31 * 3 + 2] = -1.0f;
+    values[513 * 3 + 2] = -1.0f;
+    Tensor source(values.data(), {vocab_size, 3}, kFloat, kDevice);
+    source.requires_grad_(true);
+    const Tensor logits = source.transpose(0, 1);
+    const Tensor result = greedy_sample(logits, {2, 0, 2});
+    Expect(result.shape() == std::vector<int>{3} && result.dtype() == Dtype::kInt32 && result.device() == kDevice,
+           "greedy_sample output metadata");
+    Expect(!result.grad_node() && !result.requires_grad(), "sampled token IDs must not record gradients");
+    const Tensor host = result.to(Device::kCPU);
+    const auto* ids = static_cast<const std::int32_t*>(host.data_ptr());
+    Expect(ids[0] == 31 && ids[1] == 520 && ids[2] == 31, "greedy_sample row order, strides and first maximum");
+
+    ExpectError<std::out_of_range>([&] { greedy_sample(logits, {-1}); }, "negative sampling row");
+    ExpectError<std::out_of_range>([&] { greedy_sample(logits, {3}); }, "sampling row past the batch");
+    ExpectError<std::invalid_argument>([&] { greedy_sample(logits, {}); }, "empty sampling rows");
+    ExpectError<std::invalid_argument>([&] { greedy_sample(logits[0], {0}); }, "sampling needs a matrix");
+    ExpectError<std::invalid_argument>([&] { greedy_sample(Tensor({1, 2}, Dtype::kInt32, kDevice), {0}); },
+                                       "sampling needs FP32 logits");
 }
 
 void CheckRoPE() {
@@ -235,6 +261,7 @@ int main() {
     try {
         CheckEmbedding();
         CheckEmbeddingLayer();
+        CheckGreedySample();
         CheckDecoderDimensions();
         CheckPagedDecoderForward();
         CheckRoPE();

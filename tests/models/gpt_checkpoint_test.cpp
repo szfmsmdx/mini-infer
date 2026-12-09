@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -380,6 +381,52 @@ void WriteLegacyFixture(const fs::path& path, const GPT& model, const BPETokeniz
     out.close();
 }
 
+void CheckWorkerExecute(Worker& worker, CausalLM& reference) {
+    const auto& config = worker.model_config();
+    constexpr std::size_t block_size = 4;
+    const auto block_bytes = 2 * block_size * config.layers * config.channels * dtype_size(Dtype::kFloat32);
+    BlockManager blocks(3 * block_bytes, block_size, config.layers, config.channels, Dtype::kFloat32, kLoadDevice);
+    const std::int32_t a_ids[] = {2, 3, 5};
+    const std::int32_t b_ids[] = {7, 11, 13, 17, 19};
+    const ModelInputItem a(Tensor(a_ids, {3}, Dtype::kInt32, kLoadDevice), 0,
+                           blocks.block_addresses(blocks.allocate_block(1).value(), 0), false, 42, false);
+    const ModelInputItem b(Tensor(b_ids, {5}, Dtype::kInt32, kLoadDevice), 0,
+                           blocks.block_addresses(blocks.allocate_block(2).value(), 0), false, 17, true);
+
+    const auto batch = worker.execute(ModelInput({a, b}));
+    Check(batch.batches.size() == 2 && batch.batches[0].req_id == 42 && batch.batches[1].req_id == 17,
+          "Worker must preserve request IDs and input order");
+    Check(!batch.batches[0].sample_token && batch.batches[1].sample_token.has_value(),
+          "only the second request asked for a token");
+
+    const auto check_last_row = [&](const ModelInputItem& input, const ModelOutputItem& output) {
+        const Tensor single = reference.forward(ModelInput({input}));
+        const Tensor expected = single[single.size(0) - 1].to(Device::kCPU);
+        Check(output.logits.device() == kLoadDevice && output.logits.dtype() == Dtype::kFloat32 &&
+                  output.logits.shape() == expected.shape(), "Worker must return one vocabulary row on its device");
+        const Tensor actual = output.logits.to(Device::kCPU);
+        const auto* scores = static_cast<const float*>(expected.data_ptr());
+        const auto* values = static_cast<const float*>(actual.data_ptr());
+        for (std::size_t i = 0; i < expected.numel(); ++i) {
+            Check(std::abs(values[i] - scores[i]) <= 1e-5f + 1e-4f * std::abs(scores[i]),
+                  "batched Worker logits differ from the last row of the single-request forward");
+        }
+        if (input.need_sample()) {
+            const auto* best = std::max_element(scores, scores + expected.numel());
+            Check(output.sample_token.value() == best - scores, "Worker returned the wrong greedy token");
+        }
+    };
+    check_last_row(a, batch.batches[0]);
+    check_last_row(b, batch.batches[1]);
+
+    const auto no_sample = worker.execute(ModelInput({a}));
+    Check(no_sample.batches.size() == 1 && no_sample.batches[0].req_id == 42 && !no_sample.batches[0].sample_token,
+          "a batch without sampling must still return its request");
+    Check(no_sample.batches[0].logits.data_ptr() == batch.batches[0].logits.data_ptr(),
+          "successive Worker calls must reuse logits slot zero");
+    check_last_row(a, no_sample.batches[0]);
+}
+
 void TestCheckpoint(const fs::path& path) {
     const GPTConfig config{258, 6, 8, 2, 2};
     constexpr std::uint32_t seed = 7;
@@ -391,15 +438,14 @@ void TestCheckpoint(const fs::path& path) {
     final_scale.fill_(0.5f);
     const BPETokenizer tokenizer("dca\n", 258);
     WriteLegacyFixture(path, model, tokenizer);
-    {
-        Worker worker(path, 2, kLoadDevice);
-        Check(worker.model_config().vocab_size == config.vocab_size, "Worker uses the checkpoint vocabulary");
-        // 块池尚未建立，试跑两条达到模型上下文上限的序列。
-        const auto peak = worker.profile_run(config.context_length + 1, 4);
-        Check(peak >= 2u * config.context_length * config.vocab_size * sizeof(float),
-              "Worker prefill profile includes the logits allocation");
-    }
+    Worker worker(path, 2, kLoadDevice);
+    Check(worker.model_config().vocab_size == config.vocab_size, "Worker uses the checkpoint vocabulary");
+    // 块池尚未建立，试跑两条达到模型上下文上限的序列。
+    const auto peak = worker.profile_run(config.context_length + 1, 4);
+    Check(peak >= 2u * config.context_length * config.vocab_size * sizeof(float),
+          "Worker prefill profile includes the logits allocation");
     auto restored = LoadCheckpoint(path, kLoadDevice);
+    CheckWorkerExecute(worker, dynamic_cast<CausalLM&>(*restored.model));
     CheckModuleTraversal(*restored.model);
     const auto loaded = GetCommonModelConfig(restored.model->config());
     Check(loaded.vocab_size == config.vocab_size &&

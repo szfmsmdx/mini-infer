@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -8,6 +10,7 @@
 #include "core/runtime/memory.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/io/checkpoint.h"
+#include "mini_infer/ops/sample.h"
 
 namespace mtensor {
 namespace {
@@ -49,8 +52,36 @@ std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size)
     });
 }
 
-ModelOutput Worker::execute(const ModelInput&) {
-    throw std::logic_error("Worker::execute is not implemented");
+ModelOutput Worker::execute(const ModelInput& input) {
+    const auto& batches = input.batches();
+    if (batches.empty() || batches.size() > static_cast<std::size_t>(logits_buffer_.size(0))) {
+        throw std::invalid_argument("Worker batch size must be in [1, max_batch_size]");
+    }
+
+    NoGradGuard no_grad;
+    ModelOutput output;
+    std::vector<std::int32_t> sample_rows;
+    output.batches.reserve(batches.size());
+    sample_rows.reserve(batches.size());
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+        const auto row = static_cast<int>(i);
+        output.batches.push_back({batches[i].req_id().value(), logits_buffer_[row], std::nullopt});
+        if (batches[i].need_sample()) sample_rows.push_back(row);
+    }
+
+    const Tensor logits = model_->forward(input);
+    const auto& offsets = input.cu_seqlens_q();
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+        output.batches[i].logits.copy_(logits[offsets[i + 1] - 1]);
+    }
+    if (!sample_rows.empty()) {
+        const Tensor token_ids = greedy_sample(logits_buffer_, sample_rows).to(Device::kCPU);
+        const auto* ids = static_cast<const std::int32_t*>(token_ids.data_ptr());
+        for (std::size_t i = 0; i < sample_rows.size(); ++i) {
+            output.batches[sample_rows[i]].sample_token = ids[i];
+        }
+    }
+    return output;
 }
 
 } // namespace mtensor

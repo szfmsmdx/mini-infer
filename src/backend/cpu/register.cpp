@@ -8,6 +8,7 @@
 #include "ops/reduction/kernels.h"
 
 namespace mtensor {
+void GreedySampleCPU(DeviceContext&, const Tensor& logits, const Tensor& rows, Tensor& token_ids);
 void EmbeddingCPU(const Tensor& weight, const Tensor& indices, Tensor& output);
 void EmbeddingGradCPU(const Tensor& grad, const Tensor& indices, Tensor& weight_grad);
 void RoPECPU(const Tensor& x, int head_width, float base, bool inverse,
@@ -32,6 +33,7 @@ void RMSNormBackwardCPU(const Tensor& x, const Tensor& weight, const Tensor& gra
 namespace mtensor {
 
 void RegisterCPUKernels(KernelTable& table) {
+    table.greedy_sample.register_fn(Device::kCPU, GreedySampleCPU);
     table.add.register_fn(Device::kCPU,
         +[](DeviceContext&, const Tensor& a, const Tensor& b, Tensor& out) {
             AddCPU(a.data_ptr(), b.data_ptr(), out.data_ptr(), a.dtype(),
