@@ -78,18 +78,15 @@ public:
     }
 
     void empty_cache() noexcept {
-        decltype(free_blocks_) released;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            released.swap(free_blocks_);
-            for (const auto& bucket : released) {
-                for (void* ptr : bucket.second) block_sizes_.erase(ptr);
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& bucket : free_blocks_) {
+            for (void* ptr : bucket.second) {
+                block_sizes_.erase(ptr);
+                std::free(ptr);
             }
-            stats_.cached_bytes = 0;
         }
-        for (const auto& bucket : released) {
-            for (void* ptr : bucket.second) std::free(ptr);
-        }
+        free_blocks_.clear();
+        stats_.cached_bytes = 0;
     }
 
     MemoryPoolStats stats() const {

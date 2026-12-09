@@ -104,17 +104,17 @@ AttentionCache SnapshotHistory(const ModelInputItem& item, const Tensor& q,
     if (kv_len == 0) return {{}, {}, 0};
 
     const auto channels = q.size(1);
-    const auto page_elements = block_size * channels;
+    const auto block_elements = block_size * channels;
     const auto cache_len = static_cast<int>(kv_len);
     AttentionCache cache{Tensor({cache_len, channels}, q.dtype(), q.device()),
                          Tensor({cache_len, channels}, q.dtype(), q.device()), cache_len};
     auto* k = static_cast<float*>(cache.k.data_ptr());
     auto* v = static_cast<float*>(cache.v.data_ptr());
     for (std::size_t start = 0; start < kv_len; start += block_size) {
-        const auto* page = item.block_addresses()[start / block_size] + layer_offset;
+        const auto* block = item.block_addresses()[start / block_size] + layer_offset;
         const auto bytes = std::min(block_size, kv_len - start) * channels * sizeof(float);
-        CopyBytes(k + start * channels, q.device(), page, q.device(), bytes);
-        CopyBytes(v + start * channels, q.device(), page + page_elements, q.device(), bytes);
+        CopyBytes(k + start * channels, q.device(), block, q.device(), bytes);
+        CopyBytes(v + start * channels, q.device(), block + block_elements, q.device(), bytes);
     }
     return cache;
 }
@@ -201,28 +201,25 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     }
     if (layer < 0) throw std::out_of_range("KV cache layer is out of range");
     const auto profile_block_size = input.profile_block_size();
-    if (profile_block_size && EnableGrad()) {
-        throw std::logic_error("Paged attention profiling requires gradients to be disabled");
-    }
     const auto block_size = profile_block_size ? profile_block_size : Block::block_size();
     if (block_size == 0) throw std::logic_error("Initialize the KV block pool before paged attention");
     const auto layer_offset = static_cast<std::size_t>(layer) * 2 * block_size * q.size(1);
     if (!profile_block_size) {
-        std::unordered_map<float*, bool> page_uses;
+        std::unordered_map<float*, bool> block_uses;
         for (const auto& item : input.batches()) {
             const auto& block_addresses = item.block_addresses();
             const auto total_len = item.kv_len() + item.num_input_tokens();
-            const auto needed_pages = (total_len - 1) / block_size + 1;
-            if (block_addresses.size() < needed_pages) {
+            const auto needed_blocks = (total_len - 1) / block_size + 1;
+            if (block_addresses.size() < needed_blocks) {
                 throw std::out_of_range("KV block table does not cover the input tokens");
             }
 
             // 本轮可能接着写半满块；只有完整的历史块可以共享。
-            const auto first_writable_page = item.kv_len() / block_size;
-            for (std::size_t page = 0; page < needed_pages; ++page) {
-                auto* block_address = block_addresses[page];
-                const bool writable = page >= first_writable_page;
-                const auto [previous, inserted] = page_uses.emplace(block_address, writable);
+            const auto first_writable_block = item.kv_len() / block_size;
+            for (std::size_t block = 0; block < needed_blocks; ++block) {
+                auto* block_address = block_addresses[block];
+                const bool writable = block >= first_writable_block;
+                const auto [previous, inserted] = block_uses.emplace(block_address, writable);
                 if (!inserted && (writable || previous->second)) {
                     throw std::invalid_argument("Model input cannot share a writable KV block");
                 }
