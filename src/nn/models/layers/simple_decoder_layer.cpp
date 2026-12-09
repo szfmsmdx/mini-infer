@@ -1,8 +1,6 @@
 #include <cstddef>
-#include <limits>
 #include <memory>
 #include <stdexcept>
-#include <utility>
 #include <vector>
 
 #include "mini_infer/nn/models/layers/simple_decoder_layer.h"
@@ -37,39 +35,24 @@ SimpleDecoderLayer::SimpleDecoderLayer(int channels, int heads, float norm_eps, 
 }
 
 Tensor SimpleDecoderLayer::forward(const Tensor& x, const ModelInput& input) {
-    if (x.dim() != 3 || input.items().size() != static_cast<std::size_t>(x.size(0))) {
-        throw std::invalid_argument("SimpleDecoderLayer expects [batch, tokens, channels] and matching inputs");
+    const auto& offsets = input.cu_seqlens_q();
+    if (x.dim() != 2 || x.size(0) != offsets.back()) {
+        throw std::invalid_argument("SimpleDecoderLayer expects [total_tokens, channels] for paged input");
     }
-    std::vector<AttentionCache> caches;
-    caches.reserve(input.items().size()); // 保留大小但不创建对象
-    for (const auto& item : input.items()) {
-        if (item.kv_len() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-            throw std::out_of_range("SimpleDecoderLayer: kv_len exceeds the supported position range");
-        }
-        caches.push_back(
-            {item.k_cache()[kv_cache_slot_], item.v_cache()[kv_cache_slot_], static_cast<int>(item.kv_len())});
+    const Tensor attention_input = attention_norm_->forward(x);
+    std::vector<int> positions;
+    positions.reserve(input.batches().size());
+    for (const auto& item : input.batches()) {
+        positions.push_back(static_cast<int>(item.kv_len()));
     }
-
-    const int channels = x.size(2);
-    const Tensor flat = x.reshape({-1, channels});
-    const Tensor attention_input = attention_norm_->forward(flat);
-    const Tensor q = q_->forward(attention_input).reshape(x.shape());
-    const Tensor k = k_->forward(attention_input).reshape(x.shape());
-    const Tensor v = v_->forward(attention_input).reshape(x.shape());
-    std::vector<Tensor> rotated_q, rotated_k;
-    rotated_q.reserve(caches.size());
-    rotated_k.reserve(caches.size());
-    for (int i = 0; i < x.size(0); ++i) {
-        const int position = caches[i].cached_token_len;
-        rotated_q.push_back(rope(q[i], heads_, 10000.0f, position));
-        rotated_k.push_back(rope(k[i], heads_, 10000.0f, position));
-    }
-    const Tensor attention = causal_attention(
-        stack(std::move(rotated_q)), stack(std::move(rotated_k)), v, heads_, caches);
-    const Tensor residual = flat + attention_projection_->forward(attention.reshape({-1, channels}));
+    const Tensor q = packed_rope(q_->forward(attention_input), heads_, offsets, positions);
+    const Tensor k = packed_rope(k_->forward(attention_input), heads_, offsets, positions);
+    const Tensor v = v_->forward(attention_input);
+    const Tensor attention = paged_causal_attention(q, k, v, heads_, input, kv_cache_slot_);
+    const Tensor residual = x + attention_projection_->forward(attention);
     const Tensor mlp_input = mlp_norm_->forward(residual);
     const Tensor expanded = expand_->forward(mlp_input);
-    return (residual + contract_->forward(silu(expanded))).reshape(x.shape());
+    return residual + contract_->forward(silu(expanded));
 }
 
 }  // namespace mtensor

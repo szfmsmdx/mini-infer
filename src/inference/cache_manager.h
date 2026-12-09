@@ -13,6 +13,10 @@ class Request;
 class CacheManager {
 public:
     explicit CacheManager(BlockManager& block_manager_);
+    const BlockManager& block_manager() const noexcept { return block_manager_; }
+
+    // 为新请求或抢占恢复备齐已知 token 的 KV，按需预留下一轮 decode 的位置，暂时缺块返回 false，超出池容量抛异常。
+    bool try_prepare_prefill(Request& req);
 
     // 按请求顺序返回连续命中的前缀块号，不增加块的引用计数。
     std::vector<BlockId> get_computed_blocks(const Request& req) const;
@@ -21,8 +25,8 @@ public:
     // 查询和认领之间不能覆盖命中块。
     void pin(Request& req, const std::vector<BlockId>& prefix_hits);
 
-    // 为本轮要计算的 token 补块；容量不足时返回 false，不改变请求或块池。
-    bool allocate(Request& req, std::size_t scheduled_tokens);
+    // 为本轮 token 补块，可多留一个位置；容量不足时返回 false，不改变请求或块池。
+    bool allocate(Request& req, std::size_t scheduled_tokens, bool reserve_next_token = false);
 
     // 前向成功并更新计算进度后调用；用本轮开始前的已计算 token 数定位新满块。
     void publish(const Request& req, std::size_t previous_computed_tokens);
@@ -31,6 +35,8 @@ public:
     void release(Request& req);
 
 private:
+    std::size_t blocks_for_tokens(std::size_t token_count) const noexcept;
+
     BlockManager& block_manager_;
 };
 

@@ -141,6 +141,8 @@ FP16/BF16 使用 16 位编码，不能直接将编码作为整数参与浮点运
 - 二维 `matmul()` 的 CPU/CUDA 前向支持 8 种 dtype。浮点反向通过 `KernelTable` 分发，后端复用 `matmul_out` 计算 `dA = G @ Bᵀ` 和 `dB = Aᵀ @ G`。
 - FP16/BF16 RMSNorm 在 CPU 上按行遍历，在 CUDA 上使用专用 kernel。两条路径都在 FP32 中计算，最后才写回低精度输出和梯度。SiLU 前向用 double 处理 `x < -80` 的负尾，反向对 FP32 输入使用 double 中间量，FP16/BF16 使用 FP32 中间量。[精度排查](../../note/code/算子精度问题.md)
 - 词嵌入、RoPE、因果注意力和交叉熵均接入 CPU/CUDA 前向及反向。[GPT 示例](../../examples/nanogpt/README.md)
+- `packed_rope()` 按 `cu_seqlens` 划分序列，并使用各自的位置偏移。反向按同样的边界和偏移做逆旋转。
+- `paged_causal_attention()` 按块地址读写分页 KV，同一批可混合变长 prefill 和 decode。反向按序列重算 softmax，复用已有 CPU/CUDA 反向内核，只对本轮 Q/K/V 求梯度。历史 KV 参与计算并作为常量保存。
 - 交叉熵在 [CPU](../backend/cpu/cross_entropy.cpp) 和 [CUDA](../backend/cuda/cross_entropy.cu) 各有一个前后向实现文件。CPU 反向复用后端 Softmax；调用层不区分设备，统一查表。
 - CPU 因果注意力按头、查询位置和可见前缀遍历，计算缩放点积、Softmax 和 V 的加权和；反向按输入位置累加梯度。CUDA 使用专用 kernel。
 

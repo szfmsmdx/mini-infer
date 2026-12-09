@@ -3,11 +3,13 @@
 #include <iostream>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "inference/block_manager.h"
 #include "inference/cache_manager.h"
 #include "inference/request.h"
+#include "inference/scheduler.h"
 
 namespace {
 
@@ -133,6 +135,210 @@ void CheckRequestPrefixReuse() {
     Check(b.num_blocks() == 0 && blocks.num_free_blocks() == 3, "release returns cached and newly allocated blocks");
 }
 
+void CheckPrefillCapacity() {
+    auto blocks = MakeBlockPool(3);
+    CacheManager cache(blocks);
+    Request prefix({11, 12, 13, 14});
+    Check(cache.allocate(prefix, 4), "allocate the cached prefix");
+    const auto prefix_block = prefix.block_ids().front();
+    prefix.mark_tokens_computed(4);
+    cache.publish(prefix, 0);
+    cache.release(prefix);
+
+    const auto occupied = blocks.allocate_block(1);
+    Check(occupied.has_value() && occupied->front() != prefix_block, "occupy an unrelated block");
+    Request request({11, 12, 13, 14, 15, 16, 17, 18, 19});
+    Check(!cache.try_prepare_prefill(request), "pinning a free prefix also consumes a free slot");
+    Check(request.num_blocks() == 0 && request.num_computed_tokens() == 0 && blocks.num_free_blocks() == 2,
+          "insufficient prefill capacity leaves request and pool unchanged");
+
+    blocks.release_block(occupied->front());
+    Check(cache.try_prepare_prefill(request), "prefill fits once all three blocks are available");
+    Check(request.num_blocks() == 3 && request.block_ids().front() == prefix_block &&
+              request.num_computed_tokens() == 4 && blocks.num_free_blocks() == 0,
+          "prefill keeps the cached prefix and only counts its tokens as computed");
+    cache.release(request);
+}
+
+void CheckSchedulerPrefill() {
+    auto blocks = MakeBlockPool(4);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache, 1);
+    Check(!scheduler.has_unfinished_requests() && scheduler.schedule().batches().empty(), "new scheduler is empty");
+
+    const auto occupied = blocks.allocate_block(2);
+    Check(occupied.has_value(), "hold two blocks so only the second waiting prompt could fit");
+    scheduler.add_request(Request({11, 12, 13, 14, 15, 16, 17, 18, 19}));
+    scheduler.add_request(Request({21}));
+    Check(scheduler.has_unfinished_requests() && blocks.num_free_blocks() == 2, "adding work takes no blocks");
+    Check(scheduler.schedule().batches().empty() && blocks.num_free_blocks() == 2,
+          "scheduler leaves a blocked request at the head without skipping it");
+
+    for (auto id : *occupied) blocks.release_block(id);
+    const auto input = scheduler.schedule();
+    Check(input.batches().size() == 1 && input.cu_seqlens_q() == std::vector<int>{0, 9},
+          "the first prompt now fits and the batch limit keeps out the second");
+    const auto& item = input.batches().front();
+    Check(item.is_prefill() && item.kv_len() == 0 && item.block_addresses().size() == 3 &&
+              blocks.num_free_blocks() == 1,
+          "prefill carries the first prompt's three writable blocks and no cached history");
+}
+
+void CheckSchedulerUpdateFromOutput() {
+    auto blocks = MakeBlockPool(2);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache, 2);
+    Request generate({11, 12, 13}, 2);
+    Request prefill_only({21, 22, 23, 24});
+    const auto generate_id = generate.req_id();
+    const auto prefill_id = prefill_only.req_id();
+    scheduler.add_request(std::move(generate));
+    scheduler.add_request(std::move(prefill_only));
+
+    const auto prefill = scheduler.schedule();
+    Check(prefill.batches().size() == 2 && prefill.batches()[0].need_sample() && !prefill.batches()[1].need_sample(),
+          "prefill only samples for the generating request");
+    scheduler.update_from_output(prefill, ModelOutput{{{prefill_id, {}, std::nullopt}, {generate_id, {}, 14}}});
+
+    Request prefill_probe({21, 22, 23, 24, 25});
+    Request decode_probe({11, 12, 13, 14, 15});
+    Check(blocks.num_free_blocks() == 1 && cache.get_computed_blocks(prefill_probe).size() == 1,
+          "prefill-only requests publish their full block and return it to the pool");
+    Check(cache.get_computed_blocks(decode_probe).empty(), "prefill must not publish a partially filled block");
+
+    const auto decode = scheduler.schedule();
+    Check(decode.batches().size() == 1, "only the generating request remains");
+    const auto& item = decode.batches().front();
+    Check(item.req_id() == generate_id && item.is_decode() && item.kv_len() == 3 && item.num_input_tokens() == 1 &&
+              *static_cast<const std::int32_t*>(item.input_ids().data_ptr()) == 14,
+          "decode starts at the committed progress with the token sampled for its request ID");
+    scheduler.update_from_output(decode, ModelOutput{{{generate_id, {}, 15}}});
+
+    Check(!scheduler.has_unfinished_requests() && blocks.num_free_blocks() == 2,
+          "reaching the token budget finishes the request and returns its block");
+    Check(cache.get_computed_blocks(decode_probe).size() == 1, "decode publishes the block it just completed");
+}
+
+void CheckSchedulerReservesFirstDecodeSlot() {
+    auto blocks = MakeBlockPool(2);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache, 2);
+    Request first({11, 12, 13, 14}, 2);
+    Request second({21, 22, 23, 24}, 2);
+    const auto first_id = first.req_id();
+    const auto second_id = second.req_id();
+    scheduler.add_request(std::move(first));
+    scheduler.add_request(std::move(second));
+
+    for (const auto id : {first_id, second_id}) {
+        const auto prefill = scheduler.schedule();
+        Check(prefill.batches().size() == 1 && prefill.batches().front().req_id() == id &&
+                  prefill.batches().front().is_prefill() && blocks.num_free_blocks() == 0,
+              "prefill reserves the next decode block before admitting another request");
+        scheduler.update_from_output(prefill, ModelOutput{{{id, {}, 31}}});
+
+        const auto decode = scheduler.schedule();
+        Check(decode.batches().size() == 1 && decode.batches().front().req_id() == id &&
+                  decode.batches().front().is_decode() && decode.batches().front().kv_len() == 4,
+              "decode can use the reserved block while the pool is full");
+        scheduler.update_from_output(decode, ModelOutput{{{id, {}, 32}}});
+        Check(blocks.num_free_blocks() == 2, "finished request returns its blocks");
+    }
+    Check(!scheduler.has_unfinished_requests(), "both admitted requests finish in FIFO order");
+}
+
+void CheckSchedulerPreemptsAndReplays() {
+    auto blocks = MakeBlockPool(4);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache, 2);
+    Request first({11, 12, 13, 14}, 6);
+    Request second({21, 22, 23, 24}, 6);
+    Request waiting({51, 52, 53, 54, 55});
+    const auto first_id = first.req_id();
+    const auto second_id = second.req_id();
+    const auto waiting_id = waiting.req_id();
+    scheduler.add_request(std::move(first));
+    scheduler.add_request(std::move(second));
+    scheduler.add_request(std::move(waiting));
+
+    for (std::int32_t step = 0; step < 5; ++step) {
+        const auto input = scheduler.schedule();
+        Check(input.batches().size() == 2, "both requests advance until the next block boundary");
+        scheduler.update_from_output(input, ModelOutput{{{first_id, {}, 31 + step}, {second_id, {}, 41 + step}}});
+    }
+
+    const auto decode = scheduler.schedule();
+    Check(decode.batches().size() == 1 && decode.batches().front().req_id() == first_id &&
+              decode.batches().front().kv_len() == 8,
+          "the first request crosses the block boundary after preempting the tail");
+    scheduler.update_from_output(decode, ModelOutput{{{first_id, {}, 36}}});
+
+    const auto replay = scheduler.schedule();
+    Check(replay.batches().size() == 1, "the preempted request takes priority over waiting requests");
+    const auto& item = replay.batches().front();
+    Check(item.req_id() == second_id && item.is_prefill() && item.kv_len() == 0 && item.num_input_tokens() == 9,
+          "replay includes the prompt and previously sampled tokens after prefix eviction");
+    const auto* tokens = static_cast<const std::int32_t*>(item.input_ids().data_ptr());
+    Check(tokens[4] == 41 && tokens[8] == 45, "replay preserves the generated token history");
+    scheduler.update_from_output(replay, ModelOutput{{{second_id, {}, 46}}});
+
+    const auto next = scheduler.schedule();
+    Check(next.batches().size() == 1 && next.batches().front().req_id() == waiting_id,
+          "the resumed request still finishes at its original generation limit");
+    scheduler.update_from_output(next, ModelOutput{{{waiting_id, {}, std::nullopt}}});
+    Check(!scheduler.has_unfinished_requests() && blocks.num_free_blocks() == 4, "all requests finish and return KV");
+}
+
+void CheckSchedulerPreemptsCurrentTail() {
+    auto blocks = MakeBlockPool(3);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache, 2);
+    Request first({11, 12, 13, 14}, 3);
+    Request second({21, 22, 23}, 3);
+    const auto first_id = first.req_id();
+    const auto second_id = second.req_id();
+    scheduler.add_request(std::move(first));
+    scheduler.add_request(std::move(second));
+
+    for (std::int32_t step = 0; step < 2; ++step) {
+        const auto input = scheduler.schedule();
+        Check(input.batches().size() == 2, "both requests fit before the tail needs another block");
+        scheduler.update_from_output(input, ModelOutput{{{first_id, {}, 31 + step}, {second_id, {}, 41 + step}}});
+    }
+
+    const auto decode = scheduler.schedule();
+    Check(decode.batches().size() == 1 && decode.batches().front().req_id() == first_id,
+          "the blocked tail preempts itself without removing the request already in the batch");
+    scheduler.update_from_output(decode, ModelOutput{{{first_id, {}, 33}}});
+
+    const auto replay = scheduler.schedule();
+    Check(replay.batches().size() == 1, "the tail is readmitted for replay");
+    const auto& item = replay.batches().front();
+    Check(item.req_id() == second_id && item.kv_len() == 4 && item.num_input_tokens() == 1 &&
+              *static_cast<const std::int32_t*>(item.input_ids().data_ptr()) == 42,
+          "replay reuses a cached block that includes a generated token");
+    scheduler.update_from_output(replay, ModelOutput{{{second_id, {}, 43}}});
+    Check(!scheduler.has_unfinished_requests() && blocks.num_free_blocks() == 3, "the preempted tail finishes");
+}
+
+void CheckSchedulerRejectsDecodeBeyondPoolCapacity() {
+    auto blocks = MakeBlockPool(1);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache);
+    Request request({11, 12, 13}, 3);
+    const auto id = request.req_id();
+    scheduler.add_request(std::move(request));
+    scheduler.update_from_output(scheduler.schedule(), ModelOutput{{{id, {}, 14}}});
+    scheduler.update_from_output(scheduler.schedule(), ModelOutput{{{id, {}, 15}}});
+
+    try {
+        scheduler.schedule();
+    } catch (const std::length_error&) {
+        return;
+    }
+    throw std::runtime_error("decode beyond the whole KV pool must fail instead of preempting itself");
+}
+
 } // namespace
 
 int main() {
@@ -141,6 +347,13 @@ int main() {
         CheckBlockPinAndEviction();
         CheckRequestAllocation();
         CheckRequestPrefixReuse();
+        CheckPrefillCapacity();
+        CheckSchedulerPrefill();
+        CheckSchedulerUpdateFromOutput();
+        CheckSchedulerReservesFirstDecodeSlot();
+        CheckSchedulerPreemptsAndReplays();
+        CheckSchedulerPreemptsCurrentTail();
+        CheckSchedulerRejectsDecodeBeyondPoolCapacity();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -17,7 +17,7 @@ public:
                        const WeightInitializer& initializer = {},
                        const WeightInitializer& residual_initializer = {});
 
-    // 输入和输出均为 [batch, tokens, channels]。
+    // 分页 Attention 使用 [total_tokens, channels]。
     Tensor forward(const Tensor& x, const ModelInput& input);
 
 private:

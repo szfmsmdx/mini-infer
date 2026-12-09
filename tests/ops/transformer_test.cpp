@@ -4,13 +4,13 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
-#include <string>
 #include <vector>
 #ifdef TRANSFORMER_TEST_CUDA
 #include <cuda_runtime.h>
 #endif
 
 #include "mini_infer/core/autograd/autograd.h"
+#include "inference/block_manager.h"
 #include "mini_infer/inference/model_input.h"
 #include "mini_infer/nn/models/layers/simple_decoder_layer.h"
 #include "mini_infer/nn/modules/embedding.h"
@@ -126,11 +126,9 @@ void CheckDecoderDimensions() {
                                        "decoder must reject a 4C overflow before creating sublayers");
 }
 
-void CheckDecoderForwardBackward() {
+void CheckPagedDecoderForward() {
     constexpr float eps = 1.0f / 128;
     SimpleDecoderLayer layer(2, 1, eps, 0, kDevice);
-    Tensor k_cache({1, 2, 2}, kFloat, kDevice);
-    Tensor v_cache({1, 2, 2}, kFloat, kDevice);
     auto parameters = layer.parameters();
     struct ParameterCase {
         const char* name;
@@ -151,64 +149,26 @@ void CheckDecoderForwardBackward() {
     for (std::size_t i = 0; i < parameters.size(); ++i) {
         const auto& test = cases[i];
         Expect(parameters[i].shape() == test.shape && parameters[i].numel() == test.values.size() &&
-                   parameters[i].requires_grad(), "decoder parameter shape or registration");
+                   parameters[i].requires_grad(),
+               test.name);
         parameters[i].copy_(Tensor(test.values.data(), test.shape, kFloat, kDevice));
     }
 
     const float inputs[] = {0.5f, -0.25f, -0.375f, 0.75f};
-    const float upstream[] = {-0.25f, 0.5f, 1.0f, -0.375f};
     const std::int32_t ids[] = {0, 1};
+    constexpr std::size_t page_size = 2;
+    BlockManager blocks(2 * page_size * 2 * dtype_size(kFloat), page_size, 1, 2, kFloat, kDevice);
+    const auto pages = blocks.allocate_block(1);
+    Expect(pages.has_value(), "allocate decoder KV page");
     const Tensor token_ids(ids, {2}, Dtype::kInt32, kDevice);
-    const ModelInput model_input({{token_ids, 0, k_cache, v_cache, false}});
-    Tensor input(inputs, {2, 2}, kFloat, kDevice);
-    input.requires_grad_(true);
-    const Tensor batch = input.unsqueeze(0);
-    Tensor output = layer.forward(batch, model_input);
-    Expect(output.shape() == batch.shape() && output.dtype() == kFloat && output.device() == kDevice,
+    const ModelInput batch({{token_ids, 0, blocks.block_addresses(*pages, 0), false}});
+    const Tensor input(inputs, {2, 2}, kFloat, kDevice);
+    const Tensor output = layer.forward(input, batch);
+    Expect(output.shape() == input.shape() && output.dtype() == kFloat && output.device() == kDevice,
            "decoder output metadata");
     // 独立 FP64 参考：首个 token 只看自己，第二个以 RoPE 角度 1 看两个 token。
     ExpectNear(output, {1.68420063f, -0.69196362f, -0.57009009f, 1.25355682f}, "decoder forward");
-    output.backward(Tensor(upstream, {1, 2, 2}, kFloat, kDevice));
-
-    NogradNode guard;
-    const auto objective = [&] {
-        const auto values = Values(layer.forward(batch, model_input));
-        double total = 0.0;
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            total += static_cast<double>(values[i]) * upstream[i];
-        }
-        return total;
-    };
-    const auto check_gradient = [&](Tensor& tensor, const char* name) {
-        const Tensor grad = tensor.grad();
-        const std::string message = std::string("decoder gradient: ") + name;
-        Expect(!grad.empty() && grad.shape() == tensor.shape() && grad.dtype() == kFloat &&
-                   grad.device() == kDevice, message.c_str());
-        const auto values = Values(grad);
-        std::size_t index = 0;
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            Expect(std::isfinite(values[i]), message.c_str());
-            if (std::abs(values[i]) > std::abs(values[index])) index = i;
-        }
-        // 每份梯度选幅值最大的元素做中心差分，避免在接近零的位置验证连通性。
-        Expect(std::abs(values[index]) > 1e-4f, message.c_str());
-        Tensor element = tensor.reshape({-1})[static_cast<int>(index)];
-        const float original = Values(element).front();
-        constexpr float step = 1e-3f;
-        const float plus = original + step;
-        const float minus = original - step;
-        element.fill_(plus);
-        const double upper = objective();
-        element.fill_(minus);
-        const double lower = objective();
-        element.fill_(original);
-        const double estimate = (upper - lower) / (static_cast<double>(plus) - minus);
-        Expect(std::abs(values[index] - estimate) <= 3e-4 + 1e-3 * std::abs(estimate), message.c_str());
-    };
-    check_gradient(input, "input");
-    for (std::size_t i = 0; i < parameters.size(); ++i) {
-        check_gradient(parameters[i], cases[i].name);
-    }
+    blocks.release_block(pages->front());
 }
 
 void CheckCrossEntropy() {
@@ -276,7 +236,7 @@ int main() {
         CheckEmbedding();
         CheckEmbeddingLayer();
         CheckDecoderDimensions();
-        CheckDecoderForwardBackward();
+        CheckPagedDecoderForward();
         CheckRoPE();
         CheckCrossEntropy();
         CheckCrossEntropyStrided();

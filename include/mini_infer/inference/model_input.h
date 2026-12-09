@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 #include "mini_infer/core/tensor/tensor.h"
@@ -9,36 +10,40 @@ namespace mtensor {
 
 class ModelInputItem {
 public:
-    // 持有本轮的一维 Int32 token Tensor，借用该请求的 K/V 缓存 [层数, max_len, 通道]。
-    // 调用方保证缓存在前向期间有效，且有足够的写入空间。
-    ModelInputItem(Tensor input_ids, std::size_t kv_len, Tensor& k_cache, Tensor& v_cache,
-                   bool is_decode);
+    // 按 token 顺序借用当前模型的 KV 块，直到 forward 完成。
+    ModelInputItem(Tensor input_ids, std::size_t kv_len, std::vector<float*> block_addresses,
+                   bool is_decode, std::optional<std::size_t> req_id = std::nullopt,
+                   bool need_sample = false);
 
     const Tensor& input_ids() const noexcept { return input_ids_; }
     std::size_t num_input_tokens() const noexcept { return input_ids_.numel(); }
     std::size_t kv_len() const noexcept { return kv_len_; }
-    Tensor& k_cache() const noexcept { return *k_cache_; }
-    Tensor& v_cache() const noexcept { return *v_cache_; }
+    const std::vector<float*>& block_addresses() const noexcept { return block_addresses_; }
     bool is_decode() const noexcept { return is_decode_; }
     bool is_prefill() const noexcept { return !is_decode_; }
+    std::optional<std::size_t> req_id() const noexcept { return req_id_; }
+    bool need_sample() const noexcept { return need_sample_; }
 
 private:
     Tensor input_ids_;
     std::size_t kv_len_;
-    Tensor* k_cache_;
-    Tensor* v_cache_;
     bool is_decode_;
+    std::vector<float*> block_addresses_;
+    std::optional<std::size_t> req_id_;
+    bool need_sample_;
 };
 
 class ModelInput {
 public:
-    explicit ModelInput(std::vector<ModelInputItem> items);
+    explicit ModelInput(std::vector<ModelInputItem> batches);
 
-    const std::vector<ModelInputItem>& items() const noexcept { return items_; }
-    std::size_t num_input_tokens() const;
+    const std::vector<ModelInputItem>& batches() const noexcept { return batches_; }
+    // 分页批次的输入 token 累积偏移：[0, len_0, len_0+len_1, ...]。
+    const std::vector<int>& cu_seqlens_q() const noexcept { return cu_seqlens_q_; }
 
 private:
-    std::vector<ModelInputItem> items_;
+    std::vector<ModelInputItem> batches_;
+    std::vector<int> cu_seqlens_q_;
 };
 
 } // namespace mtensor

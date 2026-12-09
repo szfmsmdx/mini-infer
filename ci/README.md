@@ -5,8 +5,8 @@ GitHub 在 PR 打开或更新时运行 `C++ correctness`。分支保护沿用已
 | 顺序 | 检查 | 通过条件 |
 | --- | --- | --- |
 | 1 | lint、编译 | Clang 18 检查改动行的格式和 CPU C++ 静态诊断。CPU 库、示例、测试全部编译成功。CUDA 源码参加格式检查。 |
-| 2 | 行覆盖率 | GCC Debug 插桩，执行原生 CPU CTest，再由 gcovr 生成 XML 和文本报告。新增或修改的可执行行至少 70%，全量可测行至少 60%。 |
-| 3 | 正确性 | 对 GitHub 生成的候选合并提交重新构建 Release，运行完整 CPU CTest，包含 PyTorch 精度对照。失败或跳过都不能通过。 |
+| 2 | 正确性 | 对 GitHub 生成的候选合并提交重新构建 Release，运行完整 CPU CTest，包含 PyTorch 精度对照。失败或跳过都不能通过。 |
+| 3 | 行覆盖率 | GCC Debug 插桩，执行原生 CPU CTest，再由 gcovr 生成 XML 和文本报告。新增或修改的可执行行至少 70%，全量可测行至少 60%。 |
 | 4 | 覆盖率特批（按需） | 正确性测试通过后，需要特批的 PR 才进入审批。批准后，必需检查 `cpp-correctness` 才能通过。 |
 
 **格式来源。** [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/.clang-format) 同样用四空格、同一行左花括号、namespace 顶格。mini-infer 保留 `Tensor&` 写法和项目头文件的依赖顺序，formatter 不重排 include。[PyTorch](https://github.com/pytorch/pytorch/blob/main/.clang-tidy) 使用 bugprone、performance 和重复 include 检查。这里先选 sizeof、memset、移动后使用等具体规则，不强制改名或使用 C++20。旧代码随所在行的改动逐步检查。
@@ -17,6 +17,6 @@ GitHub 托管的 Ubuntu runner 无 GPU。生产 `.cu/.cuh` 的新增、修改、
 
 **特批按钮。** 当覆盖率低于门槛、`PR additions` 为 N/A、含 CUDA 改动或缺少 CPU 测量时，GitHub 会在正确性测试通过后请求特批。在 PR → Checks → 当前 Actions run 查看 `correctness` 结果，再打开 **Review deployments**，选 `coverage-exception` 并批准或拒绝。环境的唯一 required reviewer 是仓库所有者，允许审自己的 PR，禁用管理员直接跳过。批准仅对当前运行生效。[GitHub 审批说明](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/review-deployments)
 
-**合入后回归。** `main` 的 push 仍计算并公布覆盖率，采集成功后直接运行 Release 测试。人工覆盖率审批仅作用于 PR。
+**合入后回归。** `main` 的 push 在 Release 测试通过后计算并公布覆盖率。人工覆盖率审批仅作用于 PR。
 
 **审查状态。** GitHub 的 Draft 已是 open PR。默认分支上的 `Mark tested draft ready` 使用成功运行关联的唯一 PR 编号，并复核其目标分支、当前 head 和 Draft 状态。关联为空或有歧义时保留 Draft，不 checkout PR 代码。首次引入这个工作流的 PR 需要在验证通过后手动转 Ready；合并决定由用户作出。

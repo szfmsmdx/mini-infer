@@ -1,8 +1,13 @@
 #include <cstddef>
+#include <vector>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include "mini_infer/ops/attention.h"
+#include "backend/dispatch.h"
+#include "mini_infer/inference/model_input.h"
 #include "core/runtime/cuda_check.h"
+#include "core/runtime/memory.h"
 
 namespace mtensor {
 namespace {
@@ -144,6 +149,55 @@ __global__ void CausalAttentionGradKernel(const float* q, const float* k, const 
     }
 }
 
+struct PagedQuery {
+    std::size_t page_start;
+    std::size_t position;
+};
+
+__device__ float* PageRow(float* const* pages, std::size_t page_size, int channels,
+                          std::size_t page_start, std::size_t position) {
+    return pages[page_start + position / page_size] + (position % page_size) * channels;
+}
+
+__global__ void WritePagedKV(const float* k, const float* v, float* const* pages, const PagedQuery* queries,
+                             std::size_t page_size, int channels, std::size_t count) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const auto query = queries[i / channels];
+    auto* dst = PageRow(pages, page_size, channels, query.page_start, query.position) + i % channels;
+    dst[0] = k[i];
+    dst[page_size * channels] = v[i];
+}
+
+// 每线程计算一个 query head；在线 softmax 不需要分配整张注意力矩阵。
+__global__ void PagedCausalAttentionKernel(const float* q, float* const* pages, const PagedQuery* queries,
+                                           std::size_t page_size, int channels, int heads,
+                                           std::size_t rows, float* output) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    const auto query = queries[i / heads];
+    const int head_width = channels / heads;
+    const auto head_offset = (i % heads) * head_width;
+    const auto* q_row = q + i * head_width;
+    auto* out = output + i * head_width;
+    const float scale = rsqrtf(static_cast<float>(head_width));
+    float maximum = -CUDART_INF_F;
+    float denominator = 0.0f;
+    for (int col = 0; col < head_width; ++col) out[col] = 0.0f;
+    for (std::size_t pos = 0; pos <= query.position; ++pos) {
+        const auto* key = PageRow(pages, page_size, channels, query.page_start, pos) + head_offset;
+        const auto* value = key + page_size * channels;
+        const float score = Dot(q_row, key, head_width) * scale;
+        const float next_max = fmaxf(maximum, score);
+        const float previous_scale = expf(maximum - next_max);
+        const float weight = expf(score - next_max);
+        denominator = denominator * previous_scale + weight;
+        for (int col = 0; col < head_width; ++col) out[col] = out[col] * previous_scale + weight * value[col];
+        maximum = next_max;
+    }
+    for (int col = 0; col < head_width; ++col) out[col] /= denominator;
+}
+
 }  // namespace
 
 void CausalAttentionCUDA(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
@@ -199,6 +253,47 @@ void CausalAttentionGradCUDA(const Tensor& q, const Tensor& k, const Tensor& v, 
         q_data, k_data, v_data, k_cache_data, v_cache_data,
         q.size(0), q.size(1), heads, cached_token_len,
         prob_data, output_grad_data, dq_data, dk_data, dv_data);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
+                              const ModelInput& input, std::size_t page_size, std::size_t layer_offset,
+                              Tensor& output) {
+    const auto& batches = input.batches();
+    const auto& cu_seqlens_q = input.cu_seqlens_q();
+    std::vector<float*> pages;
+    std::vector<PagedQuery> queries;
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+        const auto kv_len = batches[i].kv_len();
+        const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1] - cu_seqlens_q[i]);
+        const auto& block_addresses = batches[i].block_addresses();
+        const auto page_start = pages.size();
+        const auto needed_pages = (kv_len + query_len - 1) / page_size + 1;
+        for (std::size_t page = 0; page < needed_pages; ++page) {
+            pages.push_back(block_addresses[page] + layer_offset);
+        }
+        for (std::size_t row = 0; row < query_len; ++row) queries.push_back({page_start, kv_len + row});
+    }
+
+    // 只上传页地址和 query 位置。KV 本身留在块池里。
+    const auto& allocator = GetAllocator(Device::kCUDA);
+    const auto page_bytes = pages.size() * sizeof(float*);
+    const auto query_bytes = queries.size() * sizeof(PagedQuery);
+    const auto device_pages = allocator.allocate(page_bytes);
+    const auto device_queries = allocator.allocate(query_bytes);
+    CopyBytes(device_pages.get(), Device::kCUDA, pages.data(), Device::kCPU, page_bytes);
+    CopyBytes(device_queries.get(), Device::kCUDA, queries.data(), Device::kCPU, query_bytes);
+    const auto* page_table = static_cast<float* const*>(device_pages.get());
+    const auto* query_table = static_cast<const PagedQuery*>(device_queries.get());
+
+    WritePagedKV<<<Blocks(k.numel()), kThreads>>>(
+        static_cast<const float*>(k.data_ptr()), static_cast<const float*>(v.data_ptr()),
+        page_table, query_table, page_size, q.size(1), k.numel());
+    CUDA_CHECK(cudaGetLastError());
+    const auto rows = queries.size() * heads;
+    PagedCausalAttentionKernel<<<Blocks(rows), kThreads>>>(
+        static_cast<const float*>(q.data_ptr()), page_table, query_table, page_size, q.size(1), heads, rows,
+        static_cast<float*>(output.data_ptr()));
     CUDA_CHECK(cudaGetLastError());
 }
 

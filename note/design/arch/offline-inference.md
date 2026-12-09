@@ -1,36 +1,30 @@
 # 离线推理引擎设计
 
-目前已实现 KV 块池和请求用块管理：按本轮需求分配块，发布、查找和复用满块前缀，并在请求结束后归还引用。Scheduler 只有构造函数和 `schedule()` 声明；Engine 和 ModelRunner 尚未接入。现有 GPT 仍使用连续 KV。
+GPT 已接入分页 KV，并支持同一批混合 prefill 和 decode。Scheduler 负责组批、提交结果和缺块时的抢占恢复。nanoGPT 续写示例驱动这套接口，通用 Engine 和 ModelRunner 待接入。
 
 ## 组件与接口
 
-下图是离线引擎的目标关系。块池和请求用块接口以现有代码为准，Engine、Scheduler 和 ModelRunner 的完整接口仍是设计。
+下图列出当前调度、模型和 KV 块管理之间的关系。
 
 ```mermaid
 classDiagram
     direction LR
 
-    class Engine {
-        -int context_limit
-        +submit(request) RequestId
-        +cancel(id) Events
-        +step() Events
-    }
     class Scheduler {
         -RequestQueue waiting
         -RequestQueue running
-        -int max_batch_tokens
-        -int max_active_requests
-        -OptionalTokenId eos_token_id
-        +enqueue(request, output_limit) RequestId
-        +cancel(id) Events
-        +schedule() StepPlan
-        +commit(result) Events
+        -size_t max_batch_size
+        +add_request(request)
+        +has_unfinished_requests() bool
+        +schedule() ModelInput
+        +update_from_output(input, output)
+        +preempt()
     }
     class CacheManager {
+        +try_prepare_prefill(req) bool
         +get_computed_blocks(req) BlockIds
         +pin(req, hits)
-        +allocate(req, scheduled_tokens) bool
+        +allocate(req, scheduled_tokens, reserve_next_token) bool
         +publish(req, previous_computed_tokens)
         +release(req)
     }
@@ -42,36 +36,41 @@ classDiagram
         +pin_block(hits)
         +release_block(id)
     }
-    class ModelRunner {
-        -Model model
-        +run(plan) StepResult
+    class GPT {
+        +forward(input) Tensor
+    }
+    class ModelInput {
+        +batches() ModelInputItems
+        +cu_seqlens_q() Offsets
+    }
+    class ModelOutput {
+        +ModelOutputItems batches
     }
     class Request {
         +RequestId id
         +TokenIds token_ids
         +int prompt_len
         +int num_computed_tokens
-        +int output_limit
-        +SamplingParams sampling
+        +int max_new_token
         -BlockIds block_ids_
     }
 
-    Engine *-- Scheduler
-    Engine *-- ModelRunner
+    Scheduler ..> ModelInput : 组批
+    Scheduler ..> ModelOutput : 提交结果
+    GPT ..> ModelInput : 分页前向
     Scheduler --> CacheManager : 请求用块
     Scheduler *-- Request : 管理请求
     CacheManager --> BlockManager : 块池操作
     CacheManager ..> Request : 更新块表
 
-    style Engine fill:#dceaff,stroke:#4978af,color:#142e4b,stroke-width:1.5px
     style Scheduler fill:#eaf2ff,stroke:#4978af,color:#142e4b,stroke-width:1.5px
     style CacheManager fill:#e9f7f3,stroke:#438776,color:#173e37,stroke-width:1.5px
     style BlockManager fill:#e9f7f3,stroke:#438776,color:#173e37,stroke-width:1.5px
-    style ModelRunner fill:#e9f7f3,stroke:#438776,color:#173e37,stroke-width:1.5px
+    style GPT fill:#dceaff,stroke:#4978af,color:#142e4b,stroke-width:1.5px
     style Request fill:#f4f6f8,stroke:#788697,color:#25354a,stroke-width:1.5px
 ```
 
-**`Request` 持有块表，`BlockManager` 持有物理块和 K/V 存储，`CacheManager` 把两者接起来。** ModelRunner 按 `StepPlan` 打包输入、执行模型和采样，不改 `Request`。分页执行器如何通过块号访问每层 K/V 尚未接入。
+**`Request` 持有块表，`BlockManager` 持有物理块和 K/V 存储，`CacheManager` 把两者接起来。** Scheduler 用块号取得物理地址。GPT 按请求的块地址和层偏移读写分页 KV。调用方采样后构造 `ModelOutput` 并交回 Scheduler。
 
 ## KV 块按本轮需求分配
 
@@ -79,11 +78,12 @@ classDiagram
 
 - **空闲队列记录可重新分配的块。** `free_blocks` 只放引用计数为 0 的块。从队头领新块，最后一份引用释放时放回队尾。
 - **前缀索引记录可复用的满块。** `hash_to_id` 用前驱哈希和本块 token IDs 算出的键定位块号。释放最后一份引用时保留索引；只有该块重新分配用于写入时，才清理仍指向它的旧索引并重置块元数据。
-- **查找、认领和补块分开。** `get_computed_blocks()` 只查从 prompt 开头连续命中的整块，留至少一个 prompt token 做前向、取 logits。`pin()` 只在新请求入场时认领命中的块；原本空闲的块要移出队列，同时把命中的 token 计入请求进度。首轮和后续轮次都由 `allocate()` 补本轮缺的块。它不查询前缀、不推进计算进度；容量不足时返回 `false`，不改请求和块池。
+- **查找、认领和补块分开。** `get_computed_blocks()` 从序列开头查连续命中的整块，范围包含 prompt 和已经生成的 token，并留出最后一个已知 token 做前向、取 logits。`pin()` 将命中块加入块表，把空闲命中块移出空闲队列，并按命中长度更新进度。`allocate()` 按本轮所需位置补块，只更新块表。容量不足时返回 `false`。
+- **入场前检查容量。** `try_prepare_prefill()` 先计算新块和空闲命中块合计需要几个空闲名额，够用才调用 `pin()` 和 `allocate()`。如果本轮采样后还要 decode，入场时额外预留一个 token 位置。后续 decode 每轮按实际输入申请，缺块时由 Scheduler 抢占。
 
 ### 两条请求共用同一段前缀
 
-假设池里有 3 个块，每块存 4 个 token。A 的 prompt 是 `[11, 12, 13, 14, 21, 22, 23, 24, 31]`，B 的前 8 个 token 相同，最后一个是 `99`。
+用块管理单测里的分段写入举例。池里有 3 个块，每块存 4 个 token。A 的 prompt 是 `[11, 12, 13, 14, 21, 22, 23, 24, 31]`，B 的前 8 个 token 相同，最后一个是 `99`。
 
 1. **A 分两轮算完 9 个 token。** 第一轮算 7 个 token，领到 `[0, 1]`，只发布已写满的 0 号块。第二轮算 2 个 token，填满 1 号块，并写到新领的 2 号块开头。这次只发布 1 号块。A 结束后，三个块都回到空闲队列，前两块仍可查到。
 2. **B 入场前查到 `[0, 1]`。** 这只是查询结果，B 还没有引用。B 只需要算第 9 个 token，但本轮仍需要 3 个空闲名额：0、1 号块各用一个名额来认领，另一个名额用于写新 KV。如果某个命中块仍被别的请求持有，认领它就不消耗空闲名额。
@@ -91,63 +91,50 @@ classDiagram
 
 ## 一轮调度的接口
 
-单进程、单设备下，一轮有计算任务时的计划调用顺序：
+下图是同步调用方驱动一轮调度的顺序，nanoGPT 续写使用同一套接口。
 
 ```mermaid
 sequenceDiagram
-    participant C as 调用者
-    participant E as Engine
+    participant C as 调用方
     participant S as Scheduler
     participant K as CacheManager
-    participant R as ModelRunner
-    participant M as 模型 / 后端
+    participant M as GPT
 
-    opt 轮次之间有提交或取消
-        C->>E: submit() / cancel()
-        E->>S: 登记提交或取消
+    opt 有新请求
+        C->>S: add_request(request)
     end
-    E->>S: schedule()
-    loop 逐个准备本轮请求
-        opt 为等待中的新请求安排首轮
-            S->>K: get_computed_blocks(req)
-            K-->>S: 连续命中的块号（尚未占用）
-        end
-        S->>S: 决定本轮 token 数，检查所需空闲块
-        alt 容量够
-            opt 新请求有命中
-                S->>K: pin(req, hits)
-            end
-            S->>K: allocate(req, scheduled_tokens)
-            K-->>S: 成功
-        else 容量不足
-            S->>S: 留到后续轮次
+    C->>S: schedule()
+    loop 优先调度 running
+        S->>K: allocate(req, scheduled_tokens)
+        opt 申请不到块
+            S->>K: release(尚未入批的队尾请求)
+            S->>S: 清零计算进度并移回 waiting 队头
+            S->>K: 重试 allocate
         end
     end
-    S-->>E: StepPlan（仅含成功准备的请求）
-    E->>R: 执行 StepPlan
-    R->>M: forward(ModelInput)
-    M-->>R: logits
-    R-->>E: StepResult
-    E->>S: commit(result)
-    loop 前向成功的请求
-        S->>S: 按实际完成的 token 数更新进度
+    opt 本轮没有抢占且 batch 还有位置
+        S->>K: try_prepare_prefill(waiting 队头)
+    end
+    S-->>C: ModelInput
+    opt 本轮有输入
+        C->>M: forward(ModelInput)
+        M-->>C: logits
+        C->>C: 按需采样，构造 ModelOutput
+        C->>S: update_from_output(input, output)
         S->>K: publish(req, previous_computed_tokens)
+        opt 请求达到生成上限
+            S->>K: release(req)
+        end
     end
-    opt 请求结束或取消，设备已用完这些块
-        S->>K: release(req)
-    end
-    S-->>E: 新增 token / 结束事件
-    E-->>C: 返回事件
 ```
 
-- **`StepPlan`**：以请求为单位列出 `request_id`、本轮输入 token、起始逻辑位置、已有效的 KV 长度、块表；需要采样时附上该请求的采样参数和步号。Runner 据此生成序列边界、位置和 KV 写入槽位。不同请求可以同时处于 prefill 和 decode，**整个 batch 不带一个 `is_prefill` 开关**。
-- **`StepResult`**：按请求 ID 返回实际完成的 token 数和新生成的 token。常规解码每条请求每轮产出 0 或 1 个 token；prompt 还没算完时只写 KV，不生成 token。
-- **入场检查**：在 `pin()` 前确认「本轮要领的新块数 + 原本空闲的命中块数」不超过空闲总数，并在同一次调度中完成查询、认领和分配。不要把命中块号跨轮保存。`allocate()` 失败不会撤销之前的 `pin()`。已入场的请求也可能在跨块时暂时放不下，如何推进由 Scheduler 决定。
-- **提交时机**：`previous_computed_tokens` 取本轮前向前的进度，包含已经 pin 的前缀。前向成功后才推进实际完成的 token 数、发布新满块和输出。取消在轮次边界生效，块必须等设备用完才归还。执行失败就结束本次运行，不继续使用部分写入的 KV。
+- **输入与输出。** `ModelInputItem` 携带请求 ID、本轮 token、`kv_len`、块地址和 `need_sample`。`ModelInput::cu_seqlens_q()` 划分变长 batch。`ModelOutputItem` 包含请求 ID、logits 和可选 `sample_token`。提交按 `req_id` 匹配输入和输出。
+- **抢占与恢复。** 缺块时从尚未入批的 running 队尾释放 KV，必要时抢占当前请求自己。请求 ID、原始 prompt 长度和已生成的 token 都保留。本轮暂停接纳 waiting，下一轮从 waiting 队头恢复时用完整 token 历史查前缀，只补算未命中的部分。单条请求超出整个块池容量时抛异常。
+- **提交与回收。** `item.kv_len()` 是本轮开始前的进度，包含已认领的前缀。提交先累加本轮实际算过的 token 数，再发布新满块，最后追加采样 token。达到 `max_new_token` 时归还 KV。调用方在调度下一轮或提交结果前，须确保设备已经用完对应的块。
 
 ## CPU 单测与接入顺序
 
-`kv_cache_cpu_test` 用小块池检查：容量不足时不部分分配，跨块申请失败后可以重试，只发布满块，查询不占块，pin 后不能覆盖，以及重新分配会删掉旧前缀索引。测试只模拟前向成功后的进度，不加载 GPT 或模型权重。
+`kv_cache_cpu_test` 用小块池检查前缀查找、认领、满块发布、首次 decode 预留，以及队尾抢占、自抢占和恢复。测试用构造的 `ModelOutput` 提交进度。`incremental_cpu_test` 和 `incremental_cuda_test` 另跑 GPT 的分页前向和反向。
 
 CPU 构建完成后，可单独运行这组测试：
 
@@ -155,7 +142,7 @@ CPU 构建完成后，可单独运行这组测试：
 ctest --test-dir build/tests -C Release -R '^kv_cache_cpu_test$' --output-on-failure
 ```
 
-接下来先实现 Scheduler、Engine 和 ModelRunner，暂不修改现有 GPT 执行路径。最后在新的离线推理 example 中把组件接起来，跑通请求提交、逐轮执行和结果返回。
+通用 Engine、ModelRunner/Worker、取消、EOS 停止和异常退出时的 KV 清理仍待接入。
 
 ## 参考链接
 

@@ -1,3 +1,4 @@
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -5,23 +6,26 @@
 
 namespace mtensor {
 
-ModelInputItem::ModelInputItem(Tensor input_ids, std::size_t kv_len,
-                               Tensor& k_cache, Tensor& v_cache, bool is_decode)
-    : input_ids_(std::move(input_ids)), kv_len_(kv_len), k_cache_(&k_cache), v_cache_(&v_cache), is_decode_(is_decode) {
-    if (input_ids_.dim() != 1 || input_ids_.dtype() != Dtype::kInt32) {
-        throw std::invalid_argument("ModelInputItem input_ids must be a one-dimensional Int32 Tensor");
+ModelInputItem::ModelInputItem(Tensor input_ids, std::size_t kv_len, std::vector<float*> block_addresses,
+                               bool is_decode, std::optional<std::size_t> req_id, bool need_sample)
+    : input_ids_(std::move(input_ids)), kv_len_(kv_len), is_decode_(is_decode),
+      block_addresses_(std::move(block_addresses)), req_id_(req_id), need_sample_(need_sample) {
+    if (input_ids_.empty() || input_ids_.dim() != 1 || input_ids_.dtype() != Dtype::kInt32) {
+        throw std::invalid_argument("ModelInputItem requires a nonempty Int32 token vector");
     }
 }
 
-ModelInput::ModelInput(std::vector<ModelInputItem> items)
-    : items_(std::move(items)) {}
-
-std::size_t ModelInput::num_input_tokens() const {
-    std::size_t total = 0;
-    for (const auto& item : items_) {
-        total += item.num_input_tokens();
+ModelInput::ModelInput(std::vector<ModelInputItem> batches)
+    : batches_(std::move(batches)), cu_seqlens_q_{0} {
+    for (const auto& item : batches_) {
+        const int tokens = item.input_ids().size(0);
+        const auto start = cu_seqlens_q_.back();
+        if (tokens > std::numeric_limits<int>::max() - start ||
+            item.kv_len() > static_cast<std::size_t>(std::numeric_limits<int>::max() - tokens)) {
+            throw std::out_of_range("Model input exceeds the supported token range");
+        }
+        cu_seqlens_q_.push_back(start + tokens);
     }
-    return total;
 }
 
 } // namespace mtensor

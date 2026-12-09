@@ -2,15 +2,29 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "inference/block_manager.h"
+#include "inference/cache_manager.h"
+#include "inference/scheduler.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/config/inference_config.h"
 #include "mini_infer/io/checkpoint.h"
+
+inline constexpr std::size_t kGPTPageSize = 16;
+
+inline mtensor::BlockManager MakeGPTBlockPool(const mtensor::ModelConfig& config, std::size_t num_blocks,
+                                              mtensor::Device device) {
+    using namespace mtensor;
+    const auto dims = ModelDimensions(config);
+    const auto block_bytes = 2 * kGPTPageSize * dims.layers * dims.channels * dtype_size(Dtype::kFloat32);
+    return BlockManager(num_blocks * block_bytes, kGPTPageSize, dims.layers, dims.channels, Dtype::kFloat32, device);
+}
 
 inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenizer& tokenizer,
                                const std::string& prompt, const mtensor::InferenceConfig& inference,
@@ -21,34 +35,39 @@ inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenize
     const std::size_t prompt_length = tokens.size();
     if (prompt_length == 0) throw std::invalid_argument("Enter a prompt");
     const auto dims = ModelDimensions(model.config());
-    const int context = static_cast<int>(std::min(inference.max_seq_len, static_cast<std::size_t>(dims.context_length)));
-    Tensor k_cache({dims.layers, context, dims.channels}, Dtype::kFloat32, inference.device);
-    Tensor v_cache({dims.layers, context, dims.channels}, Dtype::kFloat32, inference.device);
+    const auto context = std::min(inference.max_seq_len, static_cast<std::size_t>(dims.context_length));
+    auto blocks = MakeGPTBlockPool(model.config(), (context - 1) / kGPTPageSize + 1, inference.device);
+    CacheManager cache(blocks);
+    Scheduler scheduler(cache);
     const int vocab = tokenizer.vocab_size();
     std::vector<double> weights(vocab);
 
-    int cached = 0;
-    for (std::size_t i = 0; i < inference.max_new_token; ++i) {
-        // 窗口满时重做最新窗口的 prefill，RoPE 位置从 0 重新编号。
-        if (cached == context) cached = 0;
-        const bool prefill = cached == 0;
-        const int length = prefill ? static_cast<int>(std::min<std::size_t>(context, tokens.size())) : 1;
-        const Tensor input(tokens.data() + tokens.size() - length, {length}, Dtype::kInt32, inference.device);
-        const ModelInput model_input({ModelInputItem(input, cached, k_cache, v_cache, !prefill)});
-        const Tensor last = model.forward(model_input)[length - 1].to(Device::kCPU);
-        cached += length;
-        const auto* scores = static_cast<const float*>(last.data_ptr());
-        const float max_score = *std::max_element(scores, scores + vocab);
-        double total = 0.0;
-        for (int token = 0; token < vocab; ++token) {
-            weights[token] = std::exp(scores[token] - max_score);
-            total += weights[token];
+    while (tokens.size() - prompt_length < inference.max_new_token) {
+        // 窗口写满的那一轮仍可采出一个 token，下一轮从最新窗口重新计算位置。
+        const auto length = std::min(context, tokens.size());
+        const auto remaining = inference.max_new_token - (tokens.size() - prompt_length);
+        scheduler.add_request(Request({tokens.end() - length, tokens.end()}, std::min(remaining, context - length + 1)));
+
+        while (scheduler.has_unfinished_requests()) {
+            const auto input = scheduler.schedule();
+            const auto& item = input.batches().front();
+            const Tensor logits = model.forward(input);
+            const Tensor last = logits[logits.size(0) - 1].to(Device::kCPU);
+            const auto* scores = static_cast<const float*>(last.data_ptr());
+            const float max_score = *std::max_element(scores, scores + vocab);
+            double total = 0.0;
+            for (int token = 0; token < vocab; ++token) {
+                weights[token] = std::exp(scores[token] - max_score);
+                total += weights[token];
+            }
+            if (!std::isfinite(total) || total <= 0.0) {
+                throw std::runtime_error("Invalid logits during generation");
+            }
+            std::discrete_distribution<std::int32_t> sample(weights.begin(), weights.end());
+            const auto token = sample(rng);
+            scheduler.update_from_output(input, ModelOutput{{{item.req_id().value(), logits, token}}});
+            tokens.push_back(token);
         }
-        if (!std::isfinite(total) || total <= 0.0) {
-            throw std::runtime_error("Invalid logits during generation");
-        }
-        std::discrete_distribution<std::int32_t> sample(weights.begin(), weights.end());
-        tokens.push_back(sample(rng));
     }
     return tokenizer.decode({tokens.begin() + prompt_length, tokens.end()});
 }
