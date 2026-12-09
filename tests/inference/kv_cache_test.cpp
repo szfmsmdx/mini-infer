@@ -344,6 +344,23 @@ void CheckSchedulerRejectsDecodeBeyondPoolCapacity() {
     throw std::runtime_error("decode beyond the whole KV pool must fail instead of preempting itself");
 }
 
+void CheckSchedulerSubmissionLimit() {
+    auto blocks = MakeBlockPool(1); // 4 个 KV 位置。
+    Scheduler scheduler(blocks);
+    bool rejected = false;
+    try {
+        scheduler.add_request({1, 2, 3, 4, 5}, 1);
+    } catch (const std::length_error&) {
+        rejected = true;
+    }
+    Check(rejected && !scheduler.has_unfinished_requests(), "prompt larger than the pool must not enter the queue");
+    const auto id = scheduler.add_request({1, 2, 3, 4}, 3);
+    const auto input = scheduler.schedule();
+    scheduler.update_from_output(input, ModelOutput{{{id, {}, 5}}});
+    Check(!scheduler.has_unfinished_requests() && blocks.num_free_blocks() == 1,
+          "a full prompt can still emit its last token and release the block");
+}
+
 } // namespace
 
 int main() {
@@ -360,6 +377,7 @@ int main() {
         CheckSchedulerPreemptsAndReplays();
         CheckSchedulerPreemptsCurrentTail();
         CheckSchedulerRejectsDecodeBeyondPoolCapacity();
+        CheckSchedulerSubmissionLimit();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

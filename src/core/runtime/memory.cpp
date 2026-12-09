@@ -119,8 +119,10 @@ CPUPool& GetCPUPool() {
 }
 
 void ReturnToCPUPool(void* ptr) noexcept {
-    if (cpu_pool_alive.load()) GetCPUPool().release(ptr);
-    else std::free(ptr);
+    if (cpu_pool_alive.load())
+        GetCPUPool().release(ptr);
+    else
+        std::free(ptr);
 }
 
 class CPUAllocator : public Allocator {

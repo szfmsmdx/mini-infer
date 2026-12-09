@@ -75,7 +75,8 @@ void CheckProfileMemoryPeak(Device device) {
             const auto temporary = allocator.allocate(1024);
             throw std::runtime_error("interrupted forward");
         });
-    }, "profile must propagate a failed forward");
+    },
+                                    "profile must propagate a failed forward");
     Check(stats().allocated_bytes == baseline && stats().cached_bytes == 0, "failed profile cleans up its blocks");
     Check(MeasureDeviceMemoryPeak(device, [] {}) == 0, "profiling can restart after a failed forward");
 }

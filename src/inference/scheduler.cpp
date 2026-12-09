@@ -30,8 +30,17 @@ Scheduler::Scheduler(BlockManager& blocks, std::size_t max_batch_size)
     if (max_batch_size == 0) throw std::invalid_argument("max_batch_size must be positive");
 }
 
-void Scheduler::add_request(Request request) {
-    waiting_queue_.push_back(std::move(request));
+RequestId Scheduler::add_request(std::vector<std::int32_t> prompt, std::size_t max_new_token) {
+    const auto& blocks = cache_manager_.block_manager();
+    const auto capacity = blocks.num_blocks() * blocks.block_size();
+    if (prompt.size() > capacity) throw std::length_error("Prompt exceeds KV cache capacity");
+    // 最后一个生成的 token 直接返回，无需为它写 KV。
+    const auto limit = std::min(max_new_token, capacity - prompt.size() + 1);
+    return add_request(Request(std::move(prompt), limit));
+}
+
+RequestId Scheduler::add_request(Request request) {
+    return waiting_queue_.emplace_back(std::move(request)).req_id();
 }
 
 bool Scheduler::has_unfinished_requests() const {
@@ -79,7 +88,6 @@ ModelInput Scheduler::schedule() {
     // 抢占当轮先让 decode 继续，被抢占的请求从下一轮再恢复。
     while (!preempted && batches.size() < max_batch_size_ && !waiting_queue_.empty()) {
         auto& request = waiting_queue_.front();
-        if (request.prompt_len() == 0) throw std::invalid_argument("Cannot schedule an empty prompt");
         if (!cache_manager_.try_prepare_prefill(request)) break;
 
         AddToBatch(batches, request, block_manager, request.token_ids().size(), false);

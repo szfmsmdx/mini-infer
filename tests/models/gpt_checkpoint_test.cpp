@@ -238,6 +238,57 @@ void CheckOldDirectories(const fs::path& directory, const GPT& model, const BPET
     verify();
 }
 
+void CheckOfflineBatch(const fs::path& config_path) {
+    const std::vector<std::int32_t> a{2, 3};
+    const std::vector<std::int32_t> b{7, 11, 13, 17, 19};
+    const auto run_single = [&](const std::vector<std::int32_t>& prompt, int expected_steps) {
+        auto engine = StartEngine(config_path);
+        const auto id = engine.submit(prompt, 3);
+        std::vector<std::int32_t> tokens;
+        for (int i = 0; i < expected_steps; ++i) {
+            const auto step = engine.step();
+            Check(step.size() == 1 && step[0].req_id == id, "single-request Engine token ownership");
+            tokens.push_back(step[0].token_id);
+        }
+        Check(!engine.has_unfinished_requests(), "single request stopped at the wrong length");
+        return tokens;
+    };
+    const auto expected_a = run_single(a, 3);
+    const auto expected_b = run_single(b, 1); // 上下文为 6，B 的 prompt 已占 5 个位置。
+
+    auto engine = StartEngine(config_path);
+    const auto a_id = engine.submit(a, 3);
+    const auto first = engine.step();
+    Check(first.size() == 1 && first[0].req_id == a_id && first[0].token_id == expected_a[0], "first A token");
+    const auto b_id = engine.submit(b, 3);
+    const auto mixed = engine.step(); // A decode 与 B prefill 在同一轮执行。
+    Check(a_id != b_id && mixed.size() == 2, "both requests must run in the mixed step");
+    Check(mixed[0].req_id == a_id && mixed[0].token_id == expected_a[1], "mixed decode differs from single A");
+    Check(mixed[1].req_id == b_id && mixed[1].token_id == expected_b[0], "mixed prefill differs from single B");
+    const auto last = engine.step();
+    Check(last.size() == 1 && last[0].req_id == a_id && last[0].token_id == expected_a[2], "only A should remain");
+    Check(!engine.has_unfinished_requests() && engine.step().empty(), "completed Engine must be idle");
+
+    engine.submit({2}, 0);
+    engine.submit({3}, 0);
+    const auto waiting_id = engine.submit(a, 1);
+    Check(engine.step().empty() && engine.has_unfinished_requests(), "a tokenless step can leave waiting work");
+    const auto resumed = engine.step();
+    Check(resumed.size() == 1 && resumed[0].req_id == waiting_id && resumed[0].token_id == expected_a[0] &&
+              !engine.has_unfinished_requests(),
+          "waiting request must finish after the tokenless batch");
+
+    for (const auto& prompt : std::vector<std::vector<std::int32_t>>{{}, {-1}, {258}, std::vector<std::int32_t>(7, 0)}) {
+        bool rejected = false;
+        try {
+            engine.submit(prompt, 1);
+        } catch (const std::logic_error&) {
+            rejected = true;
+        }
+        Check(rejected && !engine.has_unfinished_requests(), "invalid prompt must be rejected before it enters the queue");
+    }
+}
+
 void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPETokenizer& tokenizer) {
     SaveCheckpoint(directory, model, tokenizer);
     SaveCheckpoint(directory, model, tokenizer);
@@ -247,7 +298,7 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
                                << "\nsetting:\n  device: " << (kLoadDevice == Device::kCUDA ? "cuda" : "cpu")
                                << "\n  scheduler: {max_batch_size: 2}\n  generation: {max_new_token: 1}"
                                << "\n  block_manager: {block_size: 4, kv_cache_budget_bytes: 4096}\n";
-    StartEngine(config_path);
+    CheckOfflineBatch(config_path);
     const auto manifest_path = directory / "config/manifest.json";
     auto manifest = nlohmann::json::parse(std::ifstream(manifest_path));
     const auto id = std::to_string(manifest.at("generation").get<std::uint64_t>());
@@ -403,7 +454,8 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference) {
         const Tensor single = reference.forward(ModelInput({input}));
         const Tensor expected = single[single.size(0) - 1].to(Device::kCPU);
         Check(output.logits.device() == kLoadDevice && output.logits.dtype() == Dtype::kFloat32 &&
-                  output.logits.shape() == expected.shape(), "Worker must return one vocabulary row on its device");
+                  output.logits.shape() == expected.shape(),
+              "Worker must return one vocabulary row on its device");
         const Tensor actual = output.logits.to(Device::kCPU);
         const auto* scores = static_cast<const float*>(expected.data_ptr());
         const auto* values = static_cast<const float*>(actual.data_ptr());

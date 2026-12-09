@@ -149,7 +149,7 @@ __global__ void CausalAttentionGradKernel(const float* q, const float* k, const 
 }
 
 __device__ float* BlockRow(float* const* block_addresses, std::size_t block_size, int channels,
-                          std::size_t layer_offset, std::size_t block_start, std::size_t position) {
+                           std::size_t layer_offset, std::size_t block_start, std::size_t position) {
     return block_addresses[block_start + position / block_size] + layer_offset + (position % block_size) * channels;
 }
 

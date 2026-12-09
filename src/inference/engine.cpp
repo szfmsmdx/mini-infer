@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "mini_infer/inference/engine.h"
@@ -33,10 +35,12 @@ Engine StartEngine(const std::filesystem::path& config_path) {
     return Engine(checkpoint_path, config);
 }
 
-Engine::Engine(const std::filesystem::path& checkpoint_path, const InferenceConfig& config) : config_(config) {
+Engine::Engine(const std::filesystem::path& checkpoint_path, const InferenceConfig& config)
+    : config_(config) {
     config_.validate();
     worker_ = std::make_unique<Worker>(checkpoint_path, static_cast<int>(config_.max_batch_size), config_.device);
     const auto& model_config = worker_->model_config();
+    config_.max_seq_len = std::min(config_.max_seq_len, static_cast<std::size_t>(model_config.context_length));
     blocks_ = std::make_unique<BlockManager>(config_.kv_cache_budget_bytes, config_.block_size, model_config.layers,
                                              model_config.channels, Dtype::kFloat32, config_.device);
     scheduler_ = std::make_unique<Scheduler>(*blocks_, config_.max_batch_size);
@@ -45,11 +49,27 @@ Engine::Engine(const std::filesystem::path& checkpoint_path, const InferenceConf
 Engine::~Engine() = default;
 
 std::size_t Engine::submit(std::vector<std::int32_t> prompt, std::size_t max_new_token) {
-    
+    if (prompt.size() > config_.max_seq_len) throw std::length_error("Prompt exceeds the context limit");
+    const auto vocab_size = worker_->model_config().vocab_size;
+    for (const auto token : prompt) {
+        if (token < 0 || token >= vocab_size) throw std::out_of_range("Prompt token is outside the vocabulary");
+    }
+    const auto limit = std::min(max_new_token, config_.max_seq_len - prompt.size());
+    return scheduler_->add_request(std::move(prompt), limit);
+}
+
+bool Engine::has_unfinished_requests() const {
+    return scheduler_->has_unfinished_requests();
 }
 
 std::vector<GeneratedToken> Engine::step() {
-    throw std::logic_error("Engine::step is not implemented");
+    const auto input = scheduler_->schedule();
+    if (input.batches().empty()) return {};
+
+    const auto output = worker_->execute(input);
+    auto tokens = CollectGeneratedTokens(output);
+    scheduler_->update_from_output(input, output);
+    return tokens;
 }
 
 } // namespace mtensor

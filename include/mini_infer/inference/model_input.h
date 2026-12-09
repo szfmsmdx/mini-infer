@@ -55,8 +55,8 @@ private:
     std::size_t profile_block_size_ = 0;
     std::vector<ModelInputItem> batches_;
     std::vector<int> cu_seqlens_q_;
-    std::vector<float*> block_addresses_; // 按批次顺序借用各请求的 KV 块基地址。
-    std::vector<BlockQuery> block_queries_;     // 每个输入 token 对应一项。
+    std::vector<float*> block_addresses_;   // 按批次顺序借用各请求的 KV 块基地址。
+    std::vector<BlockQuery> block_queries_; // 每个输入 token 对应一项。
 };
 
 } // namespace mtensor
