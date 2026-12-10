@@ -11,6 +11,18 @@ target_link_libraries(gpt_checkpoint_test PRIVATE mini_infer nlohmann_json::nloh
 target_include_directories(gpt_checkpoint_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME gpt_checkpoint_test COMMAND gpt_checkpoint_test)
 
+add_executable(gpt_generate_test models/gpt_generate_test.cpp)
+target_link_libraries(gpt_generate_test PRIVATE mini_infer)
+target_include_directories(gpt_generate_test PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/examples/nanogpt)
+add_test(NAME gpt_generate_test COMMAND gpt_generate_test)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(cgroup_memory_test runtime/cgroup_memory_test.cpp)
+    target_link_libraries(cgroup_memory_test PRIVATE mini_infer)
+    target_include_directories(cgroup_memory_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    add_test(NAME cgroup_memory_test COMMAND cgroup_memory_test)
+endif()
+
 add_executable(incremental_cpu_test inference/incremental_test.cpp)
 target_link_libraries(incremental_cpu_test PRIVATE mini_infer)
 target_include_directories(incremental_cpu_test PRIVATE ${PROJECT_SOURCE_DIR}/src)

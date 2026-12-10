@@ -53,7 +53,7 @@ inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenize
             const auto input = scheduler.schedule();
             const auto& item = input.batches().front();
             const Tensor logits = model.forward(input);
-            const Tensor last = logits[logits.size(0) - 1].to(Device::kCPU);
+            const Tensor last = logits[logits.size(0) - 1].to(Dtype::kFloat32).to(Device::kCPU);
             const auto* scores = static_cast<const float*>(last.data_ptr());
             const float max_score = *std::max_element(scores, scores + vocab);
             double total = 0.0;

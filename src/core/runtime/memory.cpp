@@ -421,7 +421,11 @@ std::size_t AvailableDeviceMemoryBytes(Device device) {
         while (info >> key) {
             if (key == "MemAvailable:") {
                 std::size_t kib;
-                if (info >> kib) return kib * 1024;
+                if (info >> kib) {
+                    std::ifstream membership("/proc/self/cgroup");
+                    std::ifstream mounts("/proc/self/mountinfo");
+                    return LimitByCgroupMemory(kib * 1024, membership, mounts);
+                }
                 break;
             }
             info.ignore(std::numeric_limits<std::streamsize>::max(), '\n');

@@ -17,8 +17,8 @@ using BlockId = std::size_t;
 
 class Block {
 public:
-    // block_bytes 是一个块容纳的全部 K/V 的字节数，不是 token 数。
-    Block(BlockId id, std::size_t block_bytes, const Allocator& allocator);
+    explicit Block(BlockId id)
+        : id_(id) {}
     BlockId id() const noexcept { return id_; }
     std::size_t cur_token() const noexcept { return token_ids_.size(); }
     static std::size_t block_size() noexcept { return block_size_; }
@@ -33,7 +33,6 @@ private:
 
     inline static std::size_t block_size_ = 0; // 每个块能存的 token 数，首个块池建好时设置。
     const BlockId id_;
-    DataPtr data_ptr_;
     std::vector<std::int32_t> token_ids_; // 按写入顺序记录本块已有有效 K/V 的 token。
     std::size_t ref_count_ = 0;
     std::int64_t prefix_block_hash_ = -1; // 前驱块的哈希；-1 表示前驱是逻辑根块。
@@ -83,6 +82,8 @@ private:
     int kv_width_;
     Dtype dtype_;
     Device device_;
+    std::size_t block_stride_bytes_;
+    DataPtr storage_;           // 整个 KV 池只分配一次，页起点由块号和字节步长计算。
     std::vector<Block> blocks_; // BlockId 是块在池中的固定下标。
     std::deque<BlockId> free_blocks;
     std::unordered_map<std::int64_t, BlockId> hash_to_id;

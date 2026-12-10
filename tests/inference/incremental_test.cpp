@@ -81,6 +81,25 @@ void CheckProfileMemoryPeak(Device device) {
     Check(MeasureDeviceMemoryPeak(device, [] {}) == 0, "profiling can restart after a failed forward");
 }
 
+void CheckBlockPoolStorage(Device device) {
+    const auto stats = [device] { return device == Device::kCPU ? GetCPUMemoryStats() : GetCUDAMemoryStats(); };
+    const auto before = stats();
+    {
+        // 每页 64 字节；CUDA 页起点按 256 字节对齐。
+        BlockManager blocks(512, kBlockSize, 1, 2, Dtype::kFloat32, device);
+        const std::size_t stride = device == Device::kCPU ? 64 : 256;
+        Check(blocks.num_blocks() == 512 / stride, "profile budget includes block alignment");
+        const auto ids = blocks.allocate_block(blocks.num_blocks()).value();
+        const auto addresses = blocks.block_addresses(ids, 0);
+        const auto base = reinterpret_cast<std::uintptr_t>(addresses.front());
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            Check(reinterpret_cast<std::uintptr_t>(addresses[i]) == base + ids[i] * stride, "KV page address by block ID");
+        }
+        Check(stats().allocations == before.allocations + 1, "KV pages share one allocator allocation");
+    }
+    Check(stats().allocated_bytes == before.allocated_bytes, "destroying the pool releases its storage");
+}
+
 BlockManager MakeBlockPool(const GPTConfig& config, std::size_t count, Device device) {
     const auto page_bytes = 2 * kBlockSize * config.layers * config.channels * dtype_size(Dtype::kFloat32);
     return BlockManager(count * AlignBlockSize(device, page_bytes), kBlockSize, config.layers, config.channels,
@@ -388,11 +407,7 @@ int main(int argc, char* argv[]) {
 #endif
         CheckConfig(argv[1]);
         CheckProfileMemoryPeak(device);
-        {
-            // 每块 64 字节的 K/V 在 CUDA 池中按 256 字节分配。
-            BlockManager blocks(256, kBlockSize, 1, 2, Dtype::kFloat32, device);
-            Check(blocks.num_blocks() == (device == Device::kCPU ? 4u : 1u), "profile budget includes block alignment");
-        }
+        CheckBlockPoolStorage(device);
         CheckIncrementalForward(device);
         CheckBatchDecode(device);
         CheckPagedBatchForward(device);

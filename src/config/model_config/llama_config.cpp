@@ -10,6 +10,13 @@
 namespace mtensor {
 
 LlamaConfig LlamaConfig::load_from_json(const nlohmann::json& fields) {
+    const auto scaling = fields.find("rope_scaling");
+    if (scaling != fields.end() && !scaling->is_null()) {
+        if (!scaling->is_object() ||
+            (!scaling->empty() && scaling->value("rope_type", scaling->value("type", std::string{})) != "default")) {
+            throw std::invalid_argument("Llama only supports default RoPE scaling");
+        }
+    }
     LlamaConfig config;
     config.vocab_size = ReadDimension(fields, "vocab_size");
     config.context_length = ReadDimension(fields, "max_position_embeddings");

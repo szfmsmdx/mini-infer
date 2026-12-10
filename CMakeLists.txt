@@ -75,6 +75,7 @@ endif()
 add_library(mini_infer STATIC
     src/core/autograd/autograd.cpp
     src/core/autograd/tensor_autograd.cpp
+    src/core/runtime/cgroup_memory.cpp
     src/core/runtime/device_context.cpp
     src/core/runtime/memory.cpp
     src/core/tensor/check.cpp

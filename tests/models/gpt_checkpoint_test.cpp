@@ -156,6 +156,17 @@ void CheckConfigDispatch(const fs::path& path) {
           "Llama fields must come from the HF config");
     SaveModelConfig(path, config);
     Check(std::get<LlamaConfig>(LoadModelConfig(path)).num_key_value_heads == 5, "Llama config round trip");
+    for (const char* key : {"type", "rope_type"}) {
+        fields["rope_scaling"] = {{key, "linear"}, {"factor", 2.0}};
+        std::ofstream(path) << fields;
+        ExpectError("Llama only supports default RoPE scaling", [&] { (void)LoadModelConfig(path); });
+        fields["rope_scaling"] = {{key, "default"}};
+        std::ofstream(path) << fields;
+        Check(std::get<LlamaConfig>(LoadModelConfig(path)).rope_theta == llama.rope_theta, "explicit default RoPE");
+    }
+    fields["rope_scaling"] = nullptr;
+    std::ofstream(path) << fields;
+    Check(std::get<LlamaConfig>(LoadModelConfig(path)).rope_theta == llama.rope_theta, "null RoPE scaling");
     fields["model_type"] = "unknown";
     std::ofstream(path) << fields;
     ExpectError("Unsupported model: unknown", [&] { (void)LoadModelConfig(path); });
