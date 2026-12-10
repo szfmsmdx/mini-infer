@@ -83,7 +83,8 @@ void CheckProfileMemoryPeak(Device device) {
 
 BlockManager MakeBlockPool(const GPTConfig& config, std::size_t count, Device device) {
     const auto page_bytes = 2 * kBlockSize * config.layers * config.channels * dtype_size(Dtype::kFloat32);
-    return BlockManager(count * page_bytes, kBlockSize, config.layers, config.channels, Dtype::kFloat32, device);
+    return BlockManager(count * AlignBlockSize(device, page_bytes), kBlockSize, config.layers, config.channels,
+                        Dtype::kFloat32, device);
 }
 
 void CheckBlockNear(const BlockManager& blocks, const float* actual, const float* expected, std::size_t tokens,
@@ -114,12 +115,18 @@ void CheckConfig(const std::filesystem::path& path) {
 
     const auto setting = YAML::Load("{scheduler: {max_batch_size: 1}, generation: {max_new_token: 0}}");
     const auto defaults = InferenceConfig::load_from_yaml(setting);
-    Check(defaults.max_seq_len == 1024 && defaults.max_new_token == 0, "inference defaults");
+    Check(defaults.max_seq_len == 1024 && defaults.max_new_token == 0 && defaults.kv_cache_ratio == 0.9,
+          "inference defaults");
     auto custom = YAML::Clone(setting);
     custom["block_manager"]["block_size"] = 8;
-    custom["block_manager"]["kv_cache_budget_bytes"] = 32768;
+    custom["block_manager"]["kv_cache_ratio"] = 0.75;
     const auto cache_config = InferenceConfig::load_from_yaml(custom);
-    Check(cache_config.block_size == 8 && cache_config.kv_cache_budget_bytes == 32768, "YAML block manager options");
+    Check(cache_config.block_size == 8 && cache_config.kv_cache_ratio == 0.75, "YAML block manager options");
+    for (const double invalid_ratio : {0.0, -0.25, 1.01, std::numeric_limits<double>::quiet_NaN()}) {
+        auto invalid = defaults;
+        invalid.kv_cache_ratio = invalid_ratio;
+        CheckThrows<std::invalid_argument>([&] { invalid.validate(); }, "invalid KV cache ratio");
+    }
     custom["block_manager"]["block_size"] = 0;
     CheckThrows<std::invalid_argument>([&] { InferenceConfig::load_from_yaml(custom); }, "zero block size");
     CheckThrows<std::runtime_error>([&] { ReadYamlConfig(path.string() + ".missing"); }, "missing YAML file");
@@ -378,6 +385,11 @@ int main(int argc, char* argv[]) {
 #endif
         CheckConfig(argv[1]);
         CheckProfileMemoryPeak(device);
+        {
+            // 每块 64 字节的 K/V 在 CUDA 池中按 256 字节分配。
+            BlockManager blocks(256, kBlockSize, 1, 2, Dtype::kFloat32, device);
+            Check(blocks.num_blocks() == (device == Device::kCPU ? 4u : 1u), "profile budget includes block alignment");
+        }
         CheckIncrementalForward(device);
         CheckBatchDecode(device);
         CheckPagedBatchForward(device);

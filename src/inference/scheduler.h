@@ -21,6 +21,8 @@ public:
     RequestId add_request(std::vector<std::int32_t> prompt, std::size_t max_new_token);
     // 已构造的请求按给定的生成预算入队；入队不分配 KV 块。
     RequestId add_request(Request request);
+    // 在调度轮次之间取消请求并归还其 KV 块；请求不在队列时无操作。
+    void cancel(RequestId req_id);
     bool has_unfinished_requests() const;
 
     // 选定本轮请求和输入 token，并准备 KV 块；不把本轮待算的 token 计入计算进度。

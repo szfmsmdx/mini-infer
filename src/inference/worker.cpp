@@ -52,6 +52,17 @@ std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size)
     });
 }
 
+std::size_t ComputeKVCacheBudget(std::size_t available_bytes, std::size_t peak_bytes, double kv_cache_ratio) {
+    if (available_bytes <= peak_bytes) return 0;
+    const auto remaining = available_bytes - peak_bytes;
+    return kv_cache_ratio == 1 ? remaining : static_cast<std::size_t>(remaining * kv_cache_ratio);
+}
+
+std::size_t Worker::compute_kv_cache_budget(std::size_t max_seq_len, std::size_t block_size, double kv_cache_ratio) {
+    const auto peak = profile_run(max_seq_len, block_size);
+    return ComputeKVCacheBudget(AvailableDeviceMemoryBytes(device_), peak, kv_cache_ratio);
+}
+
 ModelOutput Worker::execute(const ModelInput& input) {
     const auto& batches = input.batches();
     if (batches.empty() || batches.size() > static_cast<std::size_t>(logits_buffer_.size(0))) {

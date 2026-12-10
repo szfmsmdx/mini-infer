@@ -10,6 +10,7 @@
 #include "inference/cache_manager.h"
 #include "inference/request.h"
 #include "inference/scheduler.h"
+#include "inference/worker.h"
 
 namespace {
 
@@ -29,10 +30,20 @@ BlockManager MakeBlockPool(std::size_t num_blocks) {
 }
 
 void CheckBlockBudget() {
+    // 固定 F 和 P，不依赖运行测试时机器还剩多少内存。
+    const auto budget = [](std::size_t free) { return ComputeKVCacheBudget(free, 1024, 0.5); };
+    Check(budget(1024 + 6 * kBlockBytes + 2) == 3 * kBlockBytes + 1, "ratio applies after subtracting peak");
+    Check(budget(1023) == 0 && budget(1024) == 0, "no remaining memory must not underflow");
+    Check(budget(1031) == 3, "fractional budget rounds down to whole bytes");
+    Check(ComputeKVCacheBudget(1031, 1024, 1.0) == 7, "ratio one keeps all remaining bytes");
+    const auto make_pool = [&](std::size_t free) {
+        return BlockManager(budget(free), kBlockSize, kNumLayers, kKvWidth, Dtype::kFloat32, Device::kCPU);
+    };
+    Check(make_pool(1024 + 6 * kBlockBytes + 2).num_blocks() == 3, "discard a partial KV block");
+    Check(make_pool(1024 + 2 * kBlockBytes).num_blocks() == 1, "profile leaves exactly one KV block");
     try {
-        BlockManager(kBlockBytes - 1, kBlockSize, kNumLayers, kKvWidth, Dtype::kFloat32, Device::kCPU);
+        make_pool(1024 + 2 * (kBlockBytes - 1));
     } catch (const std::invalid_argument&) {
-        Check(MakeBlockPool(1).num_blocks() == 1, "exactly one block must fit");
         return;
     }
     throw std::runtime_error("a budget one byte short of a block must be rejected");
@@ -228,6 +239,33 @@ void CheckSchedulerUpdateFromOutput() {
     Check(cache.get_computed_blocks(decode_probe).size() == 1, "decode publishes the block it just completed");
 }
 
+void CheckSchedulerCancel() {
+    auto blocks = MakeBlockPool(2);
+    Scheduler scheduler(blocks, 3);
+    const auto a = scheduler.add_request({11}, 2);
+    const auto b = scheduler.add_request({21}, 2);
+    const auto c = scheduler.add_request({31}, 1);
+    const auto d = scheduler.add_request({41}, 1);
+
+    const auto first = scheduler.schedule();
+    scheduler.update_from_output(first, ModelOutput{{{a, {}, 12}, {b, {}, 22}}});
+    Check(blocks.num_free_blocks() == 0, "A and B occupy the pool; C and D must wait");
+
+    scheduler.cancel(c);
+    Check(blocks.num_free_blocks() == 0, "cancelling a waiting request must not release another request's block");
+    scheduler.cancel(a);
+    scheduler.cancel(a);
+    Check(blocks.num_free_blocks() == 1, "cancelling A twice must release only its block");
+
+    const auto next = scheduler.schedule();
+    const auto& batch = next.batches();
+    Check(batch.size() == 2 && batch[0].req_id() == b && batch[0].is_decode() &&
+              batch[1].req_id() == d && batch[1].is_prefill(),
+          "B continues decoding and D uses the freed block; neither cancelled request returns");
+    scheduler.update_from_output(next, ModelOutput{{{b, {}, 23}, {d, {}, 42}}});
+    Check(!scheduler.has_unfinished_requests() && blocks.num_free_blocks() == 2, "surviving requests finish normally");
+}
+
 void CheckSchedulerReservesFirstDecodeSlot() {
     auto blocks = MakeBlockPool(2);
     Scheduler scheduler(blocks, 2);
@@ -373,6 +411,7 @@ int main() {
         CheckPrefillCapacity();
         CheckSchedulerPrefill();
         CheckSchedulerUpdateFromOutput();
+        CheckSchedulerCancel();
         CheckSchedulerReservesFirstDecodeSlot();
         CheckSchedulerPreemptsAndReplays();
         CheckSchedulerPreemptsCurrentTail();

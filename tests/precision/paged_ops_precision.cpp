@@ -1,9 +1,11 @@
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -11,9 +13,11 @@
 #include <cuda_runtime_api.h>
 #endif
 
+#include "core/runtime/memory.h"
 #include "inference/block_manager.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/inference/model_input.h"
+#include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/ops/attention.h"
 #include "mini_infer/ops/position_embedding.h"
 
@@ -53,7 +57,7 @@ json PagedAttention(Device device, int heads, int kv_heads, int decode_rows) {
     constexpr int head_dim = kChannels / kHeads;
     const int q_dim = heads * head_dim, kv_dim = kv_heads * head_dim;
     const auto page_bytes = 2 * kBlockSize * kv_dim * dtype_size(Dtype::kFloat32);
-    BlockManager blocks(3 * page_bytes, kBlockSize, 1, kv_dim, Dtype::kFloat32, device);
+    BlockManager blocks(3 * AlignBlockSize(device, page_bytes), kBlockSize, 1, kv_dim, Dtype::kFloat32, device);
     const auto first = blocks.block_addresses(blocks.allocate_block(2).value(), 0);
     const auto second = blocks.block_addresses(blocks.allocate_block(1).value(), 0);
     const Tensor prefix_k = Matrix(5, 3, device, kv_dim);
@@ -70,6 +74,45 @@ json PagedAttention(Device device, int heads, int kv_heads, int decode_rows) {
     const Tensor output = paged_causal_attention(q, k, v, heads, input, 0);
     RunBackward(output, upstream);
     return {{"heads", heads}, {"kv_heads", kv_heads}, {"head_dim", head_dim}, {"offsets", input.cu_seqlens_q()}, {"prefix_k", Values(prefix_k)}, {"prefix_v", Values(prefix_v)}, {"q", Values(q)}, {"k", Values(k)}, {"v", Values(v)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dq", Values(q.grad())}, {"dk", Values(k.grad())}, {"dv", Values(v.grad())}};
+}
+
+json PagedGPT(Device device) {
+    NogradNode no_grad;
+    const GPTConfig config{16, 8, kChannels, kHeads, 2};
+    GPT model(config, device, 7);
+    const std::vector<std::int32_t> ids{2, 4, 5, 7, 3, 6};
+    const Tensor tokens(ids.data(), {static_cast<int>(ids.size())}, Dtype::kInt32, device);
+    constexpr auto plane = kBlockSize * kChannels;
+    BlockManager blocks(3 * AlignBlockSize(device, 2 * config.layers * plane * sizeof(float)), kBlockSize, config.layers,
+                        kChannels, Dtype::kFloat32, device);
+    const auto allocated = blocks.allocate_block(3).value();
+    // 逻辑页 0、1 分别写到物理块 2、0，块 1 不参与前向。
+    const auto pages = blocks.block_addresses({allocated[2], allocated[0]}, 0);
+    std::vector<float> logits;
+    int start = 0;
+    for (int count : {4, 1, 1}) {
+        const ModelInput input({{tokens.narrow(0, start, count), static_cast<std::size_t>(start), pages, start != 0}});
+        const auto rows = Values(model.forward(input));
+        logits.insert(logits.end(), rows.begin(), rows.end());
+        start += count;
+    }
+
+    json result{{"ids", ids}, {"layers", config.layers}, {"logits", logits}};
+    for (const auto& [name, weight] : model.named_parameters()) {
+        result["weights"][name] = {{"shape", weight.shape().to_vector()}, {"values", Values(weight)}};
+    }
+    // 每层只导出 6 个有效位置；第二页余下的两个槽位没有写入。
+    for (int layer = 0; layer < config.layers; ++layer) {
+        for (int kv = 0; kv < 2; ++kv) {
+            std::vector<float> values(ids.size() * kChannels);
+            const auto offset = (2 * layer + kv) * plane;
+            CopyBytes(values.data(), Device::kCPU, pages[0] + offset, device, plane * sizeof(float));
+            CopyBytes(values.data() + plane, Device::kCPU, pages[1] + offset, device,
+                      (values.size() - plane) * sizeof(float));
+            result[(kv == 0 ? "k_" : "v_") + std::to_string(layer)] = values;
+        }
+    }
+    return result;
 }
 
 } // namespace
@@ -99,7 +142,7 @@ int main(int argc, char* argv[]) {
         const json result{{"device", device_name}, {"heads", kHeads}, {"channels", kChannels},
                           {"packed_rope", PackedRoPE(device)}, {"split_rope", PackedRoPE(device, false)},
                           {"paged_attention", PagedAttention(device, kHeads, kHeads, 2)},
-                          {"paged_gqa", PagedAttention(device, 9, 3, 1)}};
+                          {"paged_gqa", PagedAttention(device, 9, 3, 1)}, {"paged_gpt", PagedGPT(device)}};
         output << result << '\n';
         output.close();
     } catch (const std::exception& error) {

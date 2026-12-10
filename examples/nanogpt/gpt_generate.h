@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "core/runtime/memory.h"
 #include "inference/block_manager.h"
 #include "inference/scheduler.h"
 #include "mini_infer/core/autograd/autograd.h"
@@ -23,7 +24,8 @@ inline mtensor::BlockManager MakeGPTBlockPool(const mtensor::CommonModelConfig& 
     using namespace mtensor;
     const int kv_dim = config.num_key_value_heads * config.head_dim;
     const auto block_bytes = 2 * kGPTBlockSize * config.layers * kv_dim * dtype_size(Dtype::kFloat32);
-    return BlockManager(num_blocks * block_bytes, kGPTBlockSize, config.layers, kv_dim, Dtype::kFloat32, device);
+    return BlockManager(num_blocks * AlignBlockSize(device, block_bytes), kGPTBlockSize, config.layers,
+                        kv_dim, Dtype::kFloat32, device);
 }
 
 inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenizer& tokenizer,

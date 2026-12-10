@@ -13,6 +13,14 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <fstream>
+#endif
 
 #include "core/runtime/memory.h"
 #include "mini_infer/core/runtime/memory_pool.h"
@@ -388,6 +396,47 @@ MemoryPoolStats GetCPUMemoryStats() {
 void EmptyCUDACache() {
 #ifdef ENABLE_CUDA
     GetCUDAPool().empty_cache();
+#endif
+}
+
+std::size_t AlignBlockSize(Device device, std::size_t bytes) {
+#ifdef ENABLE_CUDA
+    if (device == Device::kCUDA) return AlignBlockSize(bytes);
+#else
+    (void)device;
+#endif
+    return bytes;
+}
+
+std::size_t AvailableDeviceMemoryBytes(Device device) {
+    if (device == Device::kCPU) {
+#ifdef _WIN32
+        MEMORYSTATUSEX status{};
+        status.dwLength = sizeof(status);
+        if (!GlobalMemoryStatusEx(&status)) throw std::runtime_error("Cannot query available CPU memory");
+        return static_cast<std::size_t>(std::min(status.ullAvailPhys, status.ullAvailPageFile));
+#elif defined(__linux__)
+        std::ifstream info("/proc/meminfo");
+        std::string key;
+        while (info >> key) {
+            if (key == "MemAvailable:") {
+                std::size_t kib;
+                if (info >> kib) return kib * 1024;
+                break;
+            }
+            info.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+        }
+        throw std::runtime_error("Cannot read MemAvailable from /proc/meminfo");
+#else
+        throw std::runtime_error("CPU memory budgeting is unsupported on this platform");
+#endif
+    }
+#ifdef ENABLE_CUDA
+    std::size_t available, total;
+    CUDA_CHECK(cudaMemGetInfo(&available, &total));
+    return available;
+#else
+    throw std::runtime_error("CUDA memory budgeting requires a CUDA build");
 #endif
 }
 

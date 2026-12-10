@@ -41,8 +41,11 @@ Engine::Engine(const std::filesystem::path& model_path, const InferenceConfig& c
     worker_ = std::make_unique<Worker>(model_path, static_cast<int>(config_.max_batch_size), config_.device);
     const auto& model_config = worker_->model_config();
     config_.max_seq_len = std::min(config_.max_seq_len, static_cast<std::size_t>(model_config.context_length));
-    blocks_ = std::make_unique<BlockManager>(config_.kv_cache_budget_bytes, config_.block_size, model_config.layers,
-                                             (model_config.num_key_value_heads * model_config.head_dim), Dtype::kFloat32, config_.device);
+    const auto budget_bytes = worker_->compute_kv_cache_budget(config_.max_seq_len, config_.block_size,
+                                                               config_.kv_cache_ratio);
+    blocks_ = std::make_unique<BlockManager>(budget_bytes, config_.block_size, model_config.layers,
+                                             model_config.num_key_value_heads * model_config.head_dim,
+                                             Dtype::kFloat32, config_.device);
     scheduler_ = std::make_unique<Scheduler>(*blocks_, config_.max_batch_size);
 }
 
@@ -56,6 +59,10 @@ std::size_t Engine::submit(std::vector<std::int32_t> prompt, std::size_t max_new
     }
     const auto limit = std::min(max_new_token, config_.max_seq_len - prompt.size());
     return scheduler_->add_request(std::move(prompt), limit);
+}
+
+void Engine::cancel(std::size_t req_id) {
+    scheduler_->cancel(req_id);
 }
 
 bool Engine::has_unfinished_requests() const {
