@@ -23,4 +23,11 @@ YAML::Node GetNode(const YAML::Node& parent, const char* key) {
     return node;
 }
 
+std::filesystem::path ReadPath(const YAML::Node& node, const char* key, const std::filesystem::path& config_path) {
+    namespace fs = std::filesystem;
+    const auto value = GetNode(node, key).as<std::string>();
+    if (value.empty()) throw std::invalid_argument(std::string(key) + " must be a nonempty path");
+    return (fs::absolute(config_path).parent_path() / fs::u8path(value)).lexically_normal();
+}
+
 } // namespace mtensor

@@ -33,6 +33,11 @@ private:
     bool need_sample_;
 };
 
+struct BlockQuery {
+    std::size_t block_start;
+    std::size_t position;
+};
+
 class ModelInput {
 public:
     explicit ModelInput(std::vector<ModelInputItem> batches);
@@ -40,10 +45,18 @@ public:
     const std::vector<ModelInputItem>& batches() const noexcept { return batches_; }
     // 分页批次的输入 token 累积偏移：[0, len_0, len_0+len_1, ...]。
     const std::vector<int>& cu_seqlens_q() const noexcept { return cu_seqlens_q_; }
+    const std::vector<float*>& block_addresses() const noexcept { return block_addresses_; }
+    const std::vector<BlockQuery>& block_queries() const noexcept { return block_queries_; }
+    // 非零仅用于 Worker 的无 KV 试跑；给分页后端计算页表大小。
+    std::size_t profile_block_size() const noexcept { return profile_block_size_; }
 
 private:
+    friend class Worker;
+    std::size_t profile_block_size_ = 0;
     std::vector<ModelInputItem> batches_;
     std::vector<int> cu_seqlens_q_;
+    std::vector<float*> block_addresses_;   // 按批次顺序借用各请求的 KV 块基地址。
+    std::vector<BlockQuery> block_queries_; // 每个输入 token 对应一项。
 };
 
 } // namespace mtensor

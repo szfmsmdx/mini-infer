@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
@@ -5,6 +6,7 @@
 #include <cstring>
 #include <map>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <stdexcept>
@@ -14,21 +16,119 @@
 
 #include "core/runtime/memory.h"
 #include "mini_infer/core/runtime/memory_pool.h"
+#include "mini_infer/core/runtime/synchronize.h"
 #include "core/runtime/cuda_check.h"
 #include "utils/logger.h"
 
 namespace mtensor {
 namespace {
 
-void FreeCPU(void* data) noexcept { std::free(data); }
+std::atomic<bool> cpu_pool_alive{true};
+
+class CPUPool {
+public:
+    ~CPUPool() {
+        cpu_pool_alive.store(false);
+        empty_cache();
+    }
+
+    void* allocate(std::size_t bytes) {
+        if (!bytes) return nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.allocations;
+            // 固定形状的输入输出按字节数精确复用，命中时不必重新登记容量。
+            const auto it = free_blocks_.find(bytes);
+            if (it != free_blocks_.end() && !it->second.empty()) {
+                void* ptr = it->second.back();
+                it->second.pop_back();
+                stats_.cached_bytes -= bytes;
+                stats_.allocated_bytes += bytes;
+                ++stats_.cache_hits;
+                return ptr;
+            }
+        }
+
+        void* ptr = std::malloc(bytes);
+        if (!ptr) {
+            empty_cache();
+            ptr = std::malloc(bytes);
+            if (!ptr) throw std::bad_alloc{};
+        }
+        std::unique_ptr<void, decltype(&std::free)> fresh(ptr, &std::free);
+        std::lock_guard<std::mutex> lock(mutex_);
+        block_sizes_.emplace(fresh.get(), bytes);
+        stats_.allocated_bytes += bytes;
+        peak_reserved_ = std::max(peak_reserved_, stats_.allocated_bytes + stats_.cached_bytes);
+        return fresh.release();
+    }
+
+    void release(void* ptr) noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = block_sizes_.find(ptr);
+        const auto bytes = it->second;
+        stats_.allocated_bytes -= bytes;
+        try {
+            free_blocks_[bytes].push_back(ptr);
+            stats_.cached_bytes += bytes;
+        } catch (...) {
+            block_sizes_.erase(it);
+            std::free(ptr);
+        }
+    }
+
+    void empty_cache() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& bucket : free_blocks_) {
+            for (void* ptr : bucket.second) {
+                block_sizes_.erase(ptr);
+                std::free(ptr);
+            }
+        }
+        free_blocks_.clear();
+        stats_.cached_bytes = 0;
+    }
+
+    MemoryPoolStats stats() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return stats_;
+    }
+
+    std::size_t reset_peak() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        peak_reserved_ = stats_.allocated_bytes + stats_.cached_bytes;
+        return peak_reserved_;
+    }
+
+    std::size_t peak_reserved() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return peak_reserved_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::unordered_map<void*, std::size_t> block_sizes_; // 在用块和缓存块，直到真正 free 才移除。
+    std::unordered_map<std::size_t, std::vector<void*>> free_blocks_;
+    MemoryPoolStats stats_;
+    std::size_t peak_reserved_ = 0;
+};
+
+CPUPool& GetCPUPool() {
+    static CPUPool pool;
+    return pool;
+}
+
+void ReturnToCPUPool(void* ptr) noexcept {
+    if (cpu_pool_alive.load())
+        GetCPUPool().release(ptr);
+    else
+        std::free(ptr);
+}
 
 class CPUAllocator : public Allocator {
 public:
     DataPtr allocate(std::size_t bytes) const override {
-        if (!bytes) return {nullptr, Device::kCPU, FreeCPU};
-        auto* data = std::malloc(bytes);
-        if (!data) throw std::bad_alloc{};
-        return {data, Device::kCPU, FreeCPU};
+        return {GetCPUPool().allocate(bytes), Device::kCPU, ReturnToCPUPool};
     }
 };
 
@@ -125,6 +225,8 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             active_blocks_.emplace(ptr, aligned);
             stats_.allocated_bytes += aligned;
+            // 缓存命中只是在 allocated 和 cached 之间转移，不增加池的总占用。
+            peak_reserved_ = std::max(peak_reserved_, stats_.allocated_bytes + stats_.cached_bytes);
         } catch (...) {
             FreeCUDARaw(ptr);
             throw;
@@ -199,12 +301,24 @@ public:
         return stats_;
     }
 
+    std::size_t reset_peak() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        peak_reserved_ = stats_.allocated_bytes + stats_.cached_bytes;
+        return peak_reserved_;
+    }
+
+    std::size_t peak_reserved() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return peak_reserved_;
+    }
+
 private:
     static inline std::atomic<bool> alive_{true};
     mutable std::mutex mutex_;
     std::unordered_map<void*, std::size_t> active_blocks_;
     std::map<std::size_t, std::vector<CachedBlock>> free_blocks_;
     CUDAMemoryStats stats_;
+    std::size_t peak_reserved_ = 0;
 };
 
 CUDAPool& GetCUDAPool() {
@@ -263,9 +377,47 @@ void CopyBytes(void* dst, Device dst_device, const void* src, Device src_device,
 #endif
 }
 
+void EmptyCPUCache() {
+    GetCPUPool().empty_cache();
+}
+
+MemoryPoolStats GetCPUMemoryStats() {
+    return GetCPUPool().stats();
+}
+
 void EmptyCUDACache() {
 #ifdef ENABLE_CUDA
     GetCUDAPool().empty_cache();
+#endif
+}
+
+std::size_t MeasureDeviceMemoryPeak(Device device, const std::function<void()>& run) {
+    const auto measure = [&](auto& pool) {
+        // 峰值计数器属于池，不能由另一轮 profile 重置。
+        static std::atomic_flag profiling = ATOMIC_FLAG_INIT;
+        if (profiling.test_and_set()) throw std::logic_error("Memory pool profiling is already active");
+        try {
+            Synchronize(device);
+            pool.empty_cache();
+            const auto baseline = pool.reset_peak();
+            run();
+            Synchronize(device);
+            const auto extra = pool.peak_reserved() - baseline;
+            pool.empty_cache();
+            profiling.clear();
+            return extra;
+        } catch (...) {
+            pool.empty_cache();
+            profiling.clear();
+            throw;
+        }
+    };
+    if (device == Device::kCPU) return measure(GetCPUPool());
+    if (device != Device::kCUDA) throw std::invalid_argument("Unsupported profiling device");
+#ifdef ENABLE_CUDA
+    return measure(GetCUDAPool());
+#else
+    throw std::logic_error("CUDA profiling requires a CUDA build");
 #endif
 }
 

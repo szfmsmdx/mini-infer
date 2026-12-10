@@ -34,6 +34,6 @@ struct GPTConfig final : CommonModelConfig {
 
 using ModelConfig = std::variant<GPTConfig>;
 
-CommonModelConfig ModelDimensions(const ModelConfig& config);
+CommonModelConfig GetCommonModelConfig(const ModelConfig& config);
 
 } // namespace mtensor

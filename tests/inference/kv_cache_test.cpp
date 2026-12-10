@@ -28,6 +28,16 @@ BlockManager MakeBlockPool(std::size_t num_blocks) {
     return BlockManager(num_blocks * kBlockBytes, kBlockSize, kNumLayers, kKvWidth, Dtype::kFloat32, Device::kCPU);
 }
 
+void CheckBlockBudget() {
+    try {
+        BlockManager(kBlockBytes - 1, kBlockSize, kNumLayers, kKvWidth, Dtype::kFloat32, Device::kCPU);
+    } catch (const std::invalid_argument&) {
+        Check(MakeBlockPool(1).num_blocks() == 1, "exactly one block must fit");
+        return;
+    }
+    throw std::runtime_error("a budget one byte short of a block must be rejected");
+}
+
 void CheckBlockAllocation() {
     auto blocks = MakeBlockPool(2);
     Check(blocks.num_blocks() == 2 && blocks.num_free_blocks() == 2, "pool capacity in blocks");
@@ -162,8 +172,7 @@ void CheckPrefillCapacity() {
 
 void CheckSchedulerPrefill() {
     auto blocks = MakeBlockPool(4);
-    CacheManager cache(blocks);
-    Scheduler scheduler(cache, 1);
+    Scheduler scheduler(blocks, 1);
     Check(!scheduler.has_unfinished_requests() && scheduler.schedule().batches().empty(), "new scheduler is empty");
 
     const auto occupied = blocks.allocate_block(2);
@@ -187,7 +196,7 @@ void CheckSchedulerPrefill() {
 void CheckSchedulerUpdateFromOutput() {
     auto blocks = MakeBlockPool(2);
     CacheManager cache(blocks);
-    Scheduler scheduler(cache, 2);
+    Scheduler scheduler(blocks, 2);
     Request generate({11, 12, 13}, 2);
     Request prefill_only({21, 22, 23, 24});
     const auto generate_id = generate.req_id();
@@ -221,8 +230,7 @@ void CheckSchedulerUpdateFromOutput() {
 
 void CheckSchedulerReservesFirstDecodeSlot() {
     auto blocks = MakeBlockPool(2);
-    CacheManager cache(blocks);
-    Scheduler scheduler(cache, 2);
+    Scheduler scheduler(blocks, 2);
     Request first({11, 12, 13, 14}, 2);
     Request second({21, 22, 23, 24}, 2);
     const auto first_id = first.req_id();
@@ -249,8 +257,7 @@ void CheckSchedulerReservesFirstDecodeSlot() {
 
 void CheckSchedulerPreemptsAndReplays() {
     auto blocks = MakeBlockPool(4);
-    CacheManager cache(blocks);
-    Scheduler scheduler(cache, 2);
+    Scheduler scheduler(blocks, 2);
     Request first({11, 12, 13, 14}, 6);
     Request second({21, 22, 23, 24}, 6);
     Request waiting({51, 52, 53, 54, 55});
@@ -291,8 +298,7 @@ void CheckSchedulerPreemptsAndReplays() {
 
 void CheckSchedulerPreemptsCurrentTail() {
     auto blocks = MakeBlockPool(3);
-    CacheManager cache(blocks);
-    Scheduler scheduler(cache, 2);
+    Scheduler scheduler(blocks, 2);
     Request first({11, 12, 13, 14}, 3);
     Request second({21, 22, 23}, 3);
     const auto first_id = first.req_id();
@@ -323,8 +329,7 @@ void CheckSchedulerPreemptsCurrentTail() {
 
 void CheckSchedulerRejectsDecodeBeyondPoolCapacity() {
     auto blocks = MakeBlockPool(1);
-    CacheManager cache(blocks);
-    Scheduler scheduler(cache);
+    Scheduler scheduler(blocks);
     Request request({11, 12, 13}, 3);
     const auto id = request.req_id();
     scheduler.add_request(std::move(request));
@@ -339,10 +344,28 @@ void CheckSchedulerRejectsDecodeBeyondPoolCapacity() {
     throw std::runtime_error("decode beyond the whole KV pool must fail instead of preempting itself");
 }
 
+void CheckSchedulerSubmissionLimit() {
+    auto blocks = MakeBlockPool(1); // 4 个 KV 位置。
+    Scheduler scheduler(blocks);
+    bool rejected = false;
+    try {
+        scheduler.add_request({1, 2, 3, 4, 5}, 1);
+    } catch (const std::length_error&) {
+        rejected = true;
+    }
+    Check(rejected && !scheduler.has_unfinished_requests(), "prompt larger than the pool must not enter the queue");
+    const auto id = scheduler.add_request({1, 2, 3, 4}, 3);
+    const auto input = scheduler.schedule();
+    scheduler.update_from_output(input, ModelOutput{{{id, {}, 5}}});
+    Check(!scheduler.has_unfinished_requests() && blocks.num_free_blocks() == 1,
+          "a full prompt can still emit its last token and release the block");
+}
+
 } // namespace
 
 int main() {
     try {
+        CheckBlockBudget();
         CheckBlockAllocation();
         CheckBlockPinAndEviction();
         CheckRequestAllocation();
@@ -354,6 +377,7 @@ int main() {
         CheckSchedulerPreemptsAndReplays();
         CheckSchedulerPreemptsCurrentTail();
         CheckSchedulerRejectsDecodeBeyondPoolCapacity();
+        CheckSchedulerSubmissionLimit();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

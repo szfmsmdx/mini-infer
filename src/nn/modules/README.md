@@ -46,6 +46,6 @@ auto weights = projection.parameters();  // 一份 [256, 128] 的权重
 
 `SimpleDecoderLayer` 按通道数和头数构造子层，MLP 在构造函数中组装 `C → 4C → C`。`GPT` 组合 Embedding、多层 decoder 和最终 RMSNorm。GPT 只指定标准差：Embedding、Q/K/V 和 MLP expand 用 `0.02`，两个残差输出投影用 `0.02 / sqrt(2 × 层数)`。各层使用 [`weight_init.cpp`](weight_init.cpp) 中的采样实现，按构造顺序消费同一个由 GPT 的 seed 初始化的生成器。
 
-`ModelConfig` 是具体配置的 `std::variant`；`ModelDimensions()` 按值返回公共维度。创建 GPT 时，`GPTConfig` 在分配权重前检查词表大小，以及 RoPE 和 MLP 对维度的要求。直接创建 `SimpleDecoderLayer` 时也会检查后两项。
+`ModelConfig` 是具体模型配置的 `std::variant`。`GetCommonModelConfig()` 从中取出词表大小、上下文长度等公共字段，按值返回 `CommonModelConfig`。创建 GPT 时，`GPTConfig` 在分配权重前检查词表大小，以及 RoPE 和 MLP 对维度的要求。直接创建 `SimpleDecoderLayer` 时也会检查后两项。
 
 目录式 checkpoint 通过 `named_parameters()` 取得完整参数名（例如 `decoder_0.q.weight`），按名恢复权重。MIGPT02 旧文件依赖登记顺序：Embedding → 每个 decoder 层的 attention norm、Q、K、V、attention projection、MLP norm、expand、contract → 最终 RMSNorm。输出投影复用 Embedding 权重，只登记一次，所以 `L` 层共有 `8L + 2` 份参数。

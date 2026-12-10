@@ -145,7 +145,7 @@ Checkpoint RestoreModel(const Json& fields, std::unique_ptr<Tokenizer> tokenizer
     if (expected && EncodeModelConfig(*expected) != EncodeModelConfig(config)) {
         throw std::invalid_argument("Checkpoint config differs from the requested config");
     }
-    if (tokenizer->vocab_size() != ModelDimensions(config).vocab_size) {
+    if (tokenizer->vocab_size() != GetCommonModelConfig(config).vocab_size) {
         throw std::runtime_error("Checkpoint tokenizer vocabulary differs from model config");
     }
 
@@ -223,7 +223,7 @@ void SaveCheckpoint(const fs::path& directory, const Model& model,
                     const Tokenizer& tokenizer) {
     const auto config = model.config();
     auto fields = EncodeModelConfig(config);
-    if (tokenizer.vocab_size() != ModelDimensions(config).vocab_size) {
+    if (tokenizer.vocab_size() != GetCommonModelConfig(config).vocab_size) {
         throw std::invalid_argument("Checkpoint tokenizer vocabulary differs from model config");
     }
 

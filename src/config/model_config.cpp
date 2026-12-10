@@ -36,8 +36,10 @@ void GPTConfig::validate() const {
     CheckedDecoderHeads(channels, heads, "Invalid GPT channel count or head width");
 }
 
-CommonModelConfig ModelDimensions(const ModelConfig& config) {
-    return std::visit([](const auto& value) -> CommonModelConfig { return value; }, config);
+CommonModelConfig GetCommonModelConfig(const ModelConfig& config) {
+    auto model_config = std::visit([](const auto& value) -> CommonModelConfig { return value; }, config);
+    model_config.validate();
+    return model_config;
 }
 
 } // namespace mtensor

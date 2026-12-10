@@ -80,6 +80,7 @@ BlockManager::BlockManager(std::size_t budget_bytes, std::size_t block_size, int
         throw std::invalid_argument("All block pools must use the same token capacity");
     }
     const std::size_t count = budget_bytes / block_bytes;
+    if (count == 0) throw std::invalid_argument("KV cache budget must cover at least one block");
     const Allocator& allocator = GetAllocator(device);
 
     blocks_.reserve(count);

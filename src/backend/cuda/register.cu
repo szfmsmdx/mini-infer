@@ -10,6 +10,7 @@
 #include "backend/cuda/cuda_layout.h"
 
 namespace mtensor {
+void GreedySampleCUDA(DeviceContext& context, const Tensor& logits, const Tensor& rows, Tensor& token_ids);
 void EmbeddingCUDA(const Tensor& weight, const Tensor& indices, Tensor& output);
 void EmbeddingGradCUDA(const Tensor& grad, const Tensor& indices, Tensor& weight_grad);
 void RoPECUDA(const Tensor& x, int head_width, float base, bool inverse,
@@ -25,13 +26,14 @@ void CausalAttentionGradCUDA(const Tensor& q, const Tensor& k, const Tensor& v, 
                              const Tensor& prob, const Tensor& output_grad,
                              Tensor& dq, Tensor& dk, Tensor& dv);
 void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-                              const ModelInput& input, std::size_t page_size, std::size_t layer_offset,
+                              const ModelInput& input, std::size_t block_size, std::size_t layer_offset,
                               Tensor& output);
 }
 
 namespace mtensor {
 
 void RegisterCUDAKernels(KernelTable& table) {
+    table.greedy_sample.register_fn(Device::kCUDA, GreedySampleCUDA);
     table.add.register_fn(Device::kCUDA,
         +[](DeviceContext&, const Tensor& a, const Tensor& b, Tensor& out) {
             AddCUDA(a.data_ptr(), b.data_ptr(), out.data_ptr(), out.numel(), a.dtype(),

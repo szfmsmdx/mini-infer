@@ -7,8 +7,11 @@
 namespace mtensor {
 
 Request::Request(std::vector<std::int32_t> prompt, std::size_t max_new_token)
-    : req_id_(next_id_++), max_new_token_(max_new_token), token_ids_(std::move(prompt)),
-      prompt_len_(token_ids_.size()) {}
+    : max_new_token_(max_new_token), token_ids_(std::move(prompt)),
+      prompt_len_(token_ids_.size()) {
+    if (token_ids_.empty()) throw std::invalid_argument("Cannot create a request with an empty prompt");
+    req_id_ = next_id_++;
+}
 
 Tensor Request::next_input_tokens(std::size_t count, Device device) const {
     if (count > token_ids_.size() - num_computed_tokens_) {

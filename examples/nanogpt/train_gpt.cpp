@@ -41,7 +41,7 @@ Tensor BatchLoss(GPT& model, const TokenIds& tokens, const std::vector<std::size
     if (starts.size() > static_cast<std::size_t>(std::numeric_limits<int>::max() / length)) {
         throw std::invalid_argument("Training batch is too large");
     }
-    const auto blocks_per_sequence = (length - 1) / kGPTPageSize + 1;
+    const auto blocks_per_sequence = (length - 1) / kGPTBlockSize + 1;
     auto blocks = MakeGPTBlockPool(model.config(), blocks_per_sequence * starts.size(), device);
     std::vector<ModelInputItem> batches;
     TokenIds targets;
@@ -104,7 +104,7 @@ int main(int argc, char** argv) {
         const char* backend = device == Device::kCUDA ? "cuda" : "cpu";
         const auto training = GetNode(root, "training");
         const auto setting = root["setting"];
-        const int batch_size = ReadPositiveInt(setting ? GetNode(setting, "scheduler") : training, "batch_size");
+        const int max_batch_size = ReadPositiveInt(setting ? GetNode(setting, "scheduler") : training, "max_batch_size");
         const int steps = ReadPositiveInt(training, "steps");
         const auto corpus_path = ReadPath(training, "corpus", config_path);
         const auto log_path = ReadPath(training, "log", config_path);
@@ -149,7 +149,7 @@ int main(int argc, char** argv) {
         std::ostringstream start;
         start << "device=" << backend << " parameters=" << parameters << " vocab=" << config.vocab_size
               << " context=" << config.context_length << " layers=" << config.layers
-              << " heads=" << config.heads << " channels=" << config.channels << " batch_size=" << batch_size
+              << " heads=" << config.heads << " channels=" << config.channels << " max_batch_size=" << max_batch_size
               << " train_tokens=" << train_end << " val_tokens=" << tokens.size() - train_end;
         training_log << "[INFO] " << start.str() << std::endl;
         std::cout << start.str() << '\n';
@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
 
         std::mt19937 rng(1337);
         std::uniform_int_distribution<std::size_t> window(0, train_end - context - 1);
-        std::vector<std::size_t> starts(batch_size);
+        std::vector<std::size_t> starts(max_batch_size);
         for (int iteration = 0; iteration < steps; ++iteration) {
             const int step = iteration + 1;
             const auto begin = std::chrono::steady_clock::now();

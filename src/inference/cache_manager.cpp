@@ -17,9 +17,8 @@ std::size_t CacheManager::blocks_for_tokens(std::size_t token_count) const noexc
 bool CacheManager::try_prepare_prefill(Request& req) {
     // 可能有被 preempt 的情况，所以 prefill len != prompt_len
     const auto prefill_len = req.token_ids().size();
-    const auto generated = prefill_len - req.prompt_len();
     // 只有采样后还要继续 decode 时，才为这个新 token 预留 KV。
-    const bool reserve_next_token = generated + 1 < req.max_new_token();
+    const bool reserve_next_token = req.num_generated_tokens() + 1 < req.max_new_token();
     const auto total_blocks = blocks_for_tokens(prefill_len + (reserve_next_token ? 1 : 0));
     if (total_blocks > block_manager_.num_blocks()) throw std::length_error("Prefill exceeds KV cache capacity");
 

@@ -75,6 +75,7 @@ add_library(mini_infer STATIC
     src/backend/cpu/elementwise.cpp
     src/backend/cpu/embedding.cpp
     src/backend/cpu/fill.cpp
+    src/backend/cpu/greedy_sample.cpp
     src/backend/cpu/matmul.cpp
     src/backend/cpu/norm.cpp
     src/backend/cpu/reduction.cpp
@@ -95,6 +96,7 @@ add_library(mini_infer STATIC
     src/ops/norm/norm.cpp
     src/ops/position_embedding/rope.cpp
     src/ops/reduction/reduction.cpp
+    src/ops/sample/greedy_sample.cpp
 
     src/nn/models/gpt.cpp
     src/nn/models/layers/simple_decoder_layer.cpp
@@ -107,9 +109,11 @@ add_library(mini_infer STATIC
 
     src/inference/block_manager.cpp
     src/inference/cache_manager.cpp
+    src/inference/engine.cpp
     src/inference/model_input.cpp
     src/inference/request.cpp
     src/inference/scheduler.cpp
+    src/inference/worker.cpp
 
     src/config/config_parser.cpp
     src/config/inference_config.cpp
@@ -153,6 +157,7 @@ if(ENABLE_CUDA)
         src/backend/cuda/causal_attention.cu
         src/backend/cuda/cross_entropy.cu
         src/backend/cuda/embedding.cu
+        src/backend/cuda/greedy_sample.cu
     )
     set_target_properties(mini_infer PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
     target_link_libraries(mini_infer PUBLIC CUDA::cudart)

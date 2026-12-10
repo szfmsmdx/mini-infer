@@ -25,6 +25,13 @@ ModelInput::ModelInput(std::vector<ModelInputItem> batches)
             throw std::out_of_range("Model input exceeds the supported token range");
         }
         cu_seqlens_q_.push_back(start + tokens);
+
+        const auto block_start = block_addresses_.size();
+        const auto& addresses = item.block_addresses();
+        block_addresses_.insert(block_addresses_.end(), addresses.begin(), addresses.end());
+        for (int row = 0; row < tokens; ++row) {
+            block_queries_.push_back({block_start, item.kv_len() + static_cast<std::size_t>(row)});
+        }
     }
 }
 

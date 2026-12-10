@@ -4,13 +4,17 @@
 
 namespace mtensor {
 
-struct CUDAMemoryStats {
-    std::size_t allocated_bytes = 0;  // 当前由用户 Tensor 持有的字节数
-    std::size_t cached_bytes = 0;     // 显存池中空闲待复用的字节数
+struct MemoryPoolStats {
+    std::size_t allocated_bytes = 0;  // 在用块的总容量
+    std::size_t cached_bytes = 0;     // 池中空闲待复用的字节数
     std::size_t allocations = 0;      // 累计分配请求次数
-    std::size_t cache_hits = 0;       // 命中缓存池免去 cudaMalloc 的次数
+    std::size_t cache_hits = 0;       // 从缓存取块、无需向后端重新分配的次数
 };
 
+void EmptyCPUCache();
+MemoryPoolStats GetCPUMemoryStats();
+
+using CUDAMemoryStats = MemoryPoolStats;
 void EmptyCUDACache();
 CUDAMemoryStats GetCUDAMemoryStats();
 

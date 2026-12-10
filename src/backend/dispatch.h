@@ -93,6 +93,7 @@ struct KernelTable {
     KernelSlot<UnaryKernel> silu;
     KernelSlot<SoftmaxKernel> softmax;
     KernelSlot<SoftmaxBackwardKernel> softmax_backward;
+    KernelSlot<BinaryKernel> greedy_sample;
     KernelSlot<BinaryKernel> matmul;
     KernelSlot<BinaryBackwardKernel> matmul_backward;
     KernelSlot<BinaryKernel> embedding;

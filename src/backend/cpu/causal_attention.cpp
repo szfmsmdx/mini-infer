@@ -157,13 +157,13 @@ void CausalAttentionGradCPU(const Tensor& q, const Tensor& k, const Tensor& v, i
 }
 
 void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-                             const ModelInput& input, std::size_t page_size, std::size_t layer_offset,
+                             const ModelInput& input, std::size_t block_size, std::size_t layer_offset,
                              Tensor& output) {
     const auto& batches = input.batches();
     const auto& cu_seqlens_q = input.cu_seqlens_q();
     const auto channels = static_cast<std::size_t>(q.size(1));
     const auto head_width = channels / heads;
-    const auto value_offset = page_size * channels;
+    const auto value_offset = block_size * channels;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_width));
     const auto* queries = static_cast<const float*>(q.data_ptr());
     const auto* keys = static_cast<const float*>(k.data_ptr());
@@ -175,7 +175,12 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
         const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1] - cu_seqlens_q[i]);
         max_kv_len = std::max(max_kv_len, batches[i].kv_len() + query_len);
     }
-    std::vector<float> scores(max_kv_len); // 只复用一行，不存整张注意力矩阵。
+    Tensor score_row({static_cast<int>(max_kv_len)}, Dtype::kFloat32, Device::kCPU);
+    auto* scores = static_cast<float*>(score_row.data_ptr()); // 只复用一行，不存整张注意力矩阵。
+    if (input.profile_block_size()) {
+        std::fill_n(result, output.numel(), 0.0f);
+        return;
+    }
 
     for (std::size_t i = 0; i < batches.size(); ++i) {
         const auto kv_len = batches[i].kv_len();
@@ -183,7 +188,7 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
         const auto start = static_cast<std::size_t>(cu_seqlens_q[i]);
         const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1]) - start;
         const auto key_at = [&](std::size_t pos) {
-            return block_addresses[pos / page_size] + layer_offset + (pos % page_size) * channels;
+            return block_addresses[pos / block_size] + layer_offset + (pos % block_size) * channels;
         };
 
         for (std::size_t row = 0; row < query_len; ++row) {

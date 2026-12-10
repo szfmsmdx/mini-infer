@@ -45,6 +45,36 @@ void CheckIndexThrows(const Tensor& tensor, int index) {
     Check(threw, "Invalid index must throw std::out_of_range");
 }
 
+void TestCPUMemoryPool() {
+    mtensor::EmptyCPUCache();
+    Tensor live({4}, Dtype::kInt32, Device::kCPU);
+    live.fill_(42);
+    const auto start = mtensor::GetCPUMemoryStats();
+    void* address = nullptr;
+    {
+        Tensor buffer({16}, Dtype::kInt32, Device::kCPU);
+        address = buffer.data_ptr();
+        const auto active = mtensor::GetCPUMemoryStats();
+        Check(active.allocated_bytes == start.allocated_bytes + buffer.nbytes() &&
+                  active.allocations == start.allocations + 1 && active.cache_hits == start.cache_hits,
+              "New CPU buffer must reserve a new block");
+    }
+    const auto released = mtensor::GetCPUMemoryStats();
+    Check(released.allocated_bytes == start.allocated_bytes && released.cached_bytes == 16 * sizeof(std::int32_t),
+          "Released CPU storage must be cached");
+    {
+        Tensor buffer({4, 4}, Dtype::kInt32, Device::kCPU);
+        const auto reused = mtensor::GetCPUMemoryStats();
+        Check(buffer.data_ptr() == address && reused.cache_hits == start.cache_hits + 1 && reused.cached_bytes == 0,
+              "Equal byte requests must reuse the CPU block regardless of shape");
+    }
+    mtensor::EmptyCPUCache();
+    const auto cleared = mtensor::GetCPUMemoryStats();
+    Check(cleared.cached_bytes == 0 && cleared.allocated_bytes == start.allocated_bytes,
+          "Clearing the CPU cache must not free live storage");
+    CheckValues<std::int32_t>(live, {42, 42, 42, 42});
+}
+
 void CheckCopyThrows(Tensor& target, const Tensor& source) {
     bool threw = false;
     try {
@@ -609,6 +639,7 @@ int main() {
                   stats.allocations == 0 && stats.cache_hits == 0,
               "CPU-only build must report an empty CUDA pool");
 #endif
+        TestCPUMemoryPool();
         TestEmptyTensor();
         TestConstruction();
         TestAllDtypeStorage();

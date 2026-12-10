@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -23,11 +24,13 @@
 #endif
 
 #include "mini_infer/core/autograd/autograd.h"
+#include "mini_infer/inference/engine.h"
 #include "mini_infer/io/checkpoint.h"
 #include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/tokenizer/bpe_tokenizer.h"
 #include "mini_infer/tokenizer/byte_tokenizer.h"
 #include "inference/block_manager.h"
+#include "inference/worker.h"
 
 namespace {
 
@@ -52,7 +55,7 @@ void CheckTensor(const Tensor& actual, const Tensor& expected, const char* messa
 }
 
 void CheckV1Parameters(const GPT& model, std::uint32_t seed) {
-    const auto config = ModelDimensions(model.config());
+    const auto config = GetCommonModelConfig(model.config());
     const auto parameters = static_cast<const Module&>(model).parameters();
     Check(parameters.size() == 8u * config.layers + 2u, "GPT v1 parameter count");
 
@@ -91,7 +94,7 @@ void CheckV1Parameters(const GPT& model, std::uint32_t seed) {
 
 void CheckModuleTraversal(const Model& model) {
     const auto& children = model.named_children();
-    Check(children.size() == static_cast<std::size_t>(ModelDimensions(model.config()).layers) + 2,
+    Check(children.size() == static_cast<std::size_t>(GetCommonModelConfig(model.config()).layers) + 2,
           "GPT must enumerate only its direct children");
     Check(children.front().first == "token_embedding" && children[1].first == "decoder_0" &&
               children.back().first == "final_norm",
@@ -106,7 +109,7 @@ void CheckModuleTraversal(const Model& model) {
     Check(q_params.size() == 1, "Linear without bias has only one parameter");
 
     const auto parameters = model.parameters();
-    Check(parameters.size() == 8u * ModelDimensions(model.config()).layers + 2u, "GPT recursive parameter count");
+    Check(parameters.size() == 8u * GetCommonModelConfig(model.config()).layers + 2u, "GPT recursive parameter count");
     Check(parameters[2].data_ptr() == q_params.front().data_ptr(),
           "Recursive traversal must return the original child weight");
 
@@ -177,7 +180,7 @@ void CheckSaveRollback(const fs::path& directory, const GPT& model, const BPETok
 void CheckOldDirectories(const fs::path& directory, const GPT& model, const BPETokenizer& tokenizer) {
     using Json = nlohmann::json;
     fs::create_directory(directory);
-    const auto config = ModelDimensions(model.config());
+    const auto config = GetCommonModelConfig(model.config());
     Json fields = {{"model_type", GPTConfig::kModelType}, {"vocab_size", config.vocab_size}, {"context_length", config.context_length}, {"channels", config.channels}, {"heads", config.heads}, {"layers", config.layers}};
     Json index = Json::array();
     const std::string weights_name = "weights-1.bin";
@@ -235,9 +238,67 @@ void CheckOldDirectories(const fs::path& directory, const GPT& model, const BPET
     verify();
 }
 
+void CheckOfflineBatch(const fs::path& config_path) {
+    const std::vector<std::int32_t> a{2, 3};
+    const std::vector<std::int32_t> b{7, 11, 13, 17, 19};
+    const auto run_single = [&](const std::vector<std::int32_t>& prompt, int expected_steps) {
+        auto engine = StartEngine(config_path);
+        const auto id = engine.submit(prompt, 3);
+        std::vector<std::int32_t> tokens;
+        for (int i = 0; i < expected_steps; ++i) {
+            const auto step = engine.step();
+            Check(step.size() == 1 && step[0].req_id == id, "single-request Engine token ownership");
+            tokens.push_back(step[0].token_id);
+        }
+        Check(!engine.has_unfinished_requests(), "single request stopped at the wrong length");
+        return tokens;
+    };
+    const auto expected_a = run_single(a, 3);
+    const auto expected_b = run_single(b, 1); // 上下文为 6，B 的 prompt 已占 5 个位置。
+
+    auto engine = StartEngine(config_path);
+    const auto a_id = engine.submit(a, 3);
+    const auto first = engine.step();
+    Check(first.size() == 1 && first[0].req_id == a_id && first[0].token_id == expected_a[0], "first A token");
+    const auto b_id = engine.submit(b, 3);
+    const auto mixed = engine.step(); // A decode 与 B prefill 在同一轮执行。
+    Check(a_id != b_id && mixed.size() == 2, "both requests must run in the mixed step");
+    Check(mixed[0].req_id == a_id && mixed[0].token_id == expected_a[1], "mixed decode differs from single A");
+    Check(mixed[1].req_id == b_id && mixed[1].token_id == expected_b[0], "mixed prefill differs from single B");
+    const auto last = engine.step();
+    Check(last.size() == 1 && last[0].req_id == a_id && last[0].token_id == expected_a[2], "only A should remain");
+    Check(!engine.has_unfinished_requests() && engine.step().empty(), "completed Engine must be idle");
+
+    engine.submit({2}, 0);
+    engine.submit({3}, 0);
+    const auto waiting_id = engine.submit(a, 1);
+    Check(engine.step().empty() && engine.has_unfinished_requests(), "a tokenless step can leave waiting work");
+    const auto resumed = engine.step();
+    Check(resumed.size() == 1 && resumed[0].req_id == waiting_id && resumed[0].token_id == expected_a[0] &&
+              !engine.has_unfinished_requests(),
+          "waiting request must finish after the tokenless batch");
+
+    for (const auto& prompt : std::vector<std::vector<std::int32_t>>{{}, {-1}, {258}, std::vector<std::int32_t>(7, 0)}) {
+        bool rejected = false;
+        try {
+            engine.submit(prompt, 1);
+        } catch (const std::logic_error&) {
+            rejected = true;
+        }
+        Check(rejected && !engine.has_unfinished_requests(), "invalid prompt must be rejected before it enters the queue");
+    }
+}
+
 void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPETokenizer& tokenizer) {
     SaveCheckpoint(directory, model, tokenizer);
     SaveCheckpoint(directory, model, tokenizer);
+    // 配置与 checkpoint 不在同一目录，model_dir 应相对配置而非进程工作目录解析。
+    const auto config_path = directory.parent_path() / "serve.yaml";
+    std::ofstream(config_path) << "model_spec:\n  base_model:\n    model_dir: " << directory.filename().string()
+                               << "\nsetting:\n  device: " << (kLoadDevice == Device::kCUDA ? "cuda" : "cpu")
+                               << "\n  scheduler: {max_batch_size: 2}\n  generation: {max_new_token: 1}"
+                               << "\n  block_manager: {block_size: 4, kv_cache_budget_bytes: 4096}\n";
+    CheckOfflineBatch(config_path);
     const auto manifest_path = directory / "config/manifest.json";
     auto manifest = nlohmann::json::parse(std::ifstream(manifest_path));
     const auto id = std::to_string(manifest.at("generation").get<std::uint64_t>());
@@ -357,7 +418,7 @@ void WriteLegacyFixture(const fs::path& path, const GPT& model, const BPETokeniz
     std::ofstream out(path, std::ios::binary);
     out.exceptions(std::ios::badbit | std::ios::failbit);
     out.write("MIGPT02\n", 8);
-    const auto config = ModelDimensions(model.config());
+    const auto config = GetCommonModelConfig(model.config());
     const std::array<std::int32_t, 5> dims{config.vocab_size, config.context_length, config.channels,
                                            config.heads, config.layers};
     out.write(reinterpret_cast<const char*>(dims.data()), dims.size() * sizeof(dims[0]));
@@ -371,6 +432,53 @@ void WriteLegacyFixture(const fs::path& path, const GPT& model, const BPETokeniz
     out.close();
 }
 
+void CheckWorkerExecute(Worker& worker, CausalLM& reference) {
+    const auto& config = worker.model_config();
+    constexpr std::size_t block_size = 4;
+    const auto block_bytes = 2 * block_size * config.layers * config.channels * dtype_size(Dtype::kFloat32);
+    BlockManager blocks(3 * block_bytes, block_size, config.layers, config.channels, Dtype::kFloat32, kLoadDevice);
+    const std::int32_t a_ids[] = {2, 3, 5};
+    const std::int32_t b_ids[] = {7, 11, 13, 17, 19};
+    const ModelInputItem a(Tensor(a_ids, {3}, Dtype::kInt32, kLoadDevice), 0,
+                           blocks.block_addresses(blocks.allocate_block(1).value(), 0), false, 42, false);
+    const ModelInputItem b(Tensor(b_ids, {5}, Dtype::kInt32, kLoadDevice), 0,
+                           blocks.block_addresses(blocks.allocate_block(2).value(), 0), false, 17, true);
+
+    const auto batch = worker.execute(ModelInput({a, b}));
+    Check(batch.batches.size() == 2 && batch.batches[0].req_id == 42 && batch.batches[1].req_id == 17,
+          "Worker must preserve request IDs and input order");
+    Check(!batch.batches[0].sample_token && batch.batches[1].sample_token.has_value(),
+          "only the second request asked for a token");
+
+    const auto check_last_row = [&](const ModelInputItem& input, const ModelOutputItem& output) {
+        const Tensor single = reference.forward(ModelInput({input}));
+        const Tensor expected = single[single.size(0) - 1].to(Device::kCPU);
+        Check(output.logits.device() == kLoadDevice && output.logits.dtype() == Dtype::kFloat32 &&
+                  output.logits.shape() == expected.shape(),
+              "Worker must return one vocabulary row on its device");
+        const Tensor actual = output.logits.to(Device::kCPU);
+        const auto* scores = static_cast<const float*>(expected.data_ptr());
+        const auto* values = static_cast<const float*>(actual.data_ptr());
+        for (std::size_t i = 0; i < expected.numel(); ++i) {
+            Check(std::abs(values[i] - scores[i]) <= 1e-5f + 1e-4f * std::abs(scores[i]),
+                  "batched Worker logits differ from the last row of the single-request forward");
+        }
+        if (input.need_sample()) {
+            const auto* best = std::max_element(scores, scores + expected.numel());
+            Check(output.sample_token.value() == best - scores, "Worker returned the wrong greedy token");
+        }
+    };
+    check_last_row(a, batch.batches[0]);
+    check_last_row(b, batch.batches[1]);
+
+    const auto no_sample = worker.execute(ModelInput({a}));
+    Check(no_sample.batches.size() == 1 && no_sample.batches[0].req_id == 42 && !no_sample.batches[0].sample_token,
+          "a batch without sampling must still return its request");
+    Check(no_sample.batches[0].logits.data_ptr() == batch.batches[0].logits.data_ptr(),
+          "successive Worker calls must reuse logits slot zero");
+    check_last_row(a, no_sample.batches[0]);
+}
+
 void TestCheckpoint(const fs::path& path) {
     const GPTConfig config{258, 6, 8, 2, 2};
     constexpr std::uint32_t seed = 7;
@@ -382,9 +490,16 @@ void TestCheckpoint(const fs::path& path) {
     final_scale.fill_(0.5f);
     const BPETokenizer tokenizer("dca\n", 258);
     WriteLegacyFixture(path, model, tokenizer);
+    Worker worker(path, 2, kLoadDevice);
+    Check(worker.model_config().vocab_size == config.vocab_size, "Worker uses the checkpoint vocabulary");
+    // 块池尚未建立，试跑两条达到模型上下文上限的序列。
+    const auto peak = worker.profile_run(config.context_length + 1, 4);
+    Check(peak >= 2u * config.context_length * config.vocab_size * sizeof(float),
+          "Worker prefill profile includes the logits allocation");
     auto restored = LoadCheckpoint(path, kLoadDevice);
+    CheckWorkerExecute(worker, dynamic_cast<CausalLM&>(*restored.model));
     CheckModuleTraversal(*restored.model);
-    const auto loaded = ModelDimensions(restored.model->config());
+    const auto loaded = GetCommonModelConfig(restored.model->config());
     Check(loaded.vocab_size == config.vocab_size &&
               loaded.context_length == config.context_length &&
               loaded.channels == config.channels && loaded.heads == config.heads &&
@@ -406,10 +521,10 @@ void TestCheckpoint(const fs::path& path) {
           "Checkpoint token IDs");
     const Tensor prompt(ids.data(), {static_cast<int>(ids.size())}, Dtype::kInt32);
     const auto prefill = [&](CausalLM& lm, Device device) {
-        constexpr std::size_t page_size = 4;
-        const auto page_count = (prompt.numel() - 1) / page_size + 1;
-        const auto page_bytes = 2 * page_size * config.layers * config.channels * dtype_size(Dtype::kFloat32);
-        BlockManager blocks(page_count * page_bytes, page_size, config.layers, config.channels, Dtype::kFloat32, device);
+        constexpr std::size_t block_size = 4;
+        const auto page_count = (prompt.numel() - 1) / block_size + 1;
+        const auto page_bytes = 2 * block_size * config.layers * config.channels * dtype_size(Dtype::kFloat32);
+        BlockManager blocks(page_count * page_bytes, block_size, config.layers, config.channels, Dtype::kFloat32, device);
         const auto pages = blocks.allocate_block(page_count);
         Check(pages.has_value(), "allocate checkpoint prefill pages");
         return lm.forward(ModelInput({{prompt.to(device), 0, blocks.block_addresses(*pages, 0), false}}));
@@ -474,6 +589,7 @@ int main() {
         fs::remove_all(directory / "old-directories", error);
         fs::remove_all(directory / "named", error);
         fs::remove(directory / "model.bin", error);
+        fs::remove(directory / "serve.yaml", error);
         fs::remove(directory, error);
     }
     return result;
