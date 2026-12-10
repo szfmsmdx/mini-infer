@@ -12,8 +12,9 @@
 #include "inference/block_manager.h"
 #include "inference/scheduler.h"
 #include "mini_infer/core/autograd/autograd.h"
-#include "mini_infer/config/inference_config.h"
-#include "mini_infer/io/checkpoint.h"
+#include "mini_infer/config/inference_config/inference_config.h"
+#include "mini_infer/nn/models/model.h"
+#include "mini_infer/tokenizer/tokenizer.h"
 
 inline constexpr std::size_t kGPTBlockSize = 16;
 

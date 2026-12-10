@@ -19,7 +19,6 @@
 #include "gpt_cli.h"
 #include "gpt_generate.h"
 #include "mini_infer/core/autograd/autograd.h"
-#include "mini_infer/io/checkpoint.h"
 #include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/ops/loss_fn.h"
 #include "mini_infer/optim/adam.h"
@@ -180,8 +179,9 @@ int main(int argc, char** argv) {
                 EvaluateAndLog(training_log, model, tokens, train_end, config.context_length, device, step);
             }
         }
-        SaveCheckpoint(model_dir, model, tokenizer);
-        const std::string saved = "saved checkpoint " + model_dir.string();
+        model.save(model_dir);
+        tokenizer.save(model_dir);
+        const std::string saved = "saved model " + model_dir.string();
         training_log << "[INFO] " << saved << std::endl;
         std::cout << saved << '\n';
         const std::string prompt = corpus.substr(0, 10);

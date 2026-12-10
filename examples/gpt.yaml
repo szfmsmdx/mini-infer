@@ -2,12 +2,12 @@ model_spec:
   base_model:
     # 相对路径由启动调用方按本文件所在目录解析。
     model_dir: "../build/gpt-bpe-run/gpt_final"
-    vocab_size: 2048  # 必须与 checkpoint 的实际词表大小一致。
+    vocab_size: 2048  # 必须与 模型的实际词表大小一致。
     context_length: 32
     channels: 48
     heads: 4
     layers: 2
-    # 不指定时使用 checkpoint 内的 tokenizer。
+    # 不指定时使用 模型目录内的 tokenizer。
     # tokenizer_dir: "../models/gpt-tokenizer"
 
 setting:

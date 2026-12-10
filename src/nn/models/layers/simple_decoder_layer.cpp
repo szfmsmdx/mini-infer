@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -9,7 +10,7 @@
 #include "mini_infer/ops/attention.h"
 #include "mini_infer/ops/position_embedding.h"
 #include "mini_infer/core/tensor/tensor.h"
-#include "config/decoder_shape.h"
+#include "ops/common/attention_shape.h"
 
 namespace mtensor {
 
@@ -17,10 +18,13 @@ SimpleDecoderLayer::SimpleDecoderLayer(int channels, int heads, float norm_eps, 
                                        Device device,
                                        const WeightInitializer& initializer,
                                        const WeightInitializer& residual_initializer)
-    : Module("SimpleDecoderLayer"),
-      heads_(CheckedDecoderHeads(channels, heads,
-                                 "SimpleDecoderLayer expects positive dimensions and an even head width")),
-      kv_cache_slot_(kv_cache_slot) {
+    : Module("SimpleDecoderLayer"), heads_(heads), kv_cache_slot_(kv_cache_slot) {
+    if (HeadWidth(channels, heads) % 2 != 0) {
+        throw std::invalid_argument("SimpleDecoderLayer requires an even RoPE head width");
+    }
+    if (channels > std::numeric_limits<int>::max() / 4) {
+        throw std::invalid_argument("SimpleDecoderLayer MLP width exceeds the Tensor dimension range");
+    }
     attention_norm_ = register_module("attention_norm", std::make_shared<RMSNorm>(channels, norm_eps, device));
     q_ = register_module("q", std::make_shared<Linear>(channels, channels, false, device, initializer));
     k_ = register_module("k", std::make_shared<Linear>(channels, channels, false, device, initializer));

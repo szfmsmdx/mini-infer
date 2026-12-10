@@ -31,14 +31,14 @@ Engine StartEngine(const std::filesystem::path& config_path) {
     const auto root = ReadYamlConfig(config_path);
     const auto config = InferenceConfig::load_from_yaml(GetNode(root, "setting"));
     const auto base_model = GetNode(GetNode(root, "model_spec"), "base_model");
-    const auto checkpoint_path = ReadPath(base_model, "model_dir", config_path);
-    return Engine(checkpoint_path, config);
+    const auto model_path = ReadPath(base_model, "model_dir", config_path);
+    return Engine(model_path, config);
 }
 
-Engine::Engine(const std::filesystem::path& checkpoint_path, const InferenceConfig& config)
+Engine::Engine(const std::filesystem::path& model_path, const InferenceConfig& config)
     : config_(config) {
     config_.validate();
-    worker_ = std::make_unique<Worker>(checkpoint_path, static_cast<int>(config_.max_batch_size), config_.device);
+    worker_ = std::make_unique<Worker>(model_path, static_cast<int>(config_.max_batch_size), config_.device);
     const auto& model_config = worker_->model_config();
     config_.max_seq_len = std::min(config_.max_seq_len, static_cast<std::size_t>(model_config.context_length));
     blocks_ = std::make_unique<BlockManager>(config_.kv_cache_budget_bytes, config_.block_size, model_config.layers,

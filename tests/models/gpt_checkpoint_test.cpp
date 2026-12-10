@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -9,6 +8,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <random>
 #include <set>
 #include <sstream>
@@ -18,14 +18,14 @@
 #include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
-#include <picosha2.h>
 #ifdef GPT_CHECKPOINT_TEST_CUDA
 #include <cuda_runtime.h>
 #endif
 
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/inference/engine.h"
-#include "mini_infer/io/checkpoint.h"
+#include "mini_infer/io/model_loader.h"
+#include "mini_infer/io/tokenizer_loader.h"
 #include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/tokenizer/bpe_tokenizer.h"
 #include "mini_infer/tokenizer/byte_tokenizer.h"
@@ -54,12 +54,12 @@ void CheckTensor(const Tensor& actual, const Tensor& expected, const char* messa
     Check(std::memcmp(actual.data_ptr(), expected.data_ptr(), expected.nbytes()) == 0, message);
 }
 
-void CheckV1Parameters(const GPT& model, std::uint32_t seed) {
+void CheckInitialParameters(const GPT& model, std::uint32_t seed) {
     const auto config = GetCommonModelConfig(model.config());
     const auto parameters = static_cast<const Module&>(model).parameters();
-    Check(parameters.size() == 8u * config.layers + 2u, "GPT v1 parameter count");
+    Check(parameters.size() == 8u * config.layers + 2u, "GPT parameter count");
 
-    // 按旧格式逐个核对。Q/K/V 形状相同，必须用不同的值验证顺序。
+    // 核对相同 seed 下各参数的初始值，尤其是形状相同的 Q/K/V。
     std::mt19937 rng(seed);
     std::size_t next = 0;
     const auto check = [&](const std::vector<int>& shape, float stddev, const char* message) {
@@ -78,18 +78,18 @@ void CheckV1Parameters(const GPT& model, std::uint32_t seed) {
     constexpr float regular = 0.02f;
     const float residual = regular / std::sqrt(2.0f * config.layers);
     const int c = config.channels;
-    check({config.vocab_size, c}, regular, "GPT v1 token embedding");
+    check({config.vocab_size, c}, regular, "GPT token embedding");
     for (int i = 0; i < config.layers; ++i) {
-        check({c}, 0.0f, "GPT v1 attention norm");
-        check({c, c}, regular, "GPT v1 Q weights");
-        check({c, c}, regular, "GPT v1 K weights");
-        check({c, c}, regular, "GPT v1 V weights");
-        check({c, c}, residual, "GPT v1 attention projection");
-        check({c}, 0.0f, "GPT v1 MLP norm");
-        check({4 * c, c}, regular, "GPT v1 MLP expand");
-        check({c, 4 * c}, residual, "GPT v1 MLP contract");
+        check({c}, 0.0f, "GPT attention norm");
+        check({c, c}, regular, "GPT Q weights");
+        check({c, c}, regular, "GPT K weights");
+        check({c, c}, regular, "GPT V weights");
+        check({c, c}, residual, "GPT attention projection");
+        check({c}, 0.0f, "GPT MLP norm");
+        check({4 * c, c}, regular, "GPT MLP expand");
+        check({c, 4 * c}, residual, "GPT MLP contract");
     }
-    check({c}, 0.0f, "GPT v1 final norm");
+    check({c}, 0.0f, "GPT final norm");
 }
 
 void CheckModuleTraversal(const Model& model) {
@@ -137,105 +137,25 @@ void ExpectError(const std::string& expected, const std::function<void()>& actio
     throw std::runtime_error("Expected rejection: " + expected);
 }
 
-// 模拟 tokenizer 声明了一个未写出的文件。此时保存端已将新权重移入 model/。
-class IncompleteTokenizer final : public Tokenizer {
-public:
-    explicit IncompleteTokenizer(const Tokenizer& source, fs::path extra_file = {})
-        : source_(source), extra_file_(std::move(extra_file)) {}
-    int vocab_size() const override { return source_.vocab_size(); }
-    std::vector<TokenId> encode(std::string_view text) const override { return source_.encode(text); }
-    std::string decode(const std::vector<TokenId>& ids) const override { return source_.decode(ids); }
-
-    std::vector<fs::path> save(const fs::path& dir, std::string_view suffix) const override {
-        auto files = source_.save(dir, suffix);
-        files.push_back(extra_file_.empty() ? fs::path("missing" + std::string(suffix) + ".json") : extra_file_);
-        return files;
-    }
-
-private:
-    const Tokenizer& source_;
-    fs::path extra_file_;
-};
-
-void CheckSaveRollback(const fs::path& directory, const GPT& model, const BPETokenizer& tokenizer) {
-    const auto paths = [&] {
-        std::set<fs::path> result;
-        for (const auto& entry : fs::recursive_directory_iterator(directory)) result.insert(entry.path());
-        return result;
+void CheckConfigDispatch(const fs::path& path) {
+    nlohmann::json fields{
+        {"model_type", "llama"}, {"vocab_size", 49152}, {"hidden_size", 960}, {"intermediate_size", 2560},
+        {"max_position_embeddings", 8192}, {"num_hidden_layers", 32}, {"num_attention_heads", 15},
+        {"num_key_value_heads", 5}, {"rope_theta", 100000.0}, {"rms_norm_eps", 1e-5}, {"tie_word_embeddings", true}
     };
-    const auto before = paths();
-    ExpectError("Expected a tokenizer filename with the checkpoint suffix",
-                [&] { SaveCheckpoint(directory, model, IncompleteTokenizer(tokenizer, "vocab.json")); });
-    ExpectError("Cannot read checkpoint data", [&] { SaveCheckpoint(directory, model, IncompleteTokenizer(tokenizer)); });
-    Check(before == paths(), "Failed save left staged files or changed the published generation");
-    auto restored = LoadCheckpoint(directory, kLoadDevice);
-    const auto loaded = restored.model->parameters();
-    const auto expected = model.parameters();
-    Check(loaded.size() == expected.size(), "Rollback parameter count");
-    for (std::size_t i = 0; i < loaded.size(); ++i) {
-        CheckTensor(loaded[i].to(Device::kCPU), expected[i], "Rollback changed published weights");
-    }
-}
-
-void CheckOldDirectories(const fs::path& directory, const GPT& model, const BPETokenizer& tokenizer) {
-    using Json = nlohmann::json;
-    fs::create_directory(directory);
-    const auto config = GetCommonModelConfig(model.config());
-    Json fields = {{"model_type", GPTConfig::kModelType}, {"vocab_size", config.vocab_size}, {"context_length", config.context_length}, {"channels", config.channels}, {"heads", config.heads}, {"layers", config.layers}};
-    Json index = Json::array();
-    const std::string weights_name = "weights-1.bin";
-    std::ofstream weights(directory / weights_name, std::ios::binary);
-    weights.exceptions(std::ios::badbit | std::ios::failbit);
-    for (const auto& [name, parameter] : model.named_parameters()) {
-        index.push_back({{"name", name}, {"shape", parameter.shape().to_vector()}, {"dtype", "float32"}});
-        weights.write(static_cast<const char*>(parameter.data_ptr()), parameter.nbytes());
-    }
-    weights.close();
-
-    // v1 将参数表、BPE 合并规则内嵌在根目录的 config.json 中。
-    fields["checkpoint"] = {{"version", 1}, {"generation", 1}, {"parameters", index}, {"bpe_merges", tokenizer.merges()}};
-    std::ofstream(directory / "config.json") << fields;
-    const auto verify = [&] {
-        auto restored = LoadCheckpoint(directory, kLoadDevice);
-        const auto ids = tokenizer.encode("dca");
-        Check(restored.tokenizer->encode("dca") == ids, "Legacy directory lost BPE rules");
-        const auto expected = model.named_parameters();
-        const auto loaded = restored.model->named_parameters();
-        Check(loaded.size() == expected.size(), "Legacy directory parameter count");
-        for (std::size_t i = 0; i < expected.size(); ++i) {
-            Check(loaded[i].first == expected[i].first, "Legacy directory parameter name");
-            CheckTensor(loaded[i].second.to(Device::kCPU), expected[i].second, "Legacy directory parameter data");
-        }
-    };
-    verify();
-    SaveCheckpoint(directory, model, tokenizer);
-    Check(!fs::exists(directory / "config.json") && !fs::exists(directory / weights_name), "Obsolete v1 files remain");
-
-    // 将参数表移到单独的索引，构造 v2 快照；重新保存时应清理这个旧索引。
-    const auto manifest_path = directory / "config/manifest.json";
-    auto manifest = Json::parse(std::ifstream(manifest_path));
-    const auto id = std::to_string(manifest.at("generation").get<std::uint64_t>());
-    const auto config_name = "config/model-" + id + ".json";
-    const auto index_name = "model/index-" + id + ".json";
-    fields.erase("checkpoint");
-    const auto write_part = [&](const std::string& name, const Json& json) {
-        const auto bytes = json.dump();
-        std::ofstream(directory / name, std::ios::binary) << bytes;
-        manifest["sha256"][name] = picosha2::hash256_hex_string(bytes);
-    };
-    const auto original_heads = fields.at("heads");
-    fields["heads"] = 1.5;
-    std::ofstream(directory / config_name) << fields;
-    ExpectError("Invalid model dimension: heads", [&] { (void)LoadModelConfig(directory / config_name); });
-    fields["heads"] = original_heads;
-    write_part(config_name, fields);
-    write_part(index_name, index);
-    manifest["version"] = 2;
-    std::ofstream(manifest_path) << manifest;
-    verify();
-    SaveCheckpoint(directory, model, tokenizer);
-    Check(!fs::exists(directory / index_name), "Obsolete v2 index remains");
-    verify();
+    std::ofstream(path) << fields;
+    const auto config = LoadModelConfig(path);
+    const auto& llama = std::get<LlamaConfig>(config);
+    Check(llama.channels == 960 && llama.context_length == 8192 && llama.layers == 32 && llama.heads == 15 &&
+              llama.num_key_value_heads == 5 && llama.intermediate_size == 2560 && llama.vocab_size == 49152 &&
+              llama.rope_theta == 100000.0f && llama.rms_norm_eps == 1e-5f && llama.tie_word_embeddings,
+          "Llama fields must come from the HF config");
+    SaveModelConfig(path, config);
+    Check(std::get<LlamaConfig>(LoadModelConfig(path)).num_key_value_heads == 5, "Llama config round trip");
+    fields["model_type"] = "unknown";
+    std::ofstream(path) << fields;
+    ExpectError("Unsupported model: unknown", [&] { (void)LoadModelConfig(path); });
+    ExpectError("Unsupported model: unknown", [&] { (void)LoadModel(path, Device::kCPU); });
 }
 
 void CheckOfflineBatch(const fs::path& config_path) {
@@ -290,8 +210,10 @@ void CheckOfflineBatch(const fs::path& config_path) {
 }
 
 void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPETokenizer& tokenizer) {
-    SaveCheckpoint(directory, model, tokenizer);
-    SaveCheckpoint(directory, model, tokenizer);
+    model.save(directory);
+    Check(!fs::exists(directory / "tokenizer_config.json"), "Saving a model must not create a tokenizer");
+    tokenizer.save(directory);
+    model.save(directory);
     // 配置与 checkpoint 不在同一目录，model_dir 应相对配置而非进程工作目录解析。
     const auto config_path = directory.parent_path() / "serve.yaml";
     std::ofstream(config_path) << "model_spec:\n  base_model:\n    model_dir: " << directory.filename().string()
@@ -299,137 +221,109 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
                                << "\n  scheduler: {max_batch_size: 2}\n  generation: {max_new_token: 1}"
                                << "\n  block_manager: {block_size: 4, kv_cache_budget_bytes: 4096}\n";
     CheckOfflineBatch(config_path);
-    const auto manifest_path = directory / "config/manifest.json";
-    auto manifest = nlohmann::json::parse(std::ifstream(manifest_path));
-    const auto id = std::to_string(manifest.at("generation").get<std::uint64_t>());
-    const auto config_name = "config/model-" + id + ".json";
-    const auto config = LoadModelConfig(directory / config_name);
-    Check(std::holds_alternative<GPTConfig>(config), "Checkpoint architecture");
+    std::set<fs::path> files;
+    for (const auto& entry : fs::directory_iterator(directory)) files.insert(entry.path().filename());
+    Check(files == std::set<fs::path>{"config.json", "model.safetensors", "tokenizer_config.json"}, "Model directory layout");
+    const auto config_path_json = directory / "config.json";
+    const auto config = LoadModelConfig(config_path_json);
+    Check(std::holds_alternative<GPTConfig>(config), "Saved architecture");
+    // 配置文件不可替换时，已经替换的权重应恢复为原模型的权重。
+    const auto previous_config = directory / "saved-config.json";
+    fs::rename(config_path_json, previous_config);
+    fs::create_directory(config_path_json);
+    const GPT replacement(std::get<GPTConfig>(config), Device::kCPU, 42);
+    ExpectError("Not a model file: " + config_path_json.string(), [&] { replacement.save(directory); });
+    fs::remove(config_path_json);
+    fs::rename(previous_config, config_path_json);
+    Check(!fs::exists(directory / ".saving"), "Failed export left staging files");
 
-    auto restored = LoadCheckpoint(config, directory, kLoadDevice);
+    const auto restored = LoadModel(config_path_json, kLoadDevice);
+    const auto restored_tokenizer = LoadTokenizer(directory);
     const auto weights = model.named_parameters();
-    const auto loaded = restored.model->named_parameters();
-    Check(restored.tokenizer->encode("dca") == tokenizer.encode("dca"), "Named checkpoint BPE rules");
+    const auto loaded = restored->named_parameters();
+    Check(restored_tokenizer->encode("dca") == tokenizer.encode("dca"), "Named checkpoint BPE rules");
     Check(weights.size() == loaded.size(), "Named checkpoint parameter count");
     for (std::size_t i = 0; i < weights.size(); ++i) {
         Check(loaded[i].first == weights[i].first, "Named checkpoint parameter name");
         CheckTensor(loaded[i].second.to(Device::kCPU), weights[i].second, "Named checkpoint parameter");
     }
 
-    auto wrong_heads = std::get<GPTConfig>(config);
-    wrong_heads.heads = 1;
-    ExpectError("Checkpoint config differs from the requested config",
-                [&] { (void)LoadCheckpoint(wrong_heads, directory, kLoadDevice); });
-    CheckSaveRollback(directory, model, tokenizer);
+    const auto tokenizer_file = directory / "tokenizer_config.json";
+    fs::rename(tokenizer_file, directory / "unused.json");
+    Check(LoadModel(directory, kLoadDevice)->parameters().size() == weights.size(), "Model depends on tokenizer");
+    fs::rename(directory / "unused.json", tokenizer_file);
 
-    const ByteTokenizer wrong_vocab("abcd");
-    bool rejected = false;
-    try {
-        SaveCheckpoint(directory, model, wrong_vocab);
-    } catch (const std::invalid_argument&) {
-        rejected = true;
-    }
-    Check(rejected, "Accepted a tokenizer with the wrong vocabulary size");
+    const auto weight_file = directory / "model.safetensors";
+    fs::rename(weight_file, directory / "unused.bin");
+    Check(LoadTokenizer(directory)->encode("dca") == tokenizer.encode("dca"), "Tokenizer depends on weights");
+    fs::rename(directory / "unused.bin", weight_file);
 
-    // 逐个改一个字节，长度不变；加载器应在解析该文件之前指出摘要不符。
-    const auto& hashes = manifest.at("sha256");
-    Check(hashes.size() == 4, "Expected checksums for all checkpoint files");
-    for (auto it = hashes.begin(); it != hashes.end(); ++it) {
-        const auto path = directory / it.key();
-        std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
-        file.exceptions(std::ios::badbit | std::ios::failbit);
-        char original;
-        file.get(original);
-        file.seekp(0);
-        file.put(static_cast<char>(original ^ 1));
-        file.flush();
-        bool mismatch = false;
-        try {
-            (void)LoadCheckpoint(directory, kLoadDevice);
-        } catch (const std::runtime_error& e) {
-            mismatch = std::string(e.what()) == "SHA-256 mismatch: " + it.key();
-        }
-        Check(mismatch, "Modified file passed checkpoint integrity check");
-        file.seekp(0);
-        file.put(original);
-    }
+    const auto fields = nlohmann::json::parse(std::ifstream(config_path_json));
+    Check(!fields.contains("parameters"), "Model config must not contain a private weight index");
+    auto invalid_fields = fields;
+    invalid_fields["heads"] = 1.5;
+    const auto invalid_config = directory / "invalid-model.json";
+    std::ofstream(invalid_config) << invalid_fields;
+    ExpectError("Invalid model dimension: heads", [&] { (void)LoadModelConfig(invalid_config); });
 
-    auto fields = nlohmann::json::parse(std::ifstream(directory / config_name));
-    auto& first = fields.at("parameters").at(0);
-    const auto first_name = first.at("name").get<std::string>();
-    // 同步摘要，确保测试触发的是参数校验，而非文件完整性校验。
+    // 独立读取 safetensors 文件头；修改映射而不移动数据，验证按名称和偏移加载。
+    std::ifstream in(weight_file, std::ios::binary);
+    std::uint64_t header_size = 0;
+    in.read(reinterpret_cast<char*>(&header_size), sizeof(header_size));
+    Check(header_size > 0 && header_size <= fs::file_size(weight_file) - 8, "Invalid safetensors header length");
+    std::string header(header_size, 'X');
+    in.read(header.data(), header.size());
+    const std::string payload{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    in.close();
+    auto index = nlohmann::json::parse(header);
+    const auto rewrite = [&] {
+        auto json = index.dump();
+        json.resize((json.size() + 7) / 8 * 8, ' ');
+        const std::uint64_t size = json.size();
+        std::ofstream out(weight_file, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&size), sizeof(size));
+        out << json << payload;
+    };
+    const std::string q = "decoder_0.q.weight", k = "decoder_0.k.weight";
+    const auto original = index.at(q);
+    const auto existing = restored->parameters();
+    const auto embedding_version = existing.front().version();
     for (const auto* key : {"shape", "dtype"}) {
-        const auto old = first.at(key);
-        if (std::string(key) == "shape")
-            first[key] = {1};
-        else
-            first[key] = "float16";
-        const auto changed = fields.dump();
-        std::ofstream(directory / config_name, std::ios::binary) << changed;
-        manifest["sha256"][config_name] = picosha2::hash256_hex_string(changed);
-        std::ofstream(manifest_path) << manifest;
-        ExpectError("Checkpoint shape or dtype mismatch: " + first_name,
-                    [&] { (void)LoadCheckpoint(directory, kLoadDevice); });
-        first[key] = old;
+        if (std::string(key) == "shape") index[q][key] = {1};
+        else index[q][key] = "F16";
+        rewrite();
+        ExpectError("Weight shape or dtype mismatch: " + q, [&] { restored->load_weights(weight_file); });
+        Check(existing.front().version() == embedding_version, "Invalid weights modified the existing embedding");
+        index[q] = original;
     }
-    // 交换 Q/K 的索引后同步更新摘要，独立验证权重仍按参数名装载。
-    for (auto& entry : fields.at("parameters")) {
-        auto& name = entry.at("name");
-        if (name == "decoder_0.q.weight")
-            name = "decoder_0.k.weight";
-        else if (name == "decoder_0.k.weight")
-            name = "decoder_0.q.weight";
-    }
-    const auto bytes = fields.dump();
-    std::ofstream(directory / config_name, std::ios::binary) << bytes;
-    manifest["sha256"][config_name] = picosha2::hash256_hex_string(bytes);
-    std::ofstream(manifest_path) << manifest;
-    auto swapped = LoadCheckpoint(directory, kLoadDevice);
-    const auto after = swapped.model->parameters();
-    CheckTensor(after[2].to(Device::kCPU), model.parameters()[3], "Q must follow its checkpoint name");
-    CheckTensor(after[3].to(Device::kCPU), model.parameters()[2], "K must follow its checkpoint name");
+    std::swap(index[q], index[k]);
+    rewrite();
+    restored->load_weights(weight_file);
+    CheckTensor(existing[2].to(Device::kCPU), model.parameters()[3], "Existing Q must follow its weight name");
+    CheckTensor(existing[3].to(Device::kCPU), model.parameters()[2], "Existing K must follow its weight name");
 
-    // 字节词表只有一个文件；覆盖同目录的 BPE checkpoint 后不应遗留合并规则。
     const std::string corpus("a\0\xff", 3);
     const ByteTokenizer byte_tokenizer(corpus);
     GPT byte_model(GPTConfig{byte_tokenizer.vocab_size(), 6, 8, 2, 1}, Device::kCPU);
-    SaveCheckpoint(directory, byte_model, byte_tokenizer);
-    auto byte_checkpoint = LoadCheckpoint(directory, kLoadDevice);
+    SaveModel(directory, byte_model);
+    Check(LoadTokenizer(directory)->encode("dca") == tokenizer.encode("dca"), "Saving a model replaced the tokenizer");
+    byte_tokenizer.save(directory);
+    auto byte_checkpoint = LoadTokenizer(directory);
     const auto ids = byte_tokenizer.encode(corpus);
-    Check(byte_checkpoint.tokenizer->encode(corpus) == ids && byte_checkpoint.tokenizer->decode(ids) == corpus,
+    Check(byte_checkpoint->encode(corpus) == ids && byte_checkpoint->decode(ids) == corpus,
           "Byte checkpoint changed token IDs");
-    Check(!fs::exists(directory / "tokenizer" / ("merges-" + id + ".json")), "Obsolete BPE rules remain");
 
     const auto standalone = directory / "standalone";
     tokenizer.save(standalone);
-    const auto independent = Tokenizer::load(standalone);
+    const auto independent = LoadTokenizer(standalone);
     Check(independent->encode("dca") == tokenizer.encode("dca"), "Standalone tokenizer round trip");
-    const auto settings = standalone / "config.json";
-    std::ofstream(settings) << R"({"type":"byte_bpe","pre_tokenizer":"unknown"})";
-    ExpectError("Unsupported BPE pre-tokenizer", [&] { (void)Tokenizer::load(standalone); });
-    std::ofstream(settings) << R"({"type":"byte","vocabulary":[0,255,255]})";
-    ExpectError("Invalid byte tokenizer vocabulary", [&] { (void)Tokenizer::load(standalone); });
-    std::ofstream(settings) << R"({"type":"unknown"})";
-    ExpectError("Unsupported tokenizer: unknown", [&] { (void)Tokenizer::load(standalone); });
-}
-
-// MIGPT02 fixture: magic, five dimensions, ordered merge pairs, then raw CPU weights.
-void WriteLegacyFixture(const fs::path& path, const GPT& model, const BPETokenizer& tokenizer) {
-    std::ofstream out(path, std::ios::binary);
-    out.exceptions(std::ios::badbit | std::ios::failbit);
-    out.write("MIGPT02\n", 8);
-    const auto config = GetCommonModelConfig(model.config());
-    const std::array<std::int32_t, 5> dims{config.vocab_size, config.context_length, config.channels,
-                                           config.heads, config.layers};
-    out.write(reinterpret_cast<const char*>(dims.data()), dims.size() * sizeof(dims[0]));
-    for (const auto& [left, right] : tokenizer.merges()) {
-        out.write(reinterpret_cast<const char*>(&left), sizeof(left));
-        out.write(reinterpret_cast<const char*>(&right), sizeof(right));
-    }
-    for (const Tensor& weight : model.parameters()) {
-        out.write(static_cast<const char*>(weight.data_ptr()), weight.nbytes());
-    }
-    out.close();
+    const auto settings = standalone / "tokenizer_config.json";
+    std::ofstream(settings) << R"({"tokenizer_class":"MiniInferBPE","pre_tokenizer":"unknown"})";
+    ExpectError("Unsupported BPE pre-tokenizer", [&] { (void)LoadTokenizer(standalone); });
+    std::ofstream(settings) << R"({"tokenizer_class":"MiniInferByte","vocabulary":[0,255,255]})";
+    ExpectError("Invalid byte tokenizer vocabulary", [&] { (void)LoadTokenizer(standalone); });
+    std::ofstream(settings) << R"({"tokenizer_class":"unknown"})";
+    ExpectError("Unsupported tokenizer: unknown", [&] { (void)LoadTokenizer(standalone); });
 }
 
 void CheckWorkerExecute(Worker& worker, CausalLM& reference) {
@@ -479,36 +373,38 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference) {
     check_last_row(a, no_sample.batches[0]);
 }
 
-void TestCheckpoint(const fs::path& path) {
+void TestModelRoundTrip(const fs::path& path) {
     const GPTConfig config{258, 6, 8, 2, 2};
     constexpr std::uint32_t seed = 7;
     GPT model(config, Device::kCPU, seed);
     NogradNode no_grad;
-    CheckV1Parameters(model, seed);
+    CheckInitialParameters(model, seed);
 
     Tensor final_scale = model.parameters().back();
     final_scale.fill_(0.5f);
     const BPETokenizer tokenizer("dca\n", 258);
-    WriteLegacyFixture(path, model, tokenizer);
+    model.save(path);
+    tokenizer.save(path);
     Worker worker(path, 2, kLoadDevice);
     Check(worker.model_config().vocab_size == config.vocab_size, "Worker uses the checkpoint vocabulary");
     // 块池尚未建立，试跑两条达到模型上下文上限的序列。
     const auto peak = worker.profile_run(config.context_length + 1, 4);
     Check(peak >= 2u * config.context_length * config.vocab_size * sizeof(float),
           "Worker prefill profile includes the logits allocation");
-    auto restored = LoadCheckpoint(path, kLoadDevice);
-    CheckWorkerExecute(worker, dynamic_cast<CausalLM&>(*restored.model));
-    CheckModuleTraversal(*restored.model);
-    const auto loaded = GetCommonModelConfig(restored.model->config());
+    auto restored = LoadModel(path, kLoadDevice);
+    auto restored_tokenizer = LoadTokenizer(path);
+    CheckWorkerExecute(worker, dynamic_cast<CausalLM&>(*restored));
+    CheckModuleTraversal(*restored);
+    const auto loaded = GetCommonModelConfig(restored->config());
     Check(loaded.vocab_size == config.vocab_size &&
               loaded.context_length == config.context_length &&
               loaded.channels == config.channels && loaded.heads == config.heads &&
               loaded.layers == config.layers,
           "Checkpoint model configuration");
-    Check(restored.tokenizer->encode("dca") == tokenizer.encode("dca"), "Checkpoint vocabulary");
+    Check(restored_tokenizer->encode("dca") == tokenizer.encode("dca"), "Checkpoint vocabulary");
 
     const auto weights = model.parameters();
-    const auto loaded_weights = restored.model->parameters();
+    const auto loaded_weights = restored->parameters();
     Check(loaded_weights.size() == weights.size(), "Checkpoint parameter count");
     for (std::size_t i = 0; i < weights.size(); ++i) {
         Check(loaded_weights[i].device() == kLoadDevice, "Checkpoint parameter is on the wrong device");
@@ -517,7 +413,7 @@ void TestCheckpoint(const fs::path& path) {
 
     const std::string text = "\ndca";
     const auto ids = tokenizer.encode(text);
-    Check(restored.tokenizer->encode(text) == ids && restored.tokenizer->decode(ids) == text,
+    Check(restored_tokenizer->encode(text) == ids && restored_tokenizer->decode(ids) == text,
           "Checkpoint token IDs");
     const Tensor prompt(ids.data(), {static_cast<int>(ids.size())}, Dtype::kInt32);
     const auto prefill = [&](CausalLM& lm, Device device) {
@@ -529,7 +425,7 @@ void TestCheckpoint(const fs::path& path) {
         Check(pages.has_value(), "allocate checkpoint prefill pages");
         return lm.forward(ModelInput({{prompt.to(device), 0, blocks.block_addresses(*pages, 0), false}}));
     };
-    const Tensor logits = prefill(dynamic_cast<CausalLM&>(*restored.model), kLoadDevice);
+    const Tensor logits = prefill(dynamic_cast<CausalLM&>(*restored), kLoadDevice);
     const Tensor reference = prefill(model, Device::kCPU);
     Check(logits.device() == kLoadDevice, "Checkpoint logits are on the wrong device");
     if (kLoadDevice == Device::kCPU) {
@@ -545,16 +441,12 @@ void TestCheckpoint(const fs::path& path) {
         }
     }
 
-    CheckOldDirectories(path.parent_path() / "old-directories", model, tokenizer);
     CheckNamedCheckpoint(path.parent_path() / "named", model, tokenizer);
-    fs::resize_file(path, fs::file_size(path) - 1);
-    bool rejected = false;
-    try {
-        (void)LoadCheckpoint(path, kLoadDevice);
-    } catch (const std::runtime_error&) {
-        rejected = true;
-    }
-    Check(rejected, "Loader accepted a truncated checkpoint");
+
+    const auto weight_file = path / "model.safetensors";
+    fs::resize_file(weight_file, fs::file_size(weight_file) - 1);
+    ExpectError("Invalid weight offsets: " + model.named_parameters().back().first,
+                [&] { (void)LoadModel(path, kLoadDevice); });
 }
 
 }  // namespace
@@ -578,7 +470,8 @@ int main() {
         directory = fs::temp_directory_path() / (prefix + std::to_string(stamp));
         owns_directory = fs::create_directory(directory);
         Check(owns_directory, "Checkpoint test directory already exists");
-        TestCheckpoint(directory / "model.bin");
+        CheckConfigDispatch(directory / "config.json");
+        TestModelRoundTrip(directory / "exported");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         result = 1;
@@ -586,11 +479,7 @@ int main() {
 
     if (owns_directory) {
         std::error_code error;
-        fs::remove_all(directory / "old-directories", error);
-        fs::remove_all(directory / "named", error);
-        fs::remove(directory / "model.bin", error);
-        fs::remove(directory / "serve.yaml", error);
-        fs::remove(directory, error);
+        fs::remove_all(directory, error);
     }
     return result;
 }

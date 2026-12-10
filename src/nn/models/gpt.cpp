@@ -35,7 +35,6 @@ GPT::GPT(GPTConfig config, Device device, std::mt19937 rng)
             initializer, residual_initializer);
         decoder_layers_.push_back(register_module("decoder_" + std::to_string(layer_idx), decoder));
     }
-    // MIGPT02 旧格式按顺序存权重，最终归一化必须在 Decoder 之后登记。
     register_module("final_norm", final_norm_);
 }
 

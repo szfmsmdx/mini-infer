@@ -15,7 +15,7 @@
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/core/runtime/memory_pool.h"
 #include "mini_infer/config/config_parser.h"
-#include "mini_infer/config/inference_config.h"
+#include "mini_infer/config/inference_config/inference_config.h"
 #include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/ops/attention.h"
 #include "mini_infer/ops/position_embedding.h"

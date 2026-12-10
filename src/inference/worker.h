@@ -13,7 +13,7 @@ namespace mtensor {
 
 class Worker {
 public:
-    Worker(const std::filesystem::path& checkpoint_path, int max_batch_size, Device device);
+    Worker(const std::filesystem::path& model_path, int max_batch_size, Device device);
     const CommonModelConfig& model_config() const noexcept { return model_config_; }
 
     // 启动时在本 Worker 的设备上跑一轮最大 prefill，返回额外内存峰值（字节），不分配 KV 块。

@@ -9,24 +9,24 @@
 #include "inference/worker.h"
 #include "core/runtime/memory.h"
 #include "mini_infer/core/autograd/autograd.h"
-#include "mini_infer/io/checkpoint.h"
+#include "mini_infer/io/model_loader.h"
 #include "mini_infer/ops/sample.h"
 
 namespace mtensor {
 namespace {
 
-std::unique_ptr<CausalLM> LoadCausalLM(const std::filesystem::path& checkpoint_path, Device device) {
-    auto model = LoadCheckpoint(checkpoint_path, device).model;
+std::unique_ptr<CausalLM> LoadCausalLM(const std::filesystem::path& model_path, Device device) {
+    auto model = LoadModel(model_path, device);
     auto* lm = dynamic_cast<CausalLM*>(model.get());
-    if (!lm) throw std::invalid_argument("Worker requires a CausalLM checkpoint");
+    if (!lm) throw std::invalid_argument("Worker requires a CausalLM model");
     model.release();
     return std::unique_ptr<CausalLM>(lm);
 }
 
 } // namespace
 
-Worker::Worker(const std::filesystem::path& checkpoint_path, int max_batch_size, Device device)
-    : model_(LoadCausalLM(checkpoint_path, device)), model_config_(GetCommonModelConfig(model_->config())),
+Worker::Worker(const std::filesystem::path& model_path, int max_batch_size, Device device)
+    : model_(LoadCausalLM(model_path, device)), model_config_(GetCommonModelConfig(model_->config())),
       device_(device), logits_buffer_({max_batch_size, model_config_.vocab_size}, Dtype::kFloat32, device_) {}
 
 std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size) {

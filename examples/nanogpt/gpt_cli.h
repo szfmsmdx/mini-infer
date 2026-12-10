@@ -6,7 +6,7 @@
 #include <string_view>
 
 #include "mini_infer/config/config_parser.h"
-#include "mini_infer/config/inference_config.h"
+#include "mini_infer/config/inference_config/inference_config.h"
 
 inline std::filesystem::path ConfigPath(int argc, char** argv) {
     if (argc == 1) return "examples/gpt.yaml";

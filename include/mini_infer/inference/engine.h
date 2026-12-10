@@ -6,7 +6,7 @@
 #include <memory>
 #include <vector>
 
-#include "mini_infer/config/inference_config.h"
+#include "mini_infer/config/inference_config/inference_config.h"
 
 namespace mtensor {
 
@@ -21,8 +21,8 @@ struct GeneratedToken {
 
 class Engine {
 public:
-    // Worker 从 checkpoint 加载模型到 config.device。
-    Engine(const std::filesystem::path& checkpoint_path, const InferenceConfig& config);
+    // Worker 从 model_path 加载模型到 config.device。
+    Engine(const std::filesystem::path& model_path, const InferenceConfig& config);
     ~Engine();
 
     // 提交已分词的 prompt，生成长度受上下文和 KV 容量限制。返回跨轮使用的请求 ID。

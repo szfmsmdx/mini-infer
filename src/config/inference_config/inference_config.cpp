@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "mini_infer/config/inference_config.h"
+#include "mini_infer/config/inference_config/inference_config.h"
 #include "mini_infer/config/config_parser.h"
 
 namespace mtensor {
