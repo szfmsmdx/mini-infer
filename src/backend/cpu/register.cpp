@@ -12,7 +12,7 @@ void GreedySampleCPU(DeviceContext&, const Tensor& logits, const Tensor& rows, T
 void EmbeddingCPU(const Tensor& weight, const Tensor& indices, Tensor& output);
 void EmbeddingGradCPU(const Tensor& grad, const Tensor& indices, Tensor& weight_grad);
 void RoPECPU(const Tensor& x, int head_width, float base, bool inverse,
-             int pos_offset, Tensor& output);
+             int pos_offset, bool interleaved, Tensor& output);
 void CrossEntropyCPU(const Tensor& logits, const Tensor& targets, Tensor& row_losses);
 void CrossEntropyBackwardCPU(const Tensor& logits, const Tensor& targets, const Tensor& grad, Tensor& dx);
 void CausalAttentionCPU(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
@@ -139,11 +139,7 @@ void RegisterCPUKernels(KernelTable& table) {
         +[](DeviceContext&, const Tensor& grad, const Tensor& indices, Tensor& dw) {
             EmbeddingGradCPU(grad, indices, dw);
         });
-    table.rope.register_fn(Device::kCPU,
-        +[](DeviceContext&, const Tensor& x, int head_width, float base,
-            bool inverse, int pos_offset, Tensor& out) {
-            RoPECPU(x, head_width, base, inverse, pos_offset, out);
-        });
+    table.rope.register_fn(Device::kCPU, +[](DeviceContext&, const Tensor& x, int head_width, float base, bool inverse, int pos_offset, bool interleaved, Tensor& out) { RoPECPU(x, head_width, base, inverse, pos_offset, interleaved, out); });
     table.cross_entropy.register_fn(Device::kCPU,
         +[](DeviceContext&, const Tensor& logits, const Tensor& targets, Tensor& rows) {
             CrossEntropyCPU(logits, targets, rows);

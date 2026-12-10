@@ -10,6 +10,7 @@
 #endif
 
 #include "mini_infer/core/autograd/autograd.h"
+#include "core/runtime/memory.h"
 #include "inference/block_manager.h"
 #include "mini_infer/inference/model_input.h"
 #include "mini_infer/nn/models/layers/simple_decoder_layer.h"
@@ -69,6 +70,18 @@ void CheckEmbedding() {
     ExpectNear(result, {3, 6, 1, 4, 3, 6}, "embedding gather with strides");
     result.sum().backward();
     ExpectNear(source.grad(), {1, 0, 2, 1, 0, 2}, "embedding scatter-add for repeated tokens");
+
+    for (Dtype dtype : {Dtype::kFloat16, Dtype::kBFloat16}) {
+        Tensor table = Tensor(weight_data, {2, 3}, kFloat, kDevice).to(dtype);
+        table.requires_grad_(true);
+        const std::int32_t ids[] = {1, 1, 1};
+        Tensor gathered = embedding(table, Tensor(ids, {3}, Dtype::kInt32, kDevice));
+        Expect(gathered.dtype() == dtype, "embedding output dtype");
+        const float grads[] = {4096, 1, -4096, 1, 1, 1, -4096, -1, 4096};
+        gathered.backward(Tensor(grads, {3, 3}, kFloat, kDevice).to(dtype));
+        Expect(table.grad().dtype() == dtype, "embedding gradient dtype");
+        ExpectNear(table.grad().to(kFloat), {0, 0, 0, 1, 1, 1}, "repeated embedding IDs must accumulate in FP32");
+    }
 
     index_storage.fill_(0);
     ExpectError<std::logic_error>([&] { result.sum().backward(); }, "embedding index version");
@@ -183,7 +196,8 @@ void CheckPagedDecoderForward() {
     const float inputs[] = {0.5f, -0.25f, -0.375f, 0.75f};
     const std::int32_t ids[] = {0, 1};
     constexpr std::size_t block_size = 2;
-    BlockManager blocks(2 * block_size * 2 * dtype_size(kFloat), block_size, 1, 2, kFloat, kDevice);
+    const auto budget_bytes = AlignBlockSize(kDevice, 2 * block_size * 2 * dtype_size(kFloat));
+    BlockManager blocks(budget_bytes, block_size, 1, 2, kFloat, kDevice);
     const auto pages = blocks.allocate_block(1);
     Expect(pages.has_value(), "allocate decoder KV page");
     const Tensor token_ids(ids, {2}, Dtype::kInt32, kDevice);

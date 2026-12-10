@@ -5,7 +5,7 @@
 #include <random>
 #include <vector>
 
-#include "mini_infer/config/model_config.h"
+#include "mini_infer/config/model_config/gpt_config.h"
 #include "mini_infer/nn/models/model.h"
 #include "mini_infer/nn/models/layers/simple_decoder_layer.h"
 #include "mini_infer/nn/modules/embedding.h"

@@ -7,8 +7,8 @@
 
 namespace mtensor {
 
-Module::Module(std::string name, std::string_view initializer_name)
-    : name_(std::move(name)) {
+Module::Module(std::string name, std::string_view initializer_name, Dtype dtype)
+    : name_(std::move(name)), dtype_(dtype) {
     if (initializer_name.empty()) return;
     if (initializer_name == "normal")
         init_kind_ = Init::kNormal;
@@ -22,22 +22,23 @@ Module::Module(std::string name, std::string_view initializer_name)
         throw std::invalid_argument(name_ + ": unknown weight initializer: " + std::string(initializer_name));
 }
 
-void Module::initialize_named_weight(float* values, std::size_t count, int fan_in, int fan_out) const {
+void Module::initialize_named_weight(Tensor& values, int fan_in, int fan_out) const {
     if (!has_named_initializer()) throw std::logic_error(name_ + ": no named initializer selected");
     thread_local std::mt19937 rng(std::random_device{}());
+    const auto count = values.numel();
     if (init_kind_ == Init::kNormal) {
-        weight_init::normal_(values, count, rng);
+        weight_init::normal_(values.data_ptr(), values.dtype(), count, rng);
     } else if (init_kind_ == Init::kUniform) {
-        weight_init::uniform_(values, count, rng);
+        weight_init::uniform_(values.data_ptr(), values.dtype(), count, rng);
     } else {
         if (fan_in <= 0 || fan_out <= 0 || count / fan_in != static_cast<std::size_t>(fan_out) ||
             count % fan_in != 0) {
             throw std::invalid_argument(name_ + ": Kaiming initialization requires a two-dimensional weight");
         }
         if (init_kind_ == Init::kKaimingNormal)
-            weight_init::kaiming_normal_(values, rng, fan_in, fan_out);
+            weight_init::kaiming_normal_(values.data_ptr(), values.dtype(), rng, fan_in, fan_out);
         else
-            weight_init::kaiming_uniform_(values, rng, fan_in, fan_out);
+            weight_init::kaiming_uniform_(values.data_ptr(), values.dtype(), rng, fan_in, fan_out);
     }
 }
 

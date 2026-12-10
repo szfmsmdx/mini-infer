@@ -19,7 +19,7 @@
                 <mxCell id="l4_infer" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#fff2cc;strokeColor=#d6b656;" value="&lt;b&gt;inference / examples/nanogpt&lt;/b&gt;&lt;br&gt;Scheduler / 分页 KV 块池&lt;br&gt;train_gpt / chat_gpt" vertex="1">
                     <mxGeometry height="110" width="290" x="960" y="90" as="geometry"/>
                 </mxCell>
-                <mxCell id="l4_tok" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" value="&lt;b&gt;config / io / tokenizer&lt;/b&gt;&lt;br&gt;ModelConfig / LoadCheckpoint&lt;br&gt;ByteTokenizer / BPETokenizer" vertex="1">
+                <mxCell id="l4_tok" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" value="&lt;b&gt;config / io / tokenizer&lt;/b&gt;&lt;br&gt;ModelConfig / LoadModel / LoadTokenizer&lt;br&gt;ByteTokenizer / BPETokenizer" vertex="1">
                     <mxGeometry height="110" width="280" x="1280" y="90" as="geometry"/>
                 </mxCell>
                 <mxCell id="l3" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=10;spacingTop=6;fontSize=13;fontStyle=1;fillColor=#f3e8ff;strokeColor=#9673a6;dashed=1;" value="L3 算子门面层 src/ops/（纯 C++17，无 #ifdef ENABLE_CUDA，无手写设备分支）" vertex="1">
@@ -101,7 +101,7 @@
                 <mxCell id="infer_box" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=10;spacingTop=6;fontSize=13;fontStyle=1;fillColor=#f5f5f5;strokeColor=#d6b656;dashed=1;" value="分页 KV 续写数据流" vertex="1">
                     <mxGeometry height="390" width="1560" x="60" y="470" as="geometry"/>
                 </mxCell>
-                <mxCell id="i1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#fff2cc;strokeColor=#d6b656;" value="&lt;b&gt;LoadCheckpoint&lt;/b&gt;&lt;br&gt;恢复模型、参数与 tokenizer" vertex="1">
+                <mxCell id="i1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#fff2cc;strokeColor=#d6b656;" value="&lt;b&gt;LoadModel / LoadTokenizer&lt;/b&gt;&lt;br&gt;分别恢复模型权重与 tokenizer" vertex="1">
                     <mxGeometry height="100" width="310" x="90" y="535" as="geometry"/>
                 </mxCell>
                 <mxCell id="i2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" value="&lt;b&gt;编码提示词&lt;/b&gt;&lt;br&gt;GenerateGPT 在 NoGradGuard 下&lt;br&gt;取得初始 token 序列" vertex="1">

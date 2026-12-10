@@ -32,7 +32,8 @@ public:
 }  // namespace
 
 Tensor embedding(const Tensor& weight, const Tensor& indices) {
-    CheckFloatMatrix(weight, "embedding weight must be a nonempty FP32 matrix");
+    CheckFloatMatrix(weight, "embedding weight must be a nonempty floating-point matrix",
+                     {Dtype::kFloat32, Dtype::kFloat16, Dtype::kBFloat16});
     const Tensor ids = CheckAndPackIndices(indices, weight, weight.size(0));
     Tensor output({ids.size(0), weight.size(1)}, weight.dtype(), weight.device());
     const Tensor packed_weight = Packed(weight);

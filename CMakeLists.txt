@@ -59,9 +59,23 @@ FetchContent_Declare(picosha2
 )
 FetchContent_MakeAvailable(picosha2)
 
+set(SAFETENSORS_CPP_BUILD_EXAMPLES OFF CACHE BOOL "")
+set(SAFETENSORS_CPP_BUILD_C_API OFF CACHE BOOL "")
+set(SAFETENSORS_CPP_CXX_EXCEPTIONS ON CACHE BOOL "")
+FetchContent_Declare(safetensors_cpp_src
+    GIT_REPOSITORY https://github.com/syoyo/safetensors-cpp.git
+    GIT_TAG af90b6c3006cdcecf8b7d7254f5f32d301728acc
+)
+FetchContent_MakeAvailable(safetensors_cpp_src)
+if(MINGW)
+    # Upstream uses _wopen and stdio_filebuf without their MinGW headers.
+    target_compile_options(safetensors_cpp PRIVATE "SHELL:-include fcntl.h" "SHELL:-include ext/stdio_filebuf.h")
+endif()
+
 add_library(mini_infer STATIC
     src/core/autograd/autograd.cpp
     src/core/autograd/tensor_autograd.cpp
+    src/core/runtime/cgroup_memory.cpp
     src/core/runtime/device_context.cpp
     src/core/runtime/memory.cpp
     src/core/tensor/check.cpp
@@ -99,6 +113,7 @@ add_library(mini_infer STATIC
     src/ops/sample/greedy_sample.cpp
 
     src/nn/models/gpt.cpp
+    src/nn/models/llama.cpp
     src/nn/models/layers/simple_decoder_layer.cpp
     src/nn/models/model.cpp
     src/nn/modules/embedding.cpp
@@ -116,11 +131,15 @@ add_library(mini_infer STATIC
     src/inference/worker.cpp
 
     src/config/config_parser.cpp
-    src/config/inference_config.cpp
-    src/config/model_config.cpp
+    src/config/inference_config/inference_config.cpp
+    src/config/model_config/common_model_config.cpp
+    src/config/model_config/model_config.cpp
+    src/config/model_config/gpt_config.cpp
+    src/config/model_config/llama_config.cpp
 
-    src/io/checkpoint.cpp
-    src/io/legacy_checkpoint.cpp
+    src/io/model_loader.cpp
+    src/io/tokenizer_loader.cpp
+    src/io/weight_loader.cpp
 
     src/optim/adam.cpp
     src/optim/optimizer.cpp
@@ -134,8 +153,8 @@ add_library(mini_infer STATIC
 )
 
 target_link_libraries(mini_infer
-    PUBLIC yaml-cpp::yaml-cpp
-    PRIVATE nlohmann_json::nlohmann_json picosha2
+    PUBLIC yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    PRIVATE picosha2 safetensors_cpp
 )
 target_include_directories(mini_infer
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include

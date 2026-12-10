@@ -9,20 +9,23 @@
 #include <string>
 #include <vector>
 
+#include "core/runtime/memory.h"
 #include "inference/block_manager.h"
 #include "inference/scheduler.h"
 #include "mini_infer/core/autograd/autograd.h"
-#include "mini_infer/config/inference_config.h"
-#include "mini_infer/io/checkpoint.h"
+#include "mini_infer/config/inference_config/inference_config.h"
+#include "mini_infer/nn/models/model.h"
+#include "mini_infer/tokenizer/tokenizer.h"
 
 inline constexpr std::size_t kGPTBlockSize = 16;
 
-inline mtensor::BlockManager MakeGPTBlockPool(const mtensor::ModelConfig& config, std::size_t num_blocks,
+inline mtensor::BlockManager MakeGPTBlockPool(const mtensor::CommonModelConfig& config, std::size_t num_blocks,
                                               mtensor::Device device) {
     using namespace mtensor;
-    const auto model_config = GetCommonModelConfig(config);
-    const auto block_bytes = 2 * kGPTBlockSize * model_config.layers * model_config.channels * dtype_size(Dtype::kFloat32);
-    return BlockManager(num_blocks * block_bytes, kGPTBlockSize, model_config.layers, model_config.channels, Dtype::kFloat32, device);
+    const int kv_dim = config.num_key_value_heads * config.head_dim;
+    const auto block_bytes = 2 * kGPTBlockSize * config.layers * kv_dim * dtype_size(Dtype::kFloat32);
+    return BlockManager(num_blocks * AlignBlockSize(device, block_bytes), kGPTBlockSize, config.layers,
+                        kv_dim, Dtype::kFloat32, device);
 }
 
 inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenizer& tokenizer,
@@ -35,7 +38,7 @@ inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenize
     if (prompt_length == 0) throw std::invalid_argument("Enter a prompt");
     const auto model_config = GetCommonModelConfig(model.config());
     const auto context = std::min(inference.max_seq_len, static_cast<std::size_t>(model_config.context_length));
-    auto blocks = MakeGPTBlockPool(model.config(), (context - 1) / kGPTBlockSize + 1, inference.device);
+    auto blocks = MakeGPTBlockPool(model_config, (context - 1) / kGPTBlockSize + 1, inference.device);
     Scheduler scheduler(blocks);
     const int vocab = tokenizer.vocab_size();
     std::vector<double> weights(vocab);
@@ -50,7 +53,7 @@ inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenize
             const auto input = scheduler.schedule();
             const auto& item = input.batches().front();
             const Tensor logits = model.forward(input);
-            const Tensor last = logits[logits.size(0) - 1].to(Device::kCPU);
+            const Tensor last = logits[logits.size(0) - 1].to(Dtype::kFloat32).to(Device::kCPU);
             const auto* scores = static_cast<const float*>(last.data_ptr());
             const float max_score = *std::max_element(scores, scores + vocab);
             double total = 0.0;

@@ -54,9 +54,6 @@ std::int64_t HashBlock(std::int64_t prefix_hash, const std::vector<std::int32_t>
 } // namespace
 
 // ----------------------------- Block -----------------------------
-Block::Block(BlockId id, std::size_t block_bytes, const Allocator& allocator)
-    : id_(id), data_ptr_(allocator.allocate(block_bytes)) {}
-
 std::int64_t Block::get_hash() const {
     if (!is_full()) throw std::logic_error("Cannot hash a block before it is full");
     return HashBlock(prefix_block_hash_, token_ids_);
@@ -74,20 +71,20 @@ void Block::reset() noexcept {
 // ----------------------------- Block Manager -----------------------------
 BlockManager::BlockManager(std::size_t budget_bytes, std::size_t block_size, int num_layers, int kv_width,
                            Dtype dtype, Device device)
-    : num_layers_(num_layers), kv_width_(kv_width), dtype_(dtype), device_(device) {
-    const std::size_t block_bytes = BlockBytes(block_size, num_layers, kv_width, dtype);
+    : num_layers_(num_layers), kv_width_(kv_width), dtype_(dtype), device_(device),
+      block_stride_bytes_(AlignBlockSize(device, BlockBytes(block_size, num_layers, kv_width, dtype))),
+      storage_(nullptr, device, nullptr) {
     if (Block::block_size() != 0 && Block::block_size() != block_size) {
         throw std::invalid_argument("All block pools must use the same token capacity");
     }
-    const std::size_t count = budget_bytes / block_bytes;
+    const auto count = budget_bytes / block_stride_bytes_;
     if (count == 0) throw std::invalid_argument("KV cache budget must cover at least one block");
-    const Allocator& allocator = GetAllocator(device);
-
     blocks_.reserve(count);
     for (BlockId id = 0; id < count; ++id) {
-        blocks_.emplace_back(id, block_bytes, allocator);
+        blocks_.emplace_back(id);
         free_blocks.push_back(id);
     }
+    storage_ = GetAllocator(device).allocate(count * block_stride_bytes_);
     if (Block::block_size() == 0) Block::block_size_ = block_size;
 }
 
@@ -107,7 +104,8 @@ std::vector<float*> BlockManager::block_addresses(const std::vector<BlockId>& bl
         if (addresses.size() >= history_blocks && (block.is_full() || block.ref_count_ != 1)) {
             throw std::invalid_argument("Cannot write to a published or shared KV cache block");
         }
-        addresses.push_back(static_cast<float*>(block.data_ptr_.get()));
+        auto* page = static_cast<std::byte*>(storage_.get()) + id * block_stride_bytes_;
+        addresses.push_back(reinterpret_cast<float*>(page));
     }
     return addresses;
 }

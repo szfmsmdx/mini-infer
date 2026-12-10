@@ -11,6 +11,6 @@ Tensor rope(const Tensor& x, int heads, float base = 10000.0f, int pos_offset = 
 
 // x 为打包后的 [total_tokens, channels]，每条序列从对应的 position_offsets 开始。
 Tensor packed_rope(const Tensor& x, int heads, const std::vector<int>& cu_seqlens,
-                   const std::vector<int>& position_offsets, float base = 10000.0f);
+                   const std::vector<int>& position_offsets, float base = 10000.0f, bool interleaved = true);
 
 }  // namespace mtensor

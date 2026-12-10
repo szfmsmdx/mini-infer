@@ -22,7 +22,7 @@ Tensor ApplyRoPE(const Tensor& x, int head_width, float base,
     Tensor output(x.shape(), x.dtype(), x.device());
     const Tensor packed = Packed(x);
     GetKernelTable().rope.call(
-        x.device(), "rope", packed, head_width, base, inverse, pos_offset, output);
+        x.device(), "rope", packed, head_width, base, inverse, pos_offset, true, output);
     return output;
 }
 
@@ -37,7 +37,7 @@ public:
     }
 };
 
-Tensor ApplyPackedRoPE(const Tensor& x, int head_width, float base, bool inverse,
+Tensor ApplyPackedRoPE(const Tensor& x, int head_width, float base, bool inverse, bool interleaved,
                        const std::vector<int>& cu_seqlens, const std::vector<int>& position_offsets) {
     NoGradGuard no_grad;
     const Tensor packed = Packed(x);
@@ -48,7 +48,7 @@ Tensor ApplyPackedRoPE(const Tensor& x, int head_width, float base, bool inverse
         const auto rows = packed.narrow(0, start, count);
         auto rotated = output.narrow(0, start, count);
         GetKernelTable().rope.call(x.device(), "packed_rope", rows, head_width, base, inverse,
-                                   position_offsets[i], rotated);
+                                   position_offsets[i], interleaved, rotated);
     }
     return output;
 }
@@ -57,16 +57,17 @@ class PackedRoPENode : public AutogradNode {
 public:
     int head_width = 0;
     float base = 10000.0f;
+    bool interleaved = true;
     std::vector<int> cu_seqlens;
     std::vector<int> position_offsets;
 
     std::vector<Tensor> backward(const Tensor& output_grad) override {
-        return {ApplyPackedRoPE(output_grad, head_width, base, true, cu_seqlens, position_offsets)};
+        return {ApplyPackedRoPE(output_grad, head_width, base, true, interleaved, cu_seqlens, position_offsets)};
     }
 };
 
 int CheckRoPE(const Tensor& x, int heads, float base) {
-    CheckFloatMatrix(x, "rope input must be a nonempty FP32 matrix");
+    CheckFloatMatrix(x, "rope input must be a nonempty FP32 or BF16 matrix", {Dtype::kFloat32, Dtype::kBFloat16});
     const int head_width = HeadWidth(x.size(1), heads);
     if (head_width % 2 != 0 || !std::isfinite(base) || base <= 0.0f) {
         throw std::invalid_argument("rope requires an even head width and a finite positive base");
@@ -94,7 +95,7 @@ Tensor rope(const Tensor& x, int heads, float base, int pos_offset) {
 }
 
 Tensor packed_rope(const Tensor& x, int heads, const std::vector<int>& cu_seqlens,
-                   const std::vector<int>& position_offsets, float base) {
+                   const std::vector<int>& position_offsets, float base, bool interleaved) {
     const int head_width = CheckRoPE(x, heads, base);
     if (cu_seqlens.size() != position_offsets.size() + 1 || cu_seqlens.front() != 0 ||
         cu_seqlens.back() != x.size(0)) {
@@ -109,12 +110,13 @@ Tensor packed_rope(const Tensor& x, int heads, const std::vector<int>& cu_seqlen
         }
     }
 
-    Tensor output = ApplyPackedRoPE(x, head_width, base, false, cu_seqlens, position_offsets);
+    Tensor output = ApplyPackedRoPE(x, head_width, base, false, interleaved, cu_seqlens, position_offsets);
     if (ShouldRecordGrad({&x}, output.dtype())) {
         auto node = std::make_shared<PackedRoPENode>();
         node->record_inputs({x});
         node->head_width = head_width;
         node->base = base;
+        node->interleaved = interleaved;
         node->cu_seqlens = cu_seqlens;
         node->position_offsets = position_offsets;
         output.set_grad_node(std::move(node));

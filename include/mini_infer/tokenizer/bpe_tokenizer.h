@@ -24,8 +24,7 @@ public:
     std::vector<TokenId> encode(std::string_view text) const override;
     std::string decode(const std::vector<TokenId>& ids) const override;
 
-    std::vector<std::filesystem::path> save(const std::filesystem::path& dir,
-                                            std::string_view suffix = {}) const override;
+    void save(const std::filesystem::path& directory) const override;
 
 private:
     void AddMerge(Merge pair);

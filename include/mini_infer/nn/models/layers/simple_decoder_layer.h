@@ -15,7 +15,7 @@ public:
     SimpleDecoderLayer(int channels, int heads, float norm_eps, int kv_cache_slot,
                        Device device = Device::kCPU,
                        const WeightInitializer& initializer = {},
-                       const WeightInitializer& residual_initializer = {});
+                       const WeightInitializer& residual_initializer = {}, Dtype dtype = Dtype::kFloat32);
 
     // 分页 Attention 使用 [total_tokens, channels]。
     Tensor forward(const Tensor& x, const ModelInput& input);

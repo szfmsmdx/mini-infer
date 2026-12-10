@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstddef>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
@@ -21,6 +22,8 @@ namespace mtensor {
 
 namespace {
 
+constexpr std::initializer_list<Dtype> kAttentionDtypes = {Dtype::kFloat32, Dtype::kFloat16, Dtype::kBFloat16};
+
 class CausalAttentionNode : public AutogradNode {
 public:
     int heads = 0;
@@ -38,9 +41,6 @@ public:
         Tensor dq(q.shape(), q.dtype(), q.device());
         Tensor dk(k.shape(), k.dtype(), k.device());
         Tensor dv(v.shape(), v.dtype(), v.device());
-        // 一行 K/V 的梯度可能来自多行 Q，由 kernel 累加。
-        dk.zero_();
-        dv.zero_();
         const Tensor packed_q = Packed(q), packed_k = Packed(k), packed_v = Packed(v);
         const Tensor packed_grad = Packed(output_grad);
         GetKernelTable().causal_attention_backward.call(
@@ -66,8 +66,6 @@ public:
         Tensor dq(q.shape(), q.dtype(), q.device());
         Tensor dk(k.shape(), k.dtype(), k.device());
         Tensor dv(v.shape(), v.dtype(), v.device());
-        dk.zero_();
-        dv.zero_();
 
         const auto& kernels = GetKernelTable();
         for (std::size_t i = 0; i < history.size(); ++i) {
@@ -83,7 +81,7 @@ public:
             const auto& v_cache = kv_len == 0 ? value : cache.v;
 
             // 分页前向不保存 softmax 矩阵，反向按序列重算并复用现有梯度内核。
-            Tensor prob({heads, count, kv_len + count}, q.dtype(), q.device());
+            Tensor prob({heads, count, kv_len + count}, Dtype::kFloat32, q.device());
             Tensor scratch(query.shape(), q.dtype(), q.device());
             kernels.causal_attention.call(q.device(), "paged attention recompute", query, key, value,
                                           heads, k_cache, v_cache, kv_len, prob, scratch);
@@ -98,31 +96,35 @@ public:
     }
 };
 
-AttentionCache SnapshotHistory(const ModelInputItem& item, const Tensor& q,
+AttentionCache SnapshotHistory(const ModelInputItem& item, const Tensor& key,
                                std::size_t block_size, std::size_t layer_offset) {
     const auto kv_len = item.kv_len();
     if (kv_len == 0) return {{}, {}, 0};
 
-    const auto channels = q.size(1);
+    const auto channels = key.size(1);
     const auto block_elements = block_size * channels;
     const auto cache_len = static_cast<int>(kv_len);
-    AttentionCache cache{Tensor({cache_len, channels}, q.dtype(), q.device()),
-                         Tensor({cache_len, channels}, q.dtype(), q.device()), cache_len};
+    AttentionCache cache{Tensor({cache_len, channels}, Dtype::kFloat32, key.device()),
+                         Tensor({cache_len, channels}, Dtype::kFloat32, key.device()), cache_len};
     auto* k = static_cast<float*>(cache.k.data_ptr());
     auto* v = static_cast<float*>(cache.v.data_ptr());
     for (std::size_t start = 0; start < kv_len; start += block_size) {
         const auto* block = item.block_addresses()[start / block_size] + layer_offset;
         const auto bytes = std::min(block_size, kv_len - start) * channels * sizeof(float);
-        CopyBytes(k + start * channels, q.device(), block, q.device(), bytes);
-        CopyBytes(v + start * channels, q.device(), block + block_elements, q.device(), bytes);
+        CopyBytes(k + start * channels, key.device(), block, key.device(), bytes);
+        CopyBytes(v + start * channels, key.device(), block + block_elements, key.device(), bytes);
     }
     return cache;
 }
 
 void CheckCache(const Tensor& q, const AttentionCache& cache, int num_tokens, int channels) {
     const auto& [k_cache, v_cache, cached_token_len] = cache;
-    CheckFloatMatrix(k_cache, "causal_attention K cache must be a nonempty FP32 matrix");
-    CheckFloatMatrix(v_cache, "causal_attention V cache must be a nonempty FP32 matrix");
+    CheckFloatMatrix(k_cache, "causal_attention K cache must be a nonempty floating-point matrix", kAttentionDtypes);
+    CheckFloatMatrix(v_cache, "causal_attention V cache must be a nonempty floating-point matrix", kAttentionDtypes);
+    CheckSameDtype(k_cache, v_cache, "causal_attention K and V cache dtypes must match");
+    if (k_cache.dtype() != q.dtype() && k_cache.dtype() != Dtype::kFloat32) {
+        throw std::invalid_argument("causal_attention cache must use the input dtype or FP32");
+    }
     CheckSameShape(k_cache, v_cache, "causal_attention K and V caches must have the same shape");
     CheckSameDevice(q, k_cache, "causal_attention K cache and Q must be on the same device");
     CheckSameDevice(q, v_cache, "causal_attention V cache and Q must be on the same device");
@@ -139,7 +141,7 @@ void CheckCache(const Tensor& q, const AttentionCache& cache, int num_tokens, in
 
 Tensor causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                         AttentionCache& cache) {
-    CheckFloatMatrix(q, "causal_attention Q must be a nonempty FP32 matrix");
+    CheckFloatMatrix(q, "causal_attention Q must be a nonempty floating-point matrix", kAttentionDtypes);
     CheckNotEmpty(k, "causal_attention K must not be empty");
     CheckNotEmpty(v, "causal_attention V must not be empty");
     CheckSameShape(q, k, "causal_attention K and Q must have the same shape");
@@ -155,7 +157,7 @@ Tensor causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int h
 
     auto& [k_cache, v_cache, cached_token_len] = cache;
     const int total_kv_len = cached_token_len + num_tokens;
-    Tensor prob({heads, num_tokens, total_kv_len}, q.dtype(), q.device());
+    Tensor prob({heads, num_tokens, total_kv_len}, Dtype::kFloat32, q.device());
     Tensor output(q.shape(), q.dtype(), q.device());
     const Tensor packed_q = Packed(q), packed_k = Packed(k), packed_v = Packed(v);
     GetKernelTable().causal_attention.call(
@@ -179,22 +181,25 @@ Tensor causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int h
     }
     {
         NogradNode no_grad;
-        k_cache.narrow(0, cached_token_len, num_tokens).copy_(packed_k);
-        v_cache.narrow(0, cached_token_len, num_tokens).copy_(packed_v);
+        k_cache.narrow(0, cached_token_len, num_tokens).copy_(packed_k.to(k_cache.dtype()));
+        v_cache.narrow(0, cached_token_len, num_tokens).copy_(packed_v.to(v_cache.dtype()));
     }
     return output;
 }
 
 Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                               const ModelInput& input, int layer) {
-    CheckFloatMatrix(q, "paged_causal_attention Q must be a nonempty FP32 matrix");
-    CheckSameShape(q, k, "paged_causal_attention K and Q must have the same shape");
-    CheckSameShape(q, v, "paged_causal_attention V and Q must have the same shape");
+    CheckFloatMatrix(q, "paged_causal_attention Q must be a nonempty floating-point matrix", kAttentionDtypes);
+    CheckFloatMatrix(k, "paged_causal_attention K must be a nonempty floating-point matrix", kAttentionDtypes);
     CheckSameDtype(q, k, "paged_causal_attention K and Q must have the same dtype");
+    CheckSameShape(k, v, "paged_causal_attention K and V must have the same shape");
+    const int head_dim = HeadWidth(q.size(1), heads);
+    if (q.size(0) != k.size(0) || k.size(1) % head_dim != 0 || q.size(1) % k.size(1) != 0) {
+        throw std::invalid_argument("Paged attention requires equal token counts, head widths and whole Q groups");
+    }
     CheckSameDtype(q, v, "paged_causal_attention V and Q must have the same dtype");
     CheckSameDevice(q, k, "paged_causal_attention K and Q must be on the same device");
     CheckSameDevice(q, v, "paged_causal_attention V and Q must be on the same device");
-    HeadWidth(q.size(1), heads);
 
     if (q.size(0) != input.cu_seqlens_q().back()) {
         throw std::invalid_argument("paged_causal_attention input must match the Q rows");
@@ -203,7 +208,7 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     const auto profile_block_size = input.profile_block_size();
     const auto block_size = profile_block_size ? profile_block_size : Block::block_size();
     if (block_size == 0) throw std::logic_error("Initialize the KV block pool before paged attention");
-    const auto layer_offset = static_cast<std::size_t>(layer) * 2 * block_size * q.size(1);
+    const auto layer_offset = static_cast<std::size_t>(layer) * 2 * block_size * k.size(1);
     if (!profile_block_size) {
         std::unordered_map<float*, bool> block_uses;
         for (const auto& item : input.batches()) {
@@ -227,10 +232,12 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         }
     }
 
-    Tensor output(q.shape(), q.dtype(), q.device());
+    // 在线 softmax 用 FP32 累加，结束后再把输出转成 Q 的 dtype。
+    Tensor output(q.shape(), Dtype::kFloat32, q.device());
     const Tensor packed_q = Packed(q), packed_k = Packed(k), packed_v = Packed(v);
     GetKernelTable().paged_causal_attention.call(q.device(), "paged_causal_attention",
                                                  packed_q, packed_k, packed_v, heads, input, block_size, layer_offset, output);
+    output = output.to(q.dtype());
     if (ShouldRecordGrad({&q, &k, &v}, output.dtype())) {
         auto node = std::make_shared<PagedCausalAttentionNode>();
         node->record_inputs({q, k, v});
@@ -241,7 +248,7 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         node->offsets = input.cu_seqlens_q();
         node->history.reserve(input.batches().size());
         for (const auto& item : input.batches()) {
-            node->history.push_back(SnapshotHistory(item, q, block_size, layer_offset));
+            node->history.push_back(SnapshotHistory(item, k, block_size, layer_offset));
         }
         output.set_grad_node(std::move(node));
     }

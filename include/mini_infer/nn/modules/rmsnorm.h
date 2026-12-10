@@ -6,7 +6,9 @@ namespace mtensor {
 
 class RMSNorm : public Module {
 public:
-    RMSNorm(int channels, float eps, Device device = Device::kCPU, std::string_view init_name = {});
+    RMSNorm(int channels, float eps, Device device = Device::kCPU, Dtype dtype = Dtype::kFloat32)
+        : RMSNorm(channels, eps, device, {}, dtype) {}
+    RMSNorm(int channels, float eps, Device device, std::string_view init_name, Dtype dtype = Dtype::kFloat32);
     RMSNorm(Tensor weight, float eps);
     Tensor forward(const Tensor& x) override;
 

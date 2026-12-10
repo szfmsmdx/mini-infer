@@ -1,0 +1,32 @@
+#include <iostream>
+#include <random>
+
+#include "gpt_generate.h"
+#include "mini_infer/tokenizer/byte_tokenizer.h"
+
+namespace {
+using namespace mtensor;
+
+class SampleModel final : public CausalLM {
+public:
+    ModelConfig config() const override { return GPTConfig{4, 4, 2, 1, 1}; }
+
+    Tensor forward(const ModelInput& input) override {
+        Tensor logits = full({input.cu_seqlens_q().back(), 4}, 0.0f, Dtype::kBFloat16);
+        logits[logits.size(0) - 1][1].fill_(100.0f);
+        return logits;
+    }
+};
+} // namespace
+
+int main() {
+    SampleModel model;
+    const mtensor::ByteTokenizer tokenizer("abcd");
+    mtensor::InferenceConfig inference;
+    inference.max_new_token = 1;
+    std::mt19937 rng(42);
+    if (GenerateGPT(model, tokenizer, "aa", inference, rng) != "b") {
+        std::cerr << "Chat sampler must read the last BF16 logits row as FP32\n";
+        return 1;
+    }
+}

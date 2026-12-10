@@ -25,6 +25,16 @@ decltype(auto) DispatchFloatingDtypes(Dtype dtype, Fn&& fn) {
 }
 
 template <typename Fn>
+void DispatchAttentionDtypes(Dtype dtype, Dtype cache_dtype, Fn&& fn) {
+    DispatchFloatingDtypes(dtype, [&](auto tag) {
+        if (cache_dtype == Dtype::kFloat32)
+            fn(tag, TypeTag<float>{});
+        else
+            fn(tag, tag);
+    });
+}
+
+template <typename Fn>
 decltype(auto) DispatchIntegralDtypes(Dtype dtype, Fn&& fn) {
     switch (dtype) {
         case Dtype::kInt8: return std::forward<Fn>(fn)(TypeTag<std::int8_t>{});

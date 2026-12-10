@@ -41,11 +41,11 @@ void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-Tensor MakeTensor(const Values& values, bool strided) {
-    const Tensor contiguous(values.data(), {kLength, kWidth}, kFloat, kDevice);
+Tensor MakeTensor(const Values& values, bool strided, Dtype dtype = kFloat) {
+    const Tensor contiguous = Tensor(values.data(), {kLength, kWidth}, kFloat, kDevice).to(dtype);
     if (!strided) return contiguous;
     NogradNode guard;
-    Tensor view = Tensor({kWidth, kLength}, kFloat, kDevice).transpose(0, 1);
+    Tensor view = Tensor({kWidth, kLength}, dtype, kDevice).transpose(0, 1);
     view.copy_(contiguous);
     Require(!view.is_contiguous(), "attention test must use a non-contiguous view");
     return view;
@@ -92,31 +92,41 @@ ReferenceValues ReferenceAttention(const InputValues& inputs) {
     return output;
 }
 
-double Objective(const InputValues& inputs, int cached_token_len) {
+double Objective(const InputValues& inputs, int cached_token_len, const Values& upstream) {
     const auto output = ReferenceAttention(inputs);
     double result = 0.0;
-    for (int i = cached_token_len * kWidth; i < kSize; ++i) result += output[i] * kGrad[i];
+    for (int i = cached_token_len * kWidth; i < kSize; ++i) result += output[i] * upstream[i];
     return result;
 }
 
-void CheckAttention(int cached_token_len) {
+void CheckAttention(int cached_token_len, Dtype dtype = kFloat, Dtype cache_dtype = kFloat) {
+    InputValues samples = kInputs;
+    Values grad_values = kGrad;
+    if (dtype != kFloat) {
+        // 二进制小数在两种半精度中都可精确表示，有限差分在同一组输入上计算。
+        for (auto& matrix : samples) {
+            for (float& value : matrix) value = std::round(value * 16) / 16;
+        }
+        for (float& value : grad_values) value = std::round(value * 16) / 16;
+    }
+    const double tolerance = dtype == kFloat ? 2e-5 : (dtype == Dtype::kFloat16 ? 5e-4 : 4e-3);
     const int query_len = kLength - cached_token_len;
     const int first = cached_token_len * kWidth;
     const int count = query_len * kWidth;
     std::array<Tensor, 3> inputs;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
-        inputs[i] = MakeTensor(kInputs[i], true).narrow(0, cached_token_len, query_len);
+        inputs[i] = MakeTensor(samples[i], true, dtype).narrow(0, cached_token_len, query_len);
         inputs[i].requires_grad_(true);
     }
 
     AttentionCache cache{
-        Tensor({kWidth, kLength + 1}, kFloat, kDevice).transpose(0, 1),
-        Tensor({kWidth, kLength + 1}, kFloat, kDevice).transpose(0, 1),
+        Tensor({kWidth, kLength + 1}, cache_dtype, kDevice).transpose(0, 1),
+        Tensor({kWidth, kLength + 1}, cache_dtype, kDevice).transpose(0, 1),
         cached_token_len,
     };
     if (cached_token_len > 0) {
-        const Tensor history_k = MakeTensor(kInputs[1], false).narrow(0, 0, cached_token_len);
-        const Tensor history_v = MakeTensor(kInputs[2], false).narrow(0, 0, cached_token_len);
+        const Tensor history_k = MakeTensor(samples[1], false, cache_dtype).narrow(0, 0, cached_token_len);
+        const Tensor history_v = MakeTensor(samples[2], false, cache_dtype).narrow(0, 0, cached_token_len);
         cache.k.narrow(0, 0, cached_token_len).copy_(history_k);
         cache.v.narrow(0, 0, cached_token_len).copy_(history_v);
         cache.k.requires_grad_(true);
@@ -127,9 +137,10 @@ void CheckAttention(int cached_token_len) {
     Require(output.shape() == std::vector<int>{query_len, kWidth}, "attention output shape");
     const auto node = output.grad_node();
     Require(node != nullptr, "attention must build a backward node");
-    const auto expected_output = ReferenceAttention(kInputs);
-    ExpectNear(output, expected_output.data() + first, count, "attention forward differs from FP64 reference");
-    const Tensor upstream = MakeTensor(kGrad, true).narrow(0, cached_token_len, query_len);
+    const auto expected_output = ReferenceAttention(samples);
+    Require(output.dtype() == dtype, "attention output dtype");
+    ExpectNear(output.to(kFloat), expected_output.data() + first, count, "attention forward differs from FP64 reference", tolerance);
+    const Tensor upstream = MakeTensor(grad_values, true, dtype).narrow(0, cached_token_len, query_len);
     if (cached_token_len > 0) {
         // 模拟缓存复用：反向应读到前向时的历史数据，而不是清零后的缓存。
         cache.k.zero_();
@@ -147,19 +158,20 @@ void CheckAttention(int cached_token_len) {
     constexpr float epsilon = 1e-3f;
     for (std::size_t which = 0; which < inputs.size(); ++which) {
         ReferenceValues expected{};
-        auto perturbed = kInputs;
+        auto perturbed = samples;
         for (int i = first; i < kSize; ++i) {
-            const float plus = kInputs[which][i] + epsilon;
-            const float minus = kInputs[which][i] - epsilon;
+            const float plus = samples[which][i] + epsilon;
+            const float minus = samples[which][i] - epsilon;
             perturbed[which][i] = plus;
-            const double a = Objective(perturbed, cached_token_len);
+            const double a = Objective(perturbed, cached_token_len, grad_values);
             perturbed[which][i] = minus;
-            const double b = Objective(perturbed, cached_token_len);
-            perturbed[which][i] = kInputs[which][i];
+            const double b = Objective(perturbed, cached_token_len, grad_values);
+            perturbed[which][i] = samples[which][i];
             expected[i - first] = (a - b) / (static_cast<double>(plus) - minus);
         }
-        ExpectNear(inputs[which].grad(), expected.data(), count, "attention backward differs from finite difference");
-        ExpectNear(direct_grads.at(which), expected.data(), count, "attention backward with strided upstream");
+        Require(inputs[which].grad().dtype() == dtype && direct_grads.at(which).dtype() == dtype, "attention gradient dtype");
+        ExpectNear(inputs[which].grad().to(kFloat), expected.data(), count, "attention backward differs from finite difference", tolerance);
+        ExpectNear(direct_grads.at(which).to(kFloat), expected.data(), count, "attention backward with strided upstream", tolerance);
     }
 
     inputs[0].zero_();
@@ -203,6 +215,11 @@ int main() {
         CheckAttention(0);
         CheckAttention(1);
         CheckAttention(kLength - 1);
+        for (Dtype dtype : {Dtype::kFloat16, Dtype::kBFloat16}) {
+            CheckAttention(0, dtype);
+            CheckAttention(1, dtype, dtype);
+            CheckAttention(1, dtype, kFloat);
+        }
         CheckFutureMask();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

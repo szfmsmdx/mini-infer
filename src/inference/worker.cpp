@@ -9,24 +9,24 @@
 #include "inference/worker.h"
 #include "core/runtime/memory.h"
 #include "mini_infer/core/autograd/autograd.h"
-#include "mini_infer/io/checkpoint.h"
+#include "mini_infer/io/model_loader.h"
 #include "mini_infer/ops/sample.h"
 
 namespace mtensor {
 namespace {
 
-std::unique_ptr<CausalLM> LoadCausalLM(const std::filesystem::path& checkpoint_path, Device device) {
-    auto model = LoadCheckpoint(checkpoint_path, device).model;
+std::unique_ptr<CausalLM> LoadCausalLM(const std::filesystem::path& model_path, Device device) {
+    auto model = LoadModel(model_path, device);
     auto* lm = dynamic_cast<CausalLM*>(model.get());
-    if (!lm) throw std::invalid_argument("Worker requires a CausalLM checkpoint");
+    if (!lm) throw std::invalid_argument("Worker requires a CausalLM model");
     model.release();
     return std::unique_ptr<CausalLM>(lm);
 }
 
 } // namespace
 
-Worker::Worker(const std::filesystem::path& checkpoint_path, int max_batch_size, Device device)
-    : model_(LoadCausalLM(checkpoint_path, device)), model_config_(GetCommonModelConfig(model_->config())),
+Worker::Worker(const std::filesystem::path& model_path, int max_batch_size, Device device)
+    : model_(LoadCausalLM(model_path, device)), model_config_(GetCommonModelConfig(model_->config())),
       device_(device), logits_buffer_({max_batch_size, model_config_.vocab_size}, Dtype::kFloat32, device_) {}
 
 std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size) {
@@ -52,6 +52,17 @@ std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size)
     });
 }
 
+std::size_t ComputeKVCacheBudget(std::size_t available_bytes, std::size_t peak_bytes, double kv_cache_ratio) {
+    if (available_bytes <= peak_bytes) return 0;
+    const auto remaining = available_bytes - peak_bytes;
+    return kv_cache_ratio == 1 ? remaining : static_cast<std::size_t>(remaining * kv_cache_ratio);
+}
+
+std::size_t Worker::compute_kv_cache_budget(std::size_t max_seq_len, std::size_t block_size, double kv_cache_ratio) {
+    const auto peak = profile_run(max_seq_len, block_size);
+    return ComputeKVCacheBudget(AvailableDeviceMemoryBytes(device_), peak, kv_cache_ratio);
+}
+
 ModelOutput Worker::execute(const ModelInput& input) {
     const auto& batches = input.batches();
     if (batches.empty() || batches.size() > static_cast<std::size_t>(logits_buffer_.size(0))) {
@@ -72,7 +83,7 @@ ModelOutput Worker::execute(const ModelInput& input) {
     const Tensor logits = model_->forward(input);
     const auto& offsets = input.cu_seqlens_q();
     for (std::size_t i = 0; i < batches.size(); ++i) {
-        output.batches[i].logits.copy_(logits[offsets[i + 1] - 1]);
+        output.batches[i].logits.copy_(logits[offsets[i + 1] - 1].to(logits_buffer_.dtype()));
     }
     if (!sample_rows.empty()) {
         const Tensor token_ids = greedy_sample(logits_buffer_, sample_rows).to(Device::kCPU);

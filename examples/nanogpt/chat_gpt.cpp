@@ -7,17 +7,24 @@
 
 #include "gpt_cli.h"
 #include "gpt_generate.h"
-#include "mini_infer/io/checkpoint.h"
+#include "mini_infer/io/model_loader.h"
+#include "mini_infer/io/tokenizer_loader.h"
 
 int main(int argc, char** argv) {
     using namespace mtensor;
     try {
         const auto config_path = ConfigPath(argc, argv);
         const auto root = ReadYamlConfig(config_path);
-        const auto model_dir = ReadPath(ReadBaseModel(root), "model_dir", config_path);
+        const auto base = ReadBaseModel(root);
+        const auto model_dir = ReadPath(base, "model_dir", config_path);
         const auto inference = ReadInference(root);
         const auto initial_prompt = root["prompt"].as<std::string>("");
-        auto [model, tokenizer] = LoadCheckpoint(model_dir, inference.device);
+        auto model = LoadModel(model_dir, inference.device);
+        const auto tokenizer_path = base["tokenizer_dir"] ? ReadPath(base, "tokenizer_dir", config_path) : model_dir;
+        auto tokenizer = LoadTokenizer(tokenizer_path);
+        if (tokenizer->vocab_size() != GetCommonModelConfig(model->config()).vocab_size) {
+            throw std::invalid_argument("Tokenizer vocabulary differs from model config");
+        }
         auto& lm = dynamic_cast<CausalLM&>(*model);
         std::mt19937 rng(1338);
         if (!initial_prompt.empty()) {

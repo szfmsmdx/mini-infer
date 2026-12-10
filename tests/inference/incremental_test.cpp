@@ -15,7 +15,7 @@
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/core/runtime/memory_pool.h"
 #include "mini_infer/config/config_parser.h"
-#include "mini_infer/config/inference_config.h"
+#include "mini_infer/config/inference_config/inference_config.h"
 #include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/ops/attention.h"
 #include "mini_infer/ops/position_embedding.h"
@@ -81,9 +81,29 @@ void CheckProfileMemoryPeak(Device device) {
     Check(MeasureDeviceMemoryPeak(device, [] {}) == 0, "profiling can restart after a failed forward");
 }
 
+void CheckBlockPoolStorage(Device device) {
+    const auto stats = [device] { return device == Device::kCPU ? GetCPUMemoryStats() : GetCUDAMemoryStats(); };
+    const auto before = stats();
+    {
+        // 每页 64 字节；CUDA 页起点按 256 字节对齐。
+        BlockManager blocks(512, kBlockSize, 1, 2, Dtype::kFloat32, device);
+        const std::size_t stride = device == Device::kCPU ? 64 : 256;
+        Check(blocks.num_blocks() == 512 / stride, "profile budget includes block alignment");
+        const auto ids = blocks.allocate_block(blocks.num_blocks()).value();
+        const auto addresses = blocks.block_addresses(ids, 0);
+        const auto base = reinterpret_cast<std::uintptr_t>(addresses.front());
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            Check(reinterpret_cast<std::uintptr_t>(addresses[i]) == base + ids[i] * stride, "KV page address by block ID");
+        }
+        Check(stats().allocations == before.allocations + 1, "KV pages share one allocator allocation");
+    }
+    Check(stats().allocated_bytes == before.allocated_bytes, "destroying the pool releases its storage");
+}
+
 BlockManager MakeBlockPool(const GPTConfig& config, std::size_t count, Device device) {
     const auto page_bytes = 2 * kBlockSize * config.layers * config.channels * dtype_size(Dtype::kFloat32);
-    return BlockManager(count * page_bytes, kBlockSize, config.layers, config.channels, Dtype::kFloat32, device);
+    return BlockManager(count * AlignBlockSize(device, page_bytes), kBlockSize, config.layers, config.channels,
+                        Dtype::kFloat32, device);
 }
 
 void CheckBlockNear(const BlockManager& blocks, const float* actual, const float* expected, std::size_t tokens,
@@ -114,12 +134,18 @@ void CheckConfig(const std::filesystem::path& path) {
 
     const auto setting = YAML::Load("{scheduler: {max_batch_size: 1}, generation: {max_new_token: 0}}");
     const auto defaults = InferenceConfig::load_from_yaml(setting);
-    Check(defaults.max_seq_len == 1024 && defaults.max_new_token == 0, "inference defaults");
+    Check(defaults.max_seq_len == 1024 && defaults.max_new_token == 0 && defaults.kv_cache_ratio == 0.9,
+          "inference defaults");
     auto custom = YAML::Clone(setting);
     custom["block_manager"]["block_size"] = 8;
-    custom["block_manager"]["kv_cache_budget_bytes"] = 32768;
+    custom["block_manager"]["kv_cache_ratio"] = 0.75;
     const auto cache_config = InferenceConfig::load_from_yaml(custom);
-    Check(cache_config.block_size == 8 && cache_config.kv_cache_budget_bytes == 32768, "YAML block manager options");
+    Check(cache_config.block_size == 8 && cache_config.kv_cache_ratio == 0.75, "YAML block manager options");
+    for (const double invalid_ratio : {0.0, -0.25, 1.01, std::numeric_limits<double>::quiet_NaN()}) {
+        auto invalid = defaults;
+        invalid.kv_cache_ratio = invalid_ratio;
+        CheckThrows<std::invalid_argument>([&] { invalid.validate(); }, "invalid KV cache ratio");
+    }
     custom["block_manager"]["block_size"] = 0;
     CheckThrows<std::invalid_argument>([&] { InferenceConfig::load_from_yaml(custom); }, "zero block size");
     CheckThrows<std::runtime_error>([&] { ReadYamlConfig(path.string() + ".missing"); }, "missing YAML file");
@@ -295,7 +321,22 @@ void CheckPagedBackward(Device device) {
     paged_causal_attention(prefix_k, prefix_k, prefix_v, 2, prefix, 0);
     const ModelInput input({{Tensor({2}, Dtype::kInt32, device), 5, first_addresses, true},
                             {Tensor({3}, Dtype::kInt32, device), 0, second_addresses, false}});
+    const auto& queries = input.block_queries();
+    Check(queries.size() == 5 && input.block_addresses().size() == 3, "packed block table size");
+    for (std::size_t row = 0; row < queries.size(); ++row) {
+        Check(queries[row].block_start == (row < 2 ? 0u : 2u) &&
+                  queries[row].position == (row < 2 ? 5 + row : row - 2),
+              "packed block query mapping");
+    }
     Tensor q = matrix(5, 7), k = matrix(5, 11), v = matrix(5, 13);
+    CheckThrows<std::invalid_argument>([&] {
+        paged_causal_attention(q, k.narrow(1, 0, 3), v.narrow(1, 0, 3), 2, input, 0);
+    },
+                                       "KV channels must contain whole heads");
+    CheckThrows<std::invalid_argument>([&] {
+        paged_causal_attention(q, k, Tensor(v.shape(), Dtype::kInt32, device), 2, input, 0);
+    },
+                                       "V must match the attention dtype");
     Tensor q_ref = q.clone(), k_ref = k.clone(), v_ref = v.clone();
     for (auto* tensor : {&q, &k, &v, &q_ref, &k_ref, &v_ref}) tensor->requires_grad_(true);
     const auto& offsets = input.cu_seqlens_q();
@@ -366,6 +407,7 @@ int main(int argc, char* argv[]) {
 #endif
         CheckConfig(argv[1]);
         CheckProfileMemoryPeak(device);
+        CheckBlockPoolStorage(device);
         CheckIncrementalForward(device);
         CheckBatchDecode(device);
         CheckPagedBatchForward(device);

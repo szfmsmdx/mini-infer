@@ -5,16 +5,23 @@
 #include <vector>
 
 #include "mini_infer/core/tensor/tensor.h"
+#include "backend/common/dtype_dispatch.h"
 #include "backend/dispatch.h"
 #include "mini_infer/inference/model_input.h"
 
 namespace mtensor {
 namespace {
 
+template <typename T>
 float ReadMatrix(const Tensor& x, int row, int col) {
-    const auto* data = static_cast<const float*>(x.data_ptr());
-    return data[static_cast<std::size_t>(row) * x.stride()[0] +
-                static_cast<std::size_t>(col) * x.stride()[1]];
+    const auto* data = static_cast<const T*>(x.data_ptr());
+    return static_cast<float>(data[static_cast<std::size_t>(row) * x.stride()[0] +
+                                   static_cast<std::size_t>(col) * x.stride()[1]]);
+}
+
+template <typename T, typename CacheT>
+float ReadKV(const Tensor& current, const Tensor& cache, int history, int pos, int col) {
+    return pos < history ? ReadMatrix<CacheT>(cache, pos, col) : ReadMatrix<T>(current, pos - history, col);
 }
 
 }  // namespace
@@ -38,54 +45,54 @@ void CausalAttentionCPU(const Tensor& q, const Tensor& k, const Tensor& v, int h
     const int head_width = channels / heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_width));
     auto* prob_data = static_cast<float*>(prob.data_ptr());
-    auto* result = static_cast<float*>(output.data_ptr());
     std::fill(prob_data, prob_data + prob.numel(), 0.0f);
 
-    for (int head = 0; head < heads; ++head) {
-        const int head_start = head * head_width;
-        for (int row = 0; row < query_len; ++row) {
-            const int visible_kv_len = cached_token_len + row + 1;
-            float* prob_row = prob_data +
-                              (static_cast<std::size_t>(head) * query_len + row) * total_kv_len;
+    DispatchAttentionDtypes(q.dtype(), k_cache.dtype(), [&](auto input_tag, auto cache_tag) {
+        using T = typename decltype(input_tag)::type;
+        using CacheT = typename decltype(cache_tag)::type;
+        auto* result = static_cast<T*>(output.data_ptr());
+        for (int head = 0; head < heads; ++head) {
+            const int head_start = head * head_width;
+            const int kv_start = (head / (channels / k.size(1))) * head_width;
+            for (int row = 0; row < query_len; ++row) {
+                const int visible_kv_len = cached_token_len + row + 1;
+                float* prob_row = prob_data +
+                                  (static_cast<std::size_t>(head) * query_len + row) * total_kv_len;
 
-            // 注意力得分：先读缓存里的 K，再读本轮截至当前位置的 K。
-            float maximum = -std::numeric_limits<float>::infinity();
-            for (int key = 0; key < visible_kv_len; ++key) {
-                const bool from_cache = key < cached_token_len;
-                const Tensor& keys = from_cache ? k_cache : k;
-                const int key_row = from_cache ? key : key - cached_token_len;
-                float dot = 0.0f;
-                for (int col = 0; col < head_width; ++col) {
-                    dot += ReadMatrix(q, row, head_start + col) *
-                           ReadMatrix(keys, key_row, head_start + col);
+                // 注意力得分：先读缓存里的 K，再读本轮截至当前位置的 K。
+                float maximum = -std::numeric_limits<float>::infinity();
+                for (int key = 0; key < visible_kv_len; ++key) {
+                    float dot = 0.0f;
+                    for (int col = 0; col < head_width; ++col) {
+                        dot += ReadMatrix<T>(q, row, head_start + col) *
+                               ReadKV<T, CacheT>(k, k_cache, cached_token_len, key, kv_start + col);
+                    }
+                    prob_row[key] = dot * scale;
+                    maximum = std::max(maximum, prob_row[key]);
                 }
-                prob_row[key] = dot * scale;
-                maximum = std::max(maximum, prob_row[key]);
-            }
 
-            // Softmax：只归一化可见位置，被 mask 的列保持为 0。
-            float denominator = 0.0f;
-            for (int key = 0; key < visible_kv_len; ++key) {
-                prob_row[key] = std::exp(prob_row[key] - maximum);
-                denominator += prob_row[key];
-            }
-            for (int key = 0; key < visible_kv_len; ++key) {
-                prob_row[key] /= denominator;
-            }
+                // Softmax：只归一化可见位置，被 mask 的列保持为 0。
+                float denominator = 0.0f;
+                for (int key = 0; key < visible_kv_len; ++key) {
+                    prob_row[key] = std::exp(prob_row[key] - maximum);
+                    denominator += prob_row[key];
+                }
+                for (int key = 0; key < visible_kv_len; ++key) {
+                    prob_row[key] /= denominator;
+                }
 
-            // 输出：用 softmax 权重对历史和本轮的 V 加权求和。
-            float* output_row = result + static_cast<std::size_t>(row) * channels + head_start;
-            std::fill(output_row, output_row + head_width, 0.0f);
-            for (int key = 0; key < visible_kv_len; ++key) {
-                const bool from_cache = key < cached_token_len;
-                const Tensor& values = from_cache ? v_cache : v;
-                const int value_row = from_cache ? key : key - cached_token_len;
+                // 输出：用 softmax 权重对历史和本轮的 V 加权求和。
+                auto* output_row = result + static_cast<std::size_t>(row) * channels + head_start;
                 for (int col = 0; col < head_width; ++col) {
-                    output_row[col] += prob_row[key] * ReadMatrix(values, value_row, head_start + col);
+                    float sum = 0;
+                    for (int key = 0; key < visible_kv_len; ++key) {
+                        sum += prob_row[key] * ReadKV<T, CacheT>(v, v_cache, cached_token_len, key, kv_start + col);
+                    }
+                    output_row[col] = static_cast<T>(sum);
                 }
             }
         }
-    }
+    });
 }
 
 void CausalAttentionGradCPU(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
@@ -104,56 +111,63 @@ void CausalAttentionGradCPU(const Tensor& q, const Tensor& k, const Tensor& v, i
     const int head_width = channels / heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_width));
     const auto* prob_data = static_cast<const float*>(prob.data_ptr());
-    auto* dq_data = static_cast<float*>(dq.data_ptr());
-    auto* dk_data = static_cast<float*>(dk.data_ptr());
-    auto* dv_data = static_cast<float*>(dv.data_ptr());
-    std::fill(dq_data, dq_data + dq.numel(), 0.0f);
-    std::vector<float> prob_grad(total_kv_len);
-
-    for (int head = 0; head < heads; ++head) {
-        const int head_start = head * head_width;
-        for (int row = 0; row < query_len; ++row) {
-            const int visible_kv_len = cached_token_len + row + 1;
-            const float* prob_row = prob_data +
-                                    (static_cast<std::size_t>(head) * query_len + row) * total_kv_len;
-
-            // V 加权求和的反向：dP = dOutput · V，同时累加 Softmax 所需的 sum(P * dP)。
-            float weighted_prob_grad = 0.0f;
-            for (int key = 0; key < visible_kv_len; ++key) {
-                const bool from_cache = key < cached_token_len;
-                const Tensor& values = from_cache ? v_cache : v;
-                const int value_row = from_cache ? key : key - cached_token_len;
-                float dot = 0.0f;
-                for (int col = 0; col < head_width; ++col) {
-                    dot += ReadMatrix(output_grad, row, head_start + col) *
-                           ReadMatrix(values, value_row, head_start + col);
+    // 同一 KV 头的多个 Q 头共享 K/V 梯度，按 KV 头复用 FP32 累加缓冲区。
+    const int group_size = channels / k.size(1);
+    const auto kv_head_elements = static_cast<std::size_t>(query_len) * head_width;
+    std::vector<float> dk_head(kv_head_elements), dv_head(kv_head_elements);
+    std::vector<float> dp(total_kv_len), dq_row(head_width);
+    DispatchAttentionDtypes(q.dtype(), k_cache.dtype(), [&](auto input_tag, auto cache_tag) {
+        using T = typename decltype(input_tag)::type;
+        using CacheT = typename decltype(cache_tag)::type;
+        auto* dq_data = static_cast<T*>(dq.data_ptr());
+        auto* dk_data = static_cast<T*>(dk.data_ptr());
+        auto* dv_data = static_cast<T*>(dv.data_ptr());
+        for (int kv_head = 0; kv_head < heads / group_size; ++kv_head) {
+            const int kv_col = kv_head * head_width;
+            std::fill(dk_head.begin(), dk_head.end(), 0.0f);
+            std::fill(dv_head.begin(), dv_head.end(), 0.0f);
+            for (int head = kv_head * group_size; head < (kv_head + 1) * group_size; ++head) {
+                const int q_col = head * head_width;
+                for (int row = 0; row < query_len; ++row) {
+                    const int visible = cached_token_len + row + 1;
+                    const auto* p = prob_data + (static_cast<std::size_t>(head) * query_len + row) * total_kv_len;
+                    float weighted_dp = 0;
+                    for (int key = 0; key < visible; ++key) {
+                        float dot = 0;
+                        for (int col = 0; col < head_width; ++col) {
+                            dot += ReadMatrix<T>(output_grad, row, q_col + col) *
+                                   ReadKV<T, CacheT>(v, v_cache, cached_token_len, key, kv_col + col);
+                        }
+                        dp[key] = dot;
+                        weighted_dp += p[key] * dot;
+                    }
+                    std::fill(dq_row.begin(), dq_row.end(), 0.0f);
+                    for (int key = 0; key < visible; ++key) {
+                        const float ds = scale * p[key] * (dp[key] - weighted_dp);
+                        for (int col = 0; col < head_width; ++col) {
+                            dq_row[col] += ds * ReadKV<T, CacheT>(k, k_cache, cached_token_len, key, kv_col + col);
+                        }
+                        if (key < cached_token_len) continue;
+                        const auto offset = static_cast<std::size_t>(key - cached_token_len) * head_width;
+                        for (int col = 0; col < head_width; ++col) {
+                            dk_head[offset + col] += ds * ReadMatrix<T>(q, row, q_col + col);
+                            dv_head[offset + col] += p[key] * ReadMatrix<T>(output_grad, row, q_col + col);
+                        }
+                    }
+                    auto* out = dq_data + static_cast<std::size_t>(row) * channels + q_col;
+                    for (int col = 0; col < head_width; ++col) out[col] = static_cast<T>(dq_row[col]);
                 }
-                prob_grad[key] = dot;
-                weighted_prob_grad += prob_row[key] * dot;
             }
-
-            // Softmax 和点积的反向：所有可见 K 都参与 dQ。
-            float* dq_row = dq_data + static_cast<std::size_t>(row) * channels + head_start;
-            for (int key = 0; key < visible_kv_len; ++key) {
-                const bool from_cache = key < cached_token_len;
-                const Tensor& keys = from_cache ? k_cache : k;
-                const int key_row = from_cache ? key : key - cached_token_len;
-                const float weight = prob_row[key];
-                const float dot_grad = (weight * scale) * (prob_grad[key] - weighted_prob_grad);
+            for (int row = 0; row < query_len; ++row) {
+                const auto src = static_cast<std::size_t>(row) * head_width;
+                const auto dst = static_cast<std::size_t>(row) * k.size(1) + kv_col;
                 for (int col = 0; col < head_width; ++col) {
-                    dq_row[col] += dot_grad * ReadMatrix(keys, key_row, head_start + col);
-                }
-
-                // 历史 KV 当作常量，只把梯度写回本轮的 K/V 行。
-                if (from_cache) continue;
-                const std::size_t kv_offset = static_cast<std::size_t>(key_row) * channels + head_start;
-                for (int col = 0; col < head_width; ++col) {
-                    dk_data[kv_offset + col] += dot_grad * ReadMatrix(q, row, head_start + col);
-                    dv_data[kv_offset + col] += weight * ReadMatrix(output_grad, row, head_start + col);
+                    dk_data[dst + col] = static_cast<T>(dk_head[src + col]);
+                    dv_data[dst + col] = static_cast<T>(dv_head[src + col]);
                 }
             }
         }
-    }
+    });
 }
 
 void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
@@ -163,11 +177,10 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
     const auto& cu_seqlens_q = input.cu_seqlens_q();
     const auto channels = static_cast<std::size_t>(q.size(1));
     const auto head_width = channels / heads;
-    const auto value_offset = block_size * channels;
+    const auto kv_channels = static_cast<std::size_t>(k.size(1));
+    const auto group_size = channels / kv_channels;
+    const auto value_offset = block_size * kv_channels;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_width));
-    const auto* queries = static_cast<const float*>(q.data_ptr());
-    const auto* keys = static_cast<const float*>(k.data_ptr());
-    const auto* values = static_cast<const float*>(v.data_ptr());
     auto* result = static_cast<float*>(output.data_ptr());
 
     std::size_t max_kv_len = 0;
@@ -182,50 +195,61 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
         return;
     }
 
-    for (std::size_t i = 0; i < batches.size(); ++i) {
-        const auto kv_len = batches[i].kv_len();
-        const auto& block_addresses = batches[i].block_addresses();
-        const auto start = static_cast<std::size_t>(cu_seqlens_q[i]);
-        const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1]) - start;
-        const auto key_at = [&](std::size_t pos) {
-            return block_addresses[pos / block_size] + layer_offset + (pos % block_size) * channels;
-        };
+    DispatchFloatingDtypes(q.dtype(), [&](auto tag) {
+        using T = typename decltype(tag)::type;
+        const auto* queries = static_cast<const T*>(q.data_ptr());
+        const auto* keys = static_cast<const T*>(k.data_ptr());
+        const auto* values = static_cast<const T*>(v.data_ptr());
 
-        for (std::size_t row = 0; row < query_len; ++row) {
-            auto* key_row = key_at(kv_len + row);
-            std::copy_n(keys + (start + row) * channels, channels, key_row);
-            std::copy_n(values + (start + row) * channels, channels, key_row + value_offset);
-        }
+        for (std::size_t i = 0; i < batches.size(); ++i) {
+            const auto kv_len = batches[i].kv_len();
+            const auto& block_addresses = batches[i].block_addresses();
+            const auto start = static_cast<std::size_t>(cu_seqlens_q[i]);
+            const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1]) - start;
+            const auto key_at = [&](std::size_t pos) {
+                return block_addresses[pos / block_size] + layer_offset + (pos % block_size) * kv_channels;
+            };
 
-        for (std::size_t row = 0; row < query_len; ++row) {
-            const auto visible = kv_len + row + 1;
-            for (int head = 0; head < heads; ++head) {
-                const auto offset = (start + row) * channels + head * head_width;
-                const auto* query = queries + offset;
-                float maximum = -std::numeric_limits<float>::infinity();
-                for (std::size_t pos = 0; pos < visible; ++pos) {
-                    const auto* key = key_at(pos) + head * head_width;
-                    float dot = 0.0f;
-                    for (std::size_t col = 0; col < head_width; ++col) dot += query[col] * key[col];
-                    scores[pos] = dot * scale;
-                    maximum = std::max(maximum, scores[pos]);
+            for (std::size_t row = 0; row < query_len; ++row) {
+                auto* key_row = key_at(kv_len + row);
+                const auto src = (start + row) * kv_channels;
+                for (std::size_t col = 0; col < kv_channels; ++col) {
+                    key_row[col] = static_cast<float>(keys[src + col]);
+                    key_row[value_offset + col] = static_cast<float>(values[src + col]);
                 }
+            }
 
-                float denominator = 0.0f;
-                for (std::size_t pos = 0; pos < visible; ++pos) {
-                    scores[pos] = std::exp(scores[pos] - maximum);
-                    denominator += scores[pos];
-                }
-                auto* out = result + offset;
-                std::fill_n(out, head_width, 0.0f);
-                for (std::size_t pos = 0; pos < visible; ++pos) {
-                    const auto* value = key_at(pos) + value_offset + head * head_width;
-                    const float weight = scores[pos] / denominator;
-                    for (std::size_t col = 0; col < head_width; ++col) out[col] += weight * value[col];
+            for (std::size_t row = 0; row < query_len; ++row) {
+                const auto visible = kv_len + row + 1;
+                for (int head = 0; head < heads; ++head) {
+                    const auto offset = (start + row) * channels + head * head_width;
+                    const auto kv_offset = (head / group_size) * head_width;
+                    const auto* query = queries + offset;
+                    float maximum = -std::numeric_limits<float>::infinity();
+                    for (std::size_t pos = 0; pos < visible; ++pos) {
+                        const auto* key = key_at(pos) + kv_offset;
+                        float dot = 0.0f;
+                        for (std::size_t col = 0; col < head_width; ++col) dot += static_cast<float>(query[col]) * key[col];
+                        scores[pos] = dot * scale;
+                        maximum = std::max(maximum, scores[pos]);
+                    }
+
+                    float denominator = 0.0f;
+                    for (std::size_t pos = 0; pos < visible; ++pos) {
+                        scores[pos] = std::exp(scores[pos] - maximum);
+                        denominator += scores[pos];
+                    }
+                    auto* out = result + offset;
+                    std::fill_n(out, head_width, 0.0f);
+                    for (std::size_t pos = 0; pos < visible; ++pos) {
+                        const auto* value = key_at(pos) + value_offset + kv_offset;
+                        const float weight = scores[pos] / denominator;
+                        for (std::size_t col = 0; col < head_width; ++col) out[col] += weight * value[col];
+                    }
                 }
             }
         }
-    }
+    });
 }
 
 }  // namespace mtensor
