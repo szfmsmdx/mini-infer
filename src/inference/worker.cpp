@@ -83,7 +83,7 @@ ModelOutput Worker::execute(const ModelInput& input) {
     const Tensor logits = model_->forward(input);
     const auto& offsets = input.cu_seqlens_q();
     for (std::size_t i = 0; i < batches.size(); ++i) {
-        output.batches[i].logits.copy_(logits[offsets[i + 1] - 1]);
+        output.batches[i].logits.copy_(logits[offsets[i + 1] - 1].to(logits_buffer_.dtype()));
     }
     if (!sample_rows.empty()) {
         const Tensor token_ids = greedy_sample(logits_buffer_, sample_rows).to(Device::kCPU);

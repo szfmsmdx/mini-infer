@@ -1,6 +1,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <nlohmann/json.hpp>
 
 #include "mini_infer/config/model_config/llama_config.h"
@@ -26,6 +27,7 @@ LlamaConfig LlamaConfig::load_from_json(const nlohmann::json& fields) {
     config.rope_theta = fields.value("rope_theta", config.rope_theta);
     config.rope_interleaved = fields.value("rope_interleaved", config.rope_interleaved);
     config.tie_word_embeddings = fields.value("tie_word_embeddings", config.tie_word_embeddings);
+    config.dtype = parse_dtype(fields.value("dtype", fields.value("torch_dtype", std::string("float32"))));
     config.validate();
     return config;
 }
@@ -44,7 +46,7 @@ void LlamaConfig::validate() const {
 }
 
 nlohmann::json LlamaConfig::to_json() const {
-    return {{"model_type", model_type}, {"vocab_size", vocab_size}, {"max_position_embeddings", context_length}, {"hidden_size", channels}, {"num_attention_heads", heads}, {"head_dim", head_dim}, {"num_hidden_layers", layers}, {"intermediate_size", intermediate_size}, {"num_key_value_heads", num_key_value_heads}, {"rms_norm_eps", rms_norm_eps}, {"rope_theta", rope_theta}, {"rope_interleaved", rope_interleaved}, {"tie_word_embeddings", tie_word_embeddings}};
+    return {{"model_type", model_type}, {"torch_dtype", dtype_name(dtype)}, {"vocab_size", vocab_size}, {"max_position_embeddings", context_length}, {"hidden_size", channels}, {"num_attention_heads", heads}, {"head_dim", head_dim}, {"num_hidden_layers", layers}, {"intermediate_size", intermediate_size}, {"num_key_value_heads", num_key_value_heads}, {"rms_norm_eps", rms_norm_eps}, {"rope_theta", rope_theta}, {"rope_interleaved", rope_interleaved}, {"tie_word_embeddings", tie_word_embeddings}};
 }
 
 } // namespace mtensor

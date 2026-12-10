@@ -162,14 +162,17 @@ void CheckConfigDispatch(const fs::path& path) {
     ExpectError("Unsupported model: unknown", [&] { (void)LoadModel(path, Device::kCPU); });
 }
 
-void CheckLlama(const fs::path& directory, bool tied) {
+void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloat32) {
     NoGradGuard no_grad;
     // 显式 head_dim = 4，不等于 hidden_size / heads = 6。
-    const auto config = LlamaConfig::load_from_json({{"vocab_size", 16}, {"max_position_embeddings", 12}, {"hidden_size", 24}, {"num_hidden_layers", 2}, {"num_attention_heads", 4}, {"head_dim", 4}, {"num_key_value_heads", 2}, {"intermediate_size", 32}, {"tie_word_embeddings", tied}});
+    const auto config = LlamaConfig::load_from_json({{"vocab_size", 16}, {"max_position_embeddings", 12}, {"hidden_size", 24}, {"num_hidden_layers", 2}, {"num_attention_heads", 4}, {"head_dim", 4}, {"num_key_value_heads", 2}, {"intermediate_size", 32}, {"tie_word_embeddings", tied}, {"torch_dtype", dtype_name(dtype)}});
     const auto common = GetCommonModelConfig(config);
     Check(common.head_dim == 4 && common.num_key_value_heads == 2, "Llama must preserve explicit head dimensions");
     Llama model(config, kLoadDevice);
     const auto params = model.named_parameters();
+    for (const auto& parameter : params) {
+        Check(parameter.second.dtype() == dtype, "Llama parameter dtype differs from config");
+    }
     const auto has_weight = [&](const char* name, const std::vector<int>& shape) {
         return std::any_of(params.begin(), params.end(), [&](const auto& p) {
             return p.first == name && p.second.shape() == shape;
@@ -195,9 +198,11 @@ void CheckLlama(const fs::path& directory, bool tied) {
         return ModelInput({{Tensor(ids + start, {count}, Dtype::kInt32, kLoadDevice),
                             static_cast<std::size_t>(start), pages, start != 0}});
     };
-    const Tensor full = model.forward(input(0, 5, full_pages)).to(Device::kCPU);
-    const Tensor prefix = llama.forward(input(0, 4, split_pages)).to(Device::kCPU);
-    const Tensor decode = llama.forward(input(4, 1, split_pages)).to(Device::kCPU);
+    const Tensor logits = model.forward(input(0, 5, full_pages));
+    Check(logits.dtype() == dtype, "Llama logits dtype differs from config");
+    const Tensor full = logits.to(Dtype::kFloat32).to(Device::kCPU);
+    const Tensor prefix = llama.forward(input(0, 4, split_pages)).to(Dtype::kFloat32).to(Device::kCPU);
+    const Tensor decode = llama.forward(input(4, 1, split_pages)).to(Dtype::kFloat32).to(Device::kCPU);
     Check(full.shape() == std::vector<int>{5, 16}, "Llama logits shape");
     for (int row = 0; row < 5; ++row) {
         const auto* actual = row < 4 ? static_cast<const float*>(prefix.data_ptr()) + row * 16
@@ -572,6 +577,7 @@ int main() {
         CheckConfigDispatch(directory / "config.json");
         CheckLlama(directory / "llama-tied", true);
         CheckLlama(directory / "llama-untied", false);
+        CheckLlama(directory / "llama-bf16", true, Dtype::kBFloat16);
         TestModelRoundTrip(directory / "exported");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -37,7 +37,7 @@ Tensor Matrix(int rows, int seed, Device device, int channels = kChannels) {
 }
 
 std::vector<float> Values(const Tensor& tensor) {
-    const Tensor host = tensor.to(Device::kCPU).contiguous();
+    const Tensor host = tensor.to(Dtype::kFloat32).to(Device::kCPU).contiguous();
     const auto* data = static_cast<const float*>(host.data_ptr());
     return {data, data + host.numel()};
 }
@@ -53,7 +53,7 @@ json PackedRoPE(Device device, bool interleaved = true) {
     return {{"interleaved", interleaved}, {"offsets", offsets}, {"positions", positions}, {"input", Values(x)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dx", Values(x.grad())}};
 }
 
-json PagedAttention(Device device, int heads, int kv_heads, int decode_rows) {
+json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dtype dtype = Dtype::kFloat32) {
     constexpr int head_dim = kChannels / kHeads;
     const int q_dim = heads * head_dim, kv_dim = kv_heads * head_dim;
     const auto page_bytes = 2 * kBlockSize * kv_dim * dtype_size(Dtype::kFloat32);
@@ -68,12 +68,17 @@ json PagedAttention(Device device, int heads, int kv_heads, int decode_rows) {
     const ModelInput input({{Tensor({decode_rows}, Dtype::kInt32, device), 5, first, true},
                             {Tensor({3}, Dtype::kInt32, device), 0, second, false}});
     const int rows = decode_rows + 3;
-    auto q = Matrix(rows, 7, device, q_dim), k = Matrix(rows, 11, device, kv_dim), v = Matrix(rows, 13, device, kv_dim);
+    auto q = Matrix(rows, 7, device, q_dim).to(dtype);
+    auto k = Matrix(rows, 11, device, kv_dim).to(dtype);
+    auto v = Matrix(rows, 13, device, kv_dim).to(dtype);
     for (auto* tensor : {&q, &k, &v}) tensor->requires_grad_(true);
-    const Tensor upstream = Matrix(rows, 9, device, q_dim);
+    const Tensor upstream = Matrix(rows, 9, device, q_dim).to(dtype);
     const Tensor output = paged_causal_attention(q, k, v, heads, input, 0);
     RunBackward(output, upstream);
-    return {{"heads", heads}, {"kv_heads", kv_heads}, {"head_dim", head_dim}, {"offsets", input.cu_seqlens_q()}, {"prefix_k", Values(prefix_k)}, {"prefix_v", Values(prefix_v)}, {"q", Values(q)}, {"k", Values(k)}, {"v", Values(v)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dq", Values(q.grad())}, {"dk", Values(k.grad())}, {"dv", Values(v.grad())}};
+    if (output.dtype() != dtype || q.grad().dtype() != dtype || k.grad().dtype() != dtype || v.grad().dtype() != dtype) {
+        throw std::runtime_error("paged attention must preserve the input dtype");
+    }
+    return {{"dtype", dtype_name(dtype)}, {"heads", heads}, {"kv_heads", kv_heads}, {"head_dim", head_dim}, {"offsets", input.cu_seqlens_q()}, {"prefix_k", Values(prefix_k)}, {"prefix_v", Values(prefix_v)}, {"q", Values(q)}, {"k", Values(k)}, {"v", Values(v)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dq", Values(q.grad())}, {"dk", Values(k.grad())}, {"dv", Values(v.grad())}};
 }
 
 json PagedGPT(Device device) {
@@ -139,7 +144,9 @@ int main(int argc, char* argv[]) {
 
         std::ofstream output{std::filesystem::path(argv[1])};
         output.exceptions(std::ios::failbit | std::ios::badbit);
-        const json result{{"device", device_name}, {"heads", kHeads}, {"channels", kChannels}, {"packed_rope", PackedRoPE(device)}, {"split_rope", PackedRoPE(device, false)}, {"paged_attention", PagedAttention(device, kHeads, kHeads, 2)}, {"paged_gqa", PagedAttention(device, 9, 3, 1)}, {"paged_gpt", PagedGPT(device)}};
+        json result{{"device", device_name}, {"heads", kHeads}, {"channels", kChannels}, {"packed_rope", PackedRoPE(device)}, {"split_rope", PackedRoPE(device, false)}, {"paged_attention", PagedAttention(device, kHeads, kHeads, 2)}, {"paged_gqa", PagedAttention(device, 9, 3, 1)}, {"paged_gpt", PagedGPT(device)}};
+        result["paged_gqa_fp16"] = PagedAttention(device, 9, 3, 2, Dtype::kFloat16);
+        result["paged_gqa_bf16"] = PagedAttention(device, 9, 3, 2, Dtype::kBFloat16);
         output << result << '\n';
         output.close();
     } catch (const std::exception& error) {

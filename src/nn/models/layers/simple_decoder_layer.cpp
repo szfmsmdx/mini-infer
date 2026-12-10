@@ -17,25 +17,25 @@ namespace mtensor {
 SimpleDecoderLayer::SimpleDecoderLayer(int channels, int heads, float norm_eps, int kv_cache_slot,
                                        Device device,
                                        const WeightInitializer& initializer,
-                                       const WeightInitializer& residual_initializer)
-    : Module("SimpleDecoderLayer"), heads_(heads), kv_cache_slot_(kv_cache_slot) {
+                                       const WeightInitializer& residual_initializer, Dtype dtype)
+    : Module("SimpleDecoderLayer", {}, dtype), heads_(heads), kv_cache_slot_(kv_cache_slot) {
     if (HeadWidth(channels, heads) % 2 != 0) {
         throw std::invalid_argument("SimpleDecoderLayer requires an even RoPE head width");
     }
     if (channels > std::numeric_limits<int>::max() / 4) {
         throw std::invalid_argument("SimpleDecoderLayer MLP width exceeds the Tensor dimension range");
     }
-    attention_norm_ = register_module("attention_norm", std::make_shared<RMSNorm>(channels, norm_eps, device));
-    q_ = register_module("q", std::make_shared<Linear>(channels, channels, false, device, initializer));
-    k_ = register_module("k", std::make_shared<Linear>(channels, channels, false, device, initializer));
-    v_ = register_module("v", std::make_shared<Linear>(channels, channels, false, device, initializer));
+    attention_norm_ = register_module("attention_norm", std::make_shared<RMSNorm>(channels, norm_eps, device, dtype));
+    q_ = register_module("q", std::make_shared<Linear>(channels, channels, false, device, initializer, dtype));
+    k_ = register_module("k", std::make_shared<Linear>(channels, channels, false, device, initializer, dtype));
+    v_ = register_module("v", std::make_shared<Linear>(channels, channels, false, device, initializer, dtype));
     attention_projection_ = register_module(
         "attention_projection",
-        std::make_shared<Linear>(channels, channels, false, device, residual_initializer));
-    mlp_norm_ = register_module("mlp_norm", std::make_shared<RMSNorm>(channels, norm_eps, device));
-    expand_ = register_module("expand", std::make_shared<Linear>(channels, 4 * channels, false, device, initializer));
+        std::make_shared<Linear>(channels, channels, false, device, residual_initializer, dtype));
+    mlp_norm_ = register_module("mlp_norm", std::make_shared<RMSNorm>(channels, norm_eps, device, dtype));
+    expand_ = register_module("expand", std::make_shared<Linear>(channels, 4 * channels, false, device, initializer, dtype));
     contract_ = register_module(
-        "contract", std::make_shared<Linear>(4 * channels, channels, false, device, residual_initializer));
+        "contract", std::make_shared<Linear>(4 * channels, channels, false, device, residual_initializer, dtype));
 }
 
 Tensor SimpleDecoderLayer::forward(const Tensor& x, const ModelInput& input) {

@@ -1,4 +1,4 @@
-"""Compare FP32 paged operators and GPT inference with dense PyTorch FP64 references."""
+"""Compare paged operators and GPT inference with dense PyTorch FP64 references."""
 
 import argparse
 import json
@@ -108,7 +108,7 @@ def main():
 
     atol, rtol = 2e-6, 2e-5
     report = {"device": args.device, "torch": torch.__version__, "atol": atol, "rtol": rtol, "checks": {}}
-    for name in ("packed_rope", "split_rope", "paged_attention", "paged_gqa", "paged_gpt"):
+    for name in ("packed_rope", "split_rope", "paged_attention", "paged_gqa", "paged_gqa_fp16", "paged_gqa_bf16", "paged_gpt"):
         case = data[name]
         if name == "paged_gpt":
             expected = gpt_reference(case, data["heads"], data["channels"])
@@ -116,11 +116,14 @@ def main():
             expected = rope_reference(case, data["heads"], data["channels"])
         else:
             expected = attention_reference(case)
+        case_rtol = rtol
+        if case.get("dtype") in ("float16", "bfloat16"):
+            case_rtol += torch.finfo(getattr(torch, case["dtype"])).eps / 2
         for stage, target in expected.items():
             actual = matrix(case[stage], target.shape[-1])
-            torch.testing.assert_close(actual, target, atol=atol, rtol=rtol, msg=f"{name}.{stage}")
+            torch.testing.assert_close(actual, target, atol=atol, rtol=case_rtol, msg=f"{name}.{stage}")
             maximum = (actual - target).abs().max().item()
-            report["checks"][f"{name}.{stage}"] = {"max_abs_error": maximum, "values": actual.numel()}
+            report["checks"][f"{name}.{stage}"] = {"max_abs_error": maximum, "values": actual.numel(), "rtol": case_rtol}
             print(f"{name}.{stage}: max_abs_error={maximum:.3g}")
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return 0

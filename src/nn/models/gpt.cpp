@@ -19,12 +19,12 @@ GPT::GPT(GPTConfig config, Device device, std::uint32_t seed)
     : GPT(config, device, std::mt19937(seed)) {}
 
 GPT::GPT(GPTConfig config, Device device, std::mt19937 rng)
-    : CausalLM("GPT"), config_(config) {
+    : CausalLM("GPT", {}, config.dtype), config_(config) {
     config_.validate();
     token_embedding_ = register_module("token_embedding", std::make_shared<Embedding>(
-        config_.vocab_size, config_.channels, device,
-        weight_init::make_normal_initializer(rng, kWeightStddev)));
-    final_norm_ = std::make_shared<RMSNorm>(config_.channels, kNormEps, device);
+                                                              config_.vocab_size, config_.channels, device,
+                                                              weight_init::make_normal_initializer(rng, kWeightStddev), dtype()));
+    final_norm_ = std::make_shared<RMSNorm>(config_.channels, kNormEps, device, dtype());
     const auto initializer = weight_init::make_normal_initializer(rng, kWeightStddev);
     const auto residual_initializer =
         weight_init::make_normal_initializer(rng, kWeightStddev / std::sqrt(2.0f * config_.layers));
@@ -32,7 +32,7 @@ GPT::GPT(GPTConfig config, Device device, std::mt19937 rng)
     for (int layer_idx = 0; layer_idx < config_.layers; ++layer_idx) {
         auto decoder = std::make_shared<SimpleDecoderLayer>(
             config_.channels, config_.heads, kNormEps, layer_idx, device,
-            initializer, residual_initializer);
+            initializer, residual_initializer, dtype());
         decoder_layers_.push_back(register_module("decoder_" + std::to_string(layer_idx), decoder));
     }
     register_module("final_norm", final_norm_);

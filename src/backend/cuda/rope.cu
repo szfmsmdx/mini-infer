@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include "mini_infer/ops/position_embedding.h"
@@ -13,8 +14,9 @@ unsigned int Blocks(std::size_t count) {
     return static_cast<unsigned int>((count + kThreads - 1) / kThreads);
 }
 
-__global__ void RoPEKernel(const float* x, int width, int head_width, float base, bool inverse,
-                           int pos_offset, bool interleaved, std::size_t pairs, float* output) {
+template <typename T>
+__global__ void RoPEKernel(const T* x, int width, int head_width, float base, bool inverse,
+                           int pos_offset, bool interleaved, std::size_t pairs, T* output) {
     const std::size_t pair = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (pair >= pairs) return;
     const auto pair_in_head = pair % (head_width / 2);
@@ -38,10 +40,15 @@ __global__ void RoPEKernel(const float* x, int width, int head_width, float base
 void RoPECUDA(const Tensor& x, int head_width, float base, bool inverse,
               int pos_offset, bool interleaved, Tensor& output) {
     const std::size_t pairs = x.numel() / 2;
-    const auto* input = static_cast<const float*>(x.data_ptr());
-    auto* result = static_cast<float*>(output.data_ptr());
-    RoPEKernel<<<Blocks(pairs), kThreads>>>(
-        input, x.size(1), head_width, base, inverse, pos_offset, interleaved, pairs, result);
+    if (x.dtype() == Dtype::kBFloat16) {
+        RoPEKernel<<<Blocks(pairs), kThreads>>>(
+            static_cast<const __nv_bfloat16*>(x.data_ptr()), x.size(1), head_width, base, inverse,
+            pos_offset, interleaved, pairs, static_cast<__nv_bfloat16*>(output.data_ptr()));
+    } else {
+        RoPEKernel<<<Blocks(pairs), kThreads>>>(
+            static_cast<const float*>(x.data_ptr()), x.size(1), head_width, base, inverse,
+            pos_offset, interleaved, pairs, static_cast<float*>(output.data_ptr()));
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

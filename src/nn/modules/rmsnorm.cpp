@@ -1,19 +1,18 @@
 #include <stdexcept>
 #include <utility>
-#include <vector>
 
 #include "mini_infer/nn/modules/rmsnorm.h"
 #include "mini_infer/ops/norm.h"
 
 namespace mtensor {
 
-RMSNorm::RMSNorm(int channels, float eps, Device device, std::string_view init_name)
-    : Module("RMSNorm", init_name), channels_(channels), eps_(eps), device_(device) {
+RMSNorm::RMSNorm(int channels, float eps, Device device, std::string_view init_name, Dtype dtype)
+    : Module("RMSNorm", init_name, dtype), channels_(channels), eps_(eps), device_(device) {
     init();
 }
 
 RMSNorm::RMSNorm(Tensor weight, float eps)
-    : Module("RMSNorm"), eps_(eps), device_(weight.device()), weight_(std::move(weight)) {
+    : Module("RMSNorm", {}, weight.dtype()), eps_(eps), device_(weight.device()), weight_(std::move(weight)) {
     if (weight_.dim() != 1) {
         throw std::invalid_argument("RMSNorm: weight must be one-dimensional");
     }
@@ -26,11 +25,11 @@ void RMSNorm::init() {
         throw std::invalid_argument("RMSNorm: channels must be positive");
     }
     if (has_named_initializer()) {
-        std::vector<float> values(channels_);
-        initialize_named_weight(values.data(), values.size());
-        weight_ = Tensor(values.data(), {channels_}, Dtype::kFloat32, device_);
+        Tensor values({channels_}, dtype());
+        initialize_named_weight(values);
+        weight_ = values.to(device_);
     } else {
-        weight_ = full({channels_}, 1.0f, Dtype::kFloat32, device_);
+        weight_ = full({channels_}, 1.0f, dtype(), device_);
     }
     weight_.requires_grad_(true);
     register_parameter("weight", weight_);

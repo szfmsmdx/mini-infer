@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <initializer_list>
 #include <stdexcept>
 
 #include "mini_infer/core/autograd/autograd.h"
@@ -9,8 +11,9 @@
 
 namespace mtensor {
 
-inline void CheckFloatMatrix(const Tensor& x, const char* message) {
-    if (x.empty() || x.dim() != 2 || x.dtype() != Dtype::kFloat32) {
+inline void CheckFloatMatrix(const Tensor& x, const char* message,
+                             std::initializer_list<Dtype> dtypes = {Dtype::kFloat32}) {
+    if (x.empty() || x.dim() != 2 || std::find(dtypes.begin(), dtypes.end(), x.dtype()) == dtypes.end()) {
         throw std::invalid_argument(message);
     }
 }

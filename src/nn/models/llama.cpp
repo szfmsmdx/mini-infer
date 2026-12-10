@@ -13,8 +13,8 @@ namespace {
 // 保留 HF 的模块层级，让 named_parameters() 直接生成 safetensors 的权重名。
 class ModuleGroup : public Module {
 public:
-    explicit ModuleGroup(const char* name)
-        : Module(name) {}
+    ModuleGroup(const char* name, Dtype dtype)
+        : Module(name, {}, dtype) {}
     using Module::register_module;
 };
 
@@ -23,22 +23,22 @@ public:
 class LlamaDecoderLayer : public Module {
 public:
     LlamaDecoderLayer(const LlamaConfig& config, int layer, Device device)
-        : Module("LlamaDecoderLayer"), layer_(layer) {
+        : Module("LlamaDecoderLayer", {}, config.dtype), layer_(layer) {
         const int hidden = config.channels;
         const int q_dim = config.heads * config.head_dim;
         const int kv_dim = config.num_key_value_heads * config.head_dim;
         const int intermediate = config.intermediate_size;
-        input_norm_ = register_module("input_layernorm", std::make_shared<RMSNorm>(hidden, config.rms_norm_eps, device));
-        post_norm_ = register_module("post_attention_layernorm", std::make_shared<RMSNorm>(hidden, config.rms_norm_eps, device));
-        auto attn = register_module("self_attn", std::make_shared<ModuleGroup>("LlamaAttention"));
-        q_ = attn->register_module("q_proj", std::make_shared<Linear>(hidden, q_dim, false, device));
-        k_ = attn->register_module("k_proj", std::make_shared<Linear>(hidden, kv_dim, false, device));
-        v_ = attn->register_module("v_proj", std::make_shared<Linear>(hidden, kv_dim, false, device));
-        o_ = attn->register_module("o_proj", std::make_shared<Linear>(q_dim, hidden, false, device));
-        auto mlp = register_module("mlp", std::make_shared<ModuleGroup>("LlamaMLP"));
-        gate_ = mlp->register_module("gate_proj", std::make_shared<Linear>(hidden, intermediate, false, device));
-        up_ = mlp->register_module("up_proj", std::make_shared<Linear>(hidden, intermediate, false, device));
-        down_ = mlp->register_module("down_proj", std::make_shared<Linear>(intermediate, hidden, false, device));
+        input_norm_ = register_module("input_layernorm", std::make_shared<RMSNorm>(hidden, config.rms_norm_eps, device, dtype()));
+        post_norm_ = register_module("post_attention_layernorm", std::make_shared<RMSNorm>(hidden, config.rms_norm_eps, device, dtype()));
+        auto attn = register_module("self_attn", std::make_shared<ModuleGroup>("LlamaAttention", dtype()));
+        q_ = attn->register_module("q_proj", std::make_shared<Linear>(hidden, q_dim, false, device, dtype()));
+        k_ = attn->register_module("k_proj", std::make_shared<Linear>(hidden, kv_dim, false, device, dtype()));
+        v_ = attn->register_module("v_proj", std::make_shared<Linear>(hidden, kv_dim, false, device, dtype()));
+        o_ = attn->register_module("o_proj", std::make_shared<Linear>(q_dim, hidden, false, device, dtype()));
+        auto mlp = register_module("mlp", std::make_shared<ModuleGroup>("LlamaMLP", dtype()));
+        gate_ = mlp->register_module("gate_proj", std::make_shared<Linear>(hidden, intermediate, false, device, dtype()));
+        up_ = mlp->register_module("up_proj", std::make_shared<Linear>(hidden, intermediate, false, device, dtype()));
+        down_ = mlp->register_module("down_proj", std::make_shared<Linear>(intermediate, hidden, false, device, dtype()));
     }
 
     Tensor forward(const Tensor& x, const ModelInput& input, const std::vector<int>& positions,
@@ -62,17 +62,17 @@ private:
 };
 
 Llama::Llama(LlamaConfig config, Device device)
-    : CausalLM("Llama"), config_(config) {
+    : CausalLM("Llama", {}, config.dtype), config_(config) {
     config_.validate();
-    auto model = register_module("model", std::make_shared<ModuleGroup>("LlamaModel"));
-    embed_tokens_ = model->register_module("embed_tokens", std::make_shared<Embedding>(config.vocab_size, config.channels, device));
-    auto layers = model->register_module("layers", std::make_shared<ModuleGroup>("DecoderLayers"));
+    auto model = register_module("model", std::make_shared<ModuleGroup>("LlamaModel", dtype()));
+    embed_tokens_ = model->register_module("embed_tokens", std::make_shared<Embedding>(config.vocab_size, config.channels, device, dtype()));
+    auto layers = model->register_module("layers", std::make_shared<ModuleGroup>("DecoderLayers", dtype()));
     for (int i = 0; i < config.layers; ++i) {
         layers_.push_back(layers->register_module(std::to_string(i), std::make_shared<LlamaDecoderLayer>(config, i, device)));
     }
-    norm_ = model->register_module("norm", std::make_shared<RMSNorm>(config.channels, config.rms_norm_eps, device));
+    norm_ = model->register_module("norm", std::make_shared<RMSNorm>(config.channels, config.rms_norm_eps, device, dtype()));
     if (!config.tie_word_embeddings) {
-        lm_head_ = register_module("lm_head", std::make_shared<Linear>(config.channels, config.vocab_size, false, device));
+        lm_head_ = register_module("lm_head", std::make_shared<Linear>(config.channels, config.vocab_size, false, device, dtype()));
     }
 }
 

@@ -67,7 +67,7 @@ public:
 };
 
 int CheckRoPE(const Tensor& x, int heads, float base) {
-    CheckFloatMatrix(x, "rope input must be a nonempty FP32 matrix");
+    CheckFloatMatrix(x, "rope input must be a nonempty FP32 or BF16 matrix", {Dtype::kFloat32, Dtype::kBFloat16});
     const int head_width = HeadWidth(x.size(1), heads);
     if (head_width % 2 != 0 || !std::isfinite(base) || base <= 0.0f) {
         throw std::invalid_argument("rope requires an even head width and a finite positive base");

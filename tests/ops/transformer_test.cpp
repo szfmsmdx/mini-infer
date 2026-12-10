@@ -71,6 +71,18 @@ void CheckEmbedding() {
     result.sum().backward();
     ExpectNear(source.grad(), {1, 0, 2, 1, 0, 2}, "embedding scatter-add for repeated tokens");
 
+    for (Dtype dtype : {Dtype::kFloat16, Dtype::kBFloat16}) {
+        Tensor table = Tensor(weight_data, {2, 3}, kFloat, kDevice).to(dtype);
+        table.requires_grad_(true);
+        const std::int32_t ids[] = {1, 1, 1};
+        Tensor gathered = embedding(table, Tensor(ids, {3}, Dtype::kInt32, kDevice));
+        Expect(gathered.dtype() == dtype, "embedding output dtype");
+        const float grads[] = {4096, 1, -4096, 1, 1, 1, -4096, -1, 4096};
+        gathered.backward(Tensor(grads, {3, 3}, kFloat, kDevice).to(dtype));
+        Expect(table.grad().dtype() == dtype, "embedding gradient dtype");
+        ExpectNear(table.grad().to(kFloat), {0, 0, 0, 1, 1, 1}, "repeated embedding IDs must accumulate in FP32");
+    }
+
     index_storage.fill_(0);
     ExpectError<std::logic_error>([&] { result.sum().backward(); }, "embedding index version");
     for (const std::int32_t invalid : {-1, 3}) {

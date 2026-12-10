@@ -1,8 +1,12 @@
 #include <cstddef>
+#include <type_traits>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
 #include "mini_infer/ops/attention.h"
+#include "backend/common/dtype_dispatch.h"
 #include "backend/dispatch.h"
 #include "mini_infer/inference/model_input.h"
 #include "core/runtime/cuda_check.h"
@@ -17,10 +21,15 @@ unsigned int Blocks(std::size_t count) {
     return static_cast<unsigned int>((count + kThreads - 1) / kThreads);
 }
 
-__device__ float Dot(const float* a, const float* b, int width, std::size_t b_stride = 1) {
+template <typename T>
+using CUDAFloat = std::conditional_t<std::is_same_v<T, Float16>, __half,
+                                     std::conditional_t<std::is_same_v<T, BFloat16>, __nv_bfloat16, float>>;
+
+template <typename T, typename U>
+__device__ float Dot(const T* a, const U* b, int width, std::size_t b_stride = 1) {
     float sum = 0.0f;
     for (int i = 0; i < width; ++i) {
-        sum += a[i] * b[i * b_stride];
+        sum += static_cast<float>(a[i]) * static_cast<float>(b[i * b_stride]);
     }
     return sum;
 }
@@ -34,12 +43,13 @@ __device__ float Maximum(const float* row, int width) {
 }
 
 // 每个线程计算一个注意力头的一行 Q。
-__global__ void CausalAttentionKernel(const float* q, const float* k, const float* v,
-                                      const float* k_cache, const float* v_cache,
+template <typename T, typename CacheT>
+__global__ void CausalAttentionKernel(const T* q, const T* k, const T* v,
+                                      const CacheT* k_cache, const CacheT* v_cache,
                                       std::size_t k_cache_row_stride, std::size_t k_cache_col_stride,
                                       std::size_t v_cache_row_stride, std::size_t v_cache_col_stride,
                                       int query_len, int channels, int kv_channels, int heads, int cached_token_len,
-                                      float* prob, float* output) {
+                                      float* prob, T* output) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int head = static_cast<int>(i / query_len);
     if (head >= heads) return;
@@ -55,12 +65,11 @@ __global__ void CausalAttentionKernel(const float* q, const float* k, const floa
 
     // 注意力得分：先读缓存里的 K，再读本轮截至当前位置的 K。
     for (int key = 0; key < visible_kv_len; ++key) {
-        const bool from_cache = key < cached_token_len;
-        const std::size_t col_stride = from_cache ? k_cache_col_stride : 1;
-        const float* k_row = from_cache
-                                 ? k_cache + static_cast<std::size_t>(key) * k_cache_row_stride + kv_start * col_stride
-                                 : k + static_cast<std::size_t>(key - cached_token_len) * kv_channels + kv_start;
-        prob_row[key] = Dot(q + offset, k_row, head_width, col_stride) * scale;
+        const float dot = key < cached_token_len
+                              ? Dot(q + offset, k_cache + static_cast<std::size_t>(key) * k_cache_row_stride + kv_start * k_cache_col_stride,
+                                    head_width, k_cache_col_stride)
+                              : Dot(q + offset, k + static_cast<std::size_t>(key - cached_token_len) * kv_channels + kv_start, head_width);
+        prob_row[key] = dot * scale;
     }
 
     // Softmax：只归一化可见位置，被 mask 的列写为 0。
@@ -78,76 +87,83 @@ __global__ void CausalAttentionKernel(const float* q, const float* k, const floa
     }
 
     // 输出：用 softmax 权重对历史和本轮的 V 加权求和。
-    float* output_row = output + offset;
     for (int col = 0; col < head_width; ++col) {
-        output_row[col] = 0.0f;
-    }
-    for (int key = 0; key < visible_kv_len; ++key) {
-        const bool from_cache = key < cached_token_len;
-        const std::size_t col_stride = from_cache ? v_cache_col_stride : 1;
-        const float* v_row = from_cache
-                                 ? v_cache + static_cast<std::size_t>(key) * v_cache_row_stride + kv_start * col_stride
-                                 : v + static_cast<std::size_t>(key - cached_token_len) * kv_channels + kv_start;
-        for (int col = 0; col < head_width; ++col) {
-            output_row[col] += prob_row[key] * v_row[col * col_stride];
+        float sum = 0;
+        for (int key = 0; key < cached_token_len; ++key) {
+            const auto index = static_cast<std::size_t>(key) * v_cache_row_stride + (kv_start + col) * v_cache_col_stride;
+            sum += prob_row[key] * static_cast<float>(v_cache[index]);
         }
+        for (int key = 0; key <= row; ++key) {
+            const auto index = static_cast<std::size_t>(key) * kv_channels + kv_start + col;
+            sum += prob_row[cached_token_len + key] * static_cast<float>(v[index]);
+        }
+        output[offset + col] = static_cast<T>(sum);
     }
 }
 
-__global__ void CausalAttentionGradKernel(const float* q, const float* k, const float* v,
-                                          const float* k_cache, const float* v_cache,
+// 先按 Q 行计算 dScore 和 dQ，再按 KV 元素汇总各 Q 行、各组内头的贡献。
+template <typename T, typename CacheT>
+__global__ void CausalAttentionGradKernel(const T* k, const T* v, const CacheT* k_cache, const CacheT* v_cache,
                                           int query_len, int channels, int kv_channels, int heads, int cached_token_len,
-                                          const float* prob, const float* output_grad,
-                                          float* dq, float* dk, float* dv) {
+                                          const float* prob, const T* output_grad, float* score_grad, T* dq) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<std::size_t>(heads) * query_len) return;
     const int head = static_cast<int>(i / query_len);
-    if (head >= heads) return;
     const int row = static_cast<int>(i % query_len);
     const int total_kv_len = cached_token_len + query_len;
-    const int visible_kv_len = cached_token_len + row + 1;
+    const int visible = cached_token_len + row + 1;
     const int head_width = channels / heads;
-    const int head_start = head * head_width;
     const int kv_start = (head / (channels / kv_channels)) * head_width;
     const float scale = rsqrtf(static_cast<float>(head_width));
-    const std::size_t offset = static_cast<std::size_t>(row) * channels + head_start;
-    const float* grad_row = output_grad + offset;
-    const float* prob_row = prob + i * total_kv_len;
-
-    // V 加权求和的反向：计算 Softmax 所需的 sum(P * dP)，其中 dP = dOutput · V。
-    float weighted_prob_grad = 0.0f;
-    for (int key = 0; key < visible_kv_len; ++key) {
-        const bool from_cache = key < cached_token_len;
-        const int value_row = from_cache ? key : key - cached_token_len;
-        const std::size_t kv_offset = static_cast<std::size_t>(value_row) * kv_channels + kv_start;
-        const float* v_row = (from_cache ? v_cache : v) + kv_offset;
-        weighted_prob_grad += prob_row[key] * Dot(grad_row, v_row, head_width);
+    const auto offset = static_cast<std::size_t>(row) * channels + head * head_width;
+    const T* grad_row = output_grad + offset;
+    const float* p = prob + i * total_kv_len;
+    float* ds = score_grad + i * total_kv_len;
+    float weighted_dp = 0;
+    for (int key = 0; key < visible; ++key) {
+        const float dp = key < cached_token_len
+                             ? Dot(grad_row, v_cache + static_cast<std::size_t>(key) * kv_channels + kv_start, head_width)
+                             : Dot(grad_row, v + static_cast<std::size_t>(key - cached_token_len) * kv_channels + kv_start, head_width);
+        ds[key] = dp;
+        weighted_dp += p[key] * dp;
     }
-
-    // Softmax 和点积的反向：所有可见 K 都参与 dQ。
-    float* dq_row = dq + offset;
+    for (int key = 0; key < visible; ++key) ds[key] = scale * p[key] * (ds[key] - weighted_dp);
     for (int col = 0; col < head_width; ++col) {
-        dq_row[col] = 0.0f;
-    }
-    for (int key = 0; key < visible_kv_len; ++key) {
-        const bool from_cache = key < cached_token_len;
-        const int key_row = from_cache ? key : key - cached_token_len;
-        const std::size_t kv_offset = static_cast<std::size_t>(key_row) * kv_channels + kv_start;
-        const float* k_row = (from_cache ? k_cache : k) + kv_offset;
-        const float* v_row = (from_cache ? v_cache : v) + kv_offset;
-        const float weight = prob_row[key];
-        const float prob_grad = Dot(grad_row, v_row, head_width);
-        const float dot_grad = (weight * scale) * (prob_grad - weighted_prob_grad);
-        for (int col = 0; col < head_width; ++col) {
-            dq_row[col] += dot_grad * k_row[col];
+        float sum = 0;
+        for (int key = 0; key < cached_token_len; ++key) {
+            sum += ds[key] * static_cast<float>(k_cache[static_cast<std::size_t>(key) * kv_channels + kv_start + col]);
         }
+        for (int key = 0; key <= row; ++key) {
+            sum += ds[cached_token_len + key] * static_cast<float>(k[static_cast<std::size_t>(key) * kv_channels + kv_start + col]);
+        }
+        dq[offset + col] = static_cast<T>(sum);
+    }
+}
 
-        // 只写本轮 K/V；多个 Q 线程可能累加到同一行，用 atomicAdd。
-        if (from_cache) continue;
-        for (int col = 0; col < head_width; ++col) {
-            atomicAdd(dk + kv_offset + col, dot_grad * q[offset + col]);
-            atomicAdd(dv + kv_offset + col, weight * grad_row[col]);
+template <typename T>
+__global__ void CausalAttentionKVGradKernel(const T* q, const T* output_grad, const float* prob, const float* score_grad,
+                                            int query_len, int channels, int kv_channels, int heads, int cached_token_len,
+                                            T* dk, T* dv) {
+    const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<std::size_t>(query_len) * kv_channels) return;
+    const int key = static_cast<int>(i / kv_channels);
+    const int col = static_cast<int>(i % kv_channels);
+    const int head_width = channels / heads;
+    const int group_size = channels / kv_channels;
+    const int first_head = (col / head_width) * group_size;
+    const int total_kv_len = cached_token_len + query_len;
+    float dk_sum = 0, dv_sum = 0;
+    for (int head = first_head; head < first_head + group_size; ++head) {
+        const int q_col = head * head_width + col % head_width;
+        for (int row = key; row < query_len; ++row) {
+            const auto pos = (static_cast<std::size_t>(head) * query_len + row) * total_kv_len + cached_token_len + key;
+            const auto offset = static_cast<std::size_t>(row) * channels + q_col;
+            dk_sum += score_grad[pos] * static_cast<float>(q[offset]);
+            dv_sum += prob[pos] * static_cast<float>(output_grad[offset]);
         }
     }
+    dk[i] = static_cast<T>(dk_sum);
+    dv[i] = static_cast<T>(dv_sum);
 }
 
 __device__ float* BlockRow(float* const* block_addresses, std::size_t block_size, int channels,
@@ -155,7 +171,8 @@ __device__ float* BlockRow(float* const* block_addresses, std::size_t block_size
     return block_addresses[block_start + position / block_size] + layer_offset + (position % block_size) * channels;
 }
 
-__global__ void WriteBlockKV(const float* k, const float* v, float* const* block_addresses, const BlockQuery* block_queries,
+template <typename T>
+__global__ void WriteBlockKV(const T* k, const T* v, float* const* block_addresses, const BlockQuery* block_queries,
                              std::size_t block_size, std::size_t layer_offset, int channels, std::size_t count) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
@@ -166,7 +183,8 @@ __global__ void WriteBlockKV(const float* k, const float* v, float* const* block
 }
 
 // 每线程计算一个 query head；在线 softmax 不需要分配整张注意力矩阵。
-__global__ void PagedCausalAttentionKernel(const float* q, float* const* block_addresses, const BlockQuery* block_queries,
+template <typename T>
+__global__ void PagedCausalAttentionKernel(const T* q, float* const* block_addresses, const BlockQuery* block_queries,
                                            std::size_t block_size, std::size_t layer_offset, int channels, int kv_channels, int heads,
                                            std::size_t rows, float* output) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -210,17 +228,16 @@ void CausalAttentionCUDA(const Tensor& q, const Tensor& k, const Tensor& v, int 
     这里一次算一条序列，只接收 [L, S_max, D] 中本层的缓存。
     */
     const std::size_t rows = static_cast<std::size_t>(q.size(0)) * heads;
-    const auto* q_data = static_cast<const float*>(q.data_ptr());
-    const auto* k_data = static_cast<const float*>(k.data_ptr());
-    const auto* v_data = static_cast<const float*>(v.data_ptr());
-    const auto* k_cache_data = static_cast<const float*>(k_cache.data_ptr());
-    const auto* v_cache_data = static_cast<const float*>(v_cache.data_ptr());
-    auto* prob_data = static_cast<float*>(prob.data_ptr());
-    auto* result = static_cast<float*>(output.data_ptr());
-    CausalAttentionKernel<<<Blocks(rows), kThreads>>>(
-        q_data, k_data, v_data, k_cache_data, v_cache_data,
-        k_cache.stride()[0], k_cache.stride()[1], v_cache.stride()[0], v_cache.stride()[1],
-        q.size(0), q.size(1), k.size(1), heads, cached_token_len, prob_data, result);
+    DispatchAttentionDtypes(q.dtype(), k_cache.dtype(), [&](auto input_tag, auto cache_tag) {
+        using T = CUDAFloat<typename decltype(input_tag)::type>;
+        using CacheT = CUDAFloat<typename decltype(cache_tag)::type>;
+        CausalAttentionKernel<<<Blocks(rows), kThreads>>>(
+            static_cast<const T*>(q.data_ptr()), static_cast<const T*>(k.data_ptr()), static_cast<const T*>(v.data_ptr()),
+            static_cast<const CacheT*>(k_cache.data_ptr()), static_cast<const CacheT*>(v_cache.data_ptr()),
+            k_cache.stride()[0], k_cache.stride()[1], v_cache.stride()[0], v_cache.stride()[1],
+            q.size(0), q.size(1), k.size(1), heads, cached_token_len,
+            static_cast<float*>(prob.data_ptr()), static_cast<T*>(output.data_ptr()));
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -235,20 +252,22 @@ void CausalAttentionGradCUDA(const Tensor& q, const Tensor& k, const Tensor& v, 
     prob:                  [H, S_q, S_kv]，S_kv = S_hist + S_q
     */
     const std::size_t rows = static_cast<std::size_t>(q.size(0)) * heads;
-    const auto* q_data = static_cast<const float*>(q.data_ptr());
-    const auto* k_data = static_cast<const float*>(k.data_ptr());
-    const auto* v_data = static_cast<const float*>(v.data_ptr());
-    const auto* k_cache_data = static_cast<const float*>(k_cache.data_ptr());
-    const auto* v_cache_data = static_cast<const float*>(v_cache.data_ptr());
-    const auto* prob_data = static_cast<const float*>(prob.data_ptr());
-    const auto* output_grad_data = static_cast<const float*>(output_grad.data_ptr());
-    auto* dq_data = static_cast<float*>(dq.data_ptr());
-    auto* dk_data = static_cast<float*>(dk.data_ptr());
-    auto* dv_data = static_cast<float*>(dv.data_ptr());
-    CausalAttentionGradKernel<<<Blocks(rows), kThreads>>>(
-        q_data, k_data, v_data, k_cache_data, v_cache_data,
-        q.size(0), q.size(1), k.size(1), heads, cached_token_len,
-        prob_data, output_grad_data, dq_data, dk_data, dv_data);
+    Tensor score_grad(prob.shape(), Dtype::kFloat32, q.device());
+    auto* ds = static_cast<float*>(score_grad.data_ptr());
+    const auto* p = static_cast<const float*>(prob.data_ptr());
+    DispatchAttentionDtypes(q.dtype(), k_cache.dtype(), [&](auto input_tag, auto cache_tag) {
+        using T = CUDAFloat<typename decltype(input_tag)::type>;
+        using CacheT = CUDAFloat<typename decltype(cache_tag)::type>;
+        const auto* grad = static_cast<const T*>(output_grad.data_ptr());
+        CausalAttentionGradKernel<<<Blocks(rows), kThreads>>>(
+            static_cast<const T*>(k.data_ptr()), static_cast<const T*>(v.data_ptr()),
+            static_cast<const CacheT*>(k_cache.data_ptr()), static_cast<const CacheT*>(v_cache.data_ptr()),
+            q.size(0), q.size(1), k.size(1), heads, cached_token_len, p, grad, ds, static_cast<T*>(dq.data_ptr()));
+        CUDA_CHECK(cudaGetLastError());
+        CausalAttentionKVGradKernel<<<Blocks(k.numel()), kThreads>>>(
+            static_cast<const T*>(q.data_ptr()), grad, p, ds, q.size(0), q.size(1), k.size(1),
+            heads, cached_token_len, static_cast<T*>(dk.data_ptr()), static_cast<T*>(dv.data_ptr()));
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -278,15 +297,20 @@ void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, 
     CopyBytes(device_block_queries.get(), Device::kCUDA, block_queries.data(), Device::kCPU, block_query_bytes);
     const auto* block_table = static_cast<float* const*>(device_block_addresses.get());
     const auto* block_query_table = static_cast<const BlockQuery*>(device_block_queries.get());
-    WriteBlockKV<<<Blocks(k.numel()), kThreads>>>(
-        static_cast<const float*>(k.data_ptr()), static_cast<const float*>(v.data_ptr()),
-        block_table, block_query_table, block_size, layer_offset, k.size(1), k.numel());
-    CUDA_CHECK(cudaGetLastError());
     const auto rows = block_queries.size() * heads;
-    PagedCausalAttentionKernel<<<Blocks(rows), kThreads>>>(
-        static_cast<const float*>(q.data_ptr()), block_table, block_query_table, block_size, layer_offset, q.size(1), k.size(1), heads, rows,
-        static_cast<float*>(output.data_ptr()));
-    CUDA_CHECK(cudaGetLastError());
+    DispatchFloatingDtypes(q.dtype(), [&](auto tag) {
+        using T = CUDAFloat<typename decltype(tag)::type>;
+        const auto* queries = static_cast<const T*>(q.data_ptr());
+        const auto* keys = static_cast<const T*>(k.data_ptr());
+        const auto* values = static_cast<const T*>(v.data_ptr());
+        WriteBlockKV<<<Blocks(k.numel()), kThreads>>>(keys, values, block_table, block_query_table,
+                                                      block_size, layer_offset, k.size(1), k.numel());
+        CUDA_CHECK(cudaGetLastError());
+        PagedCausalAttentionKernel<<<Blocks(rows), kThreads>>>(
+            queries, block_table, block_query_table, block_size, layer_offset, q.size(1), k.size(1),
+            heads, rows, static_cast<float*>(output.data_ptr()));
+        CUDA_CHECK(cudaGetLastError());
+    });
 }
 
 }  // namespace mtensor

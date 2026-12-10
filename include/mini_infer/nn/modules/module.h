@@ -25,6 +25,7 @@ public:
 
     Tensor operator()(const Tensor& x) { return forward(x); }
     const std::string& name() const noexcept { return name_; }
+    Dtype dtype() const noexcept { return dtype_; }
 
     // 只返回直接子模块，不包含参数。
     const std::vector<NamedChild>& named_children() const noexcept { return children_; }
@@ -40,10 +41,11 @@ public:
 
 protected:
     // 空名沿用层默认值；可选 normal、uniform、kaiming_normal、kaiming_uniform。
-    explicit Module(std::string name = "Module", std::string_view initializer_name = {});
+    explicit Module(std::string name = "Module", std::string_view initializer_name = {},
+                    Dtype dtype = Dtype::kFloat32);
     bool has_named_initializer() const noexcept { return init_kind_ != Init::kDefault; }
     // 已指定名称时调用；Kaiming 需要二维权重 [fan_out, fan_in]。
-    void initialize_named_weight(float* values, std::size_t count, int fan_in = 0, int fan_out = 0) const;
+    void initialize_named_weight(Tensor& values, int fan_in = 0, int fan_out = 0) const;
 
     // 由派生类的构造函数调用；不需要初始化参数的层可以沿用空实现。
     virtual void init() {}
@@ -62,6 +64,7 @@ private:
     void check_registration_name(const std::string& name) const;
 
     std::string name_;
+    Dtype dtype_;
     enum class Init { kDefault,
                       kNormal,
                       kUniform,
