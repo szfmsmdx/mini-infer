@@ -16,9 +16,8 @@ setting:
     max_seq_len: 1024  # 单条序列总长度上限，包含 prompt。
     max_batch_size: 4  # 一次前向最多处理的序列数。
   block_manager:
-    # 供 Engine 启动使用：当前模型每块 12 KiB，96 KiB 可容纳 8 块。
     block_size: 16  # 每个 KV 块容纳的 token 数。
-    kv_cache_budget_bytes: 98304
+    kv_cache_ratio: 0.01  # 小模型 CPU 示例：扣除 prefill 峰值后的可用内存，取 1% 给 KV。
   generation:
     max_new_token: 16  # 请求没有指定时的默认值。
 

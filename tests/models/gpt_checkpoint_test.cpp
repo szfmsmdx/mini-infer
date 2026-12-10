@@ -9,6 +9,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <set>
 #include <sstream>
@@ -29,6 +30,7 @@
 #include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/tokenizer/bpe_tokenizer.h"
 #include "mini_infer/tokenizer/byte_tokenizer.h"
+#include "core/runtime/memory.h"
 #include "inference/block_manager.h"
 #include "inference/worker.h"
 
@@ -278,6 +280,19 @@ void CheckOfflineBatch(const fs::path& config_path) {
               !engine.has_unfinished_requests(),
           "waiting request must finish after the tokenless batch");
 
+    const auto active_id = engine.submit(a, 3);
+    const auto started = engine.step();
+    Check(started.size() == 1 && started[0].req_id == active_id, "request must be active before cancellation");
+    const auto skipped_id = engine.submit(b, 1);
+    const auto survivor_id = engine.submit(a, 1);
+    engine.cancel(active_id);
+    engine.cancel(skipped_id);
+    engine.cancel(active_id);
+    const auto survivor = engine.step();
+    Check(survivor.size() == 1 && survivor[0].req_id == survivor_id && survivor[0].token_id == expected_a[0] &&
+              !engine.has_unfinished_requests(),
+          "only the uncancelled request should produce its expected token");
+
     for (const auto& prompt : std::vector<std::vector<std::int32_t>>{{}, {-1}, {258}, std::vector<std::int32_t>(7, 0)}) {
         bool rejected = false;
         try {
@@ -294,11 +309,19 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     SaveCheckpoint(directory, model, tokenizer);
     // 配置与 checkpoint 不在同一目录，model_dir 应相对配置而非进程工作目录解析。
     const auto config_path = directory.parent_path() / "serve.yaml";
+    // 让真实启动路径跑 profile，但将这个小模型的测试池控制在约 64 KiB。
+    const double test_ratio = 65536.0 / static_cast<double>(AvailableDeviceMemoryBytes(kLoadDevice));
     std::ofstream(config_path) << "model_spec:\n  base_model:\n    model_dir: " << directory.filename().string()
                                << "\nsetting:\n  device: " << (kLoadDevice == Device::kCUDA ? "cuda" : "cpu")
                                << "\n  scheduler: {max_batch_size: 2}\n  generation: {max_new_token: 1}"
-                               << "\n  block_manager: {block_size: 4, kv_cache_budget_bytes: 4096}\n";
+                               << "\n  block_manager: {block_size: 4, kv_cache_ratio: " << test_ratio << "}\n";
     CheckOfflineBatch(config_path);
+    InferenceConfig tiny_budget;
+    tiny_budget.device = kLoadDevice;
+    tiny_budget.block_size = 4;
+    tiny_budget.max_batch_size = 1;
+    tiny_budget.kv_cache_ratio = std::numeric_limits<double>::min();
+    ExpectError("KV cache budget must cover at least one block", [&] { Engine engine(directory, tiny_budget); });
     const auto manifest_path = directory / "config/manifest.json";
     auto manifest = nlohmann::json::parse(std::ifstream(manifest_path));
     const auto id = std::to_string(manifest.at("generation").get<std::uint64_t>());
@@ -436,7 +459,8 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference) {
     const auto& config = worker.model_config();
     constexpr std::size_t block_size = 4;
     const auto block_bytes = 2 * block_size * config.layers * config.channels * dtype_size(Dtype::kFloat32);
-    BlockManager blocks(3 * block_bytes, block_size, config.layers, config.channels, Dtype::kFloat32, kLoadDevice);
+    BlockManager blocks(3 * AlignBlockSize(kLoadDevice, block_bytes), block_size, config.layers, config.channels,
+                        Dtype::kFloat32, kLoadDevice);
     const std::int32_t a_ids[] = {2, 3, 5};
     const std::int32_t b_ids[] = {7, 11, 13, 17, 19};
     const ModelInputItem a(Tensor(a_ids, {3}, Dtype::kInt32, kLoadDevice), 0,
@@ -524,7 +548,8 @@ void TestCheckpoint(const fs::path& path) {
         constexpr std::size_t block_size = 4;
         const auto page_count = (prompt.numel() - 1) / block_size + 1;
         const auto page_bytes = 2 * block_size * config.layers * config.channels * dtype_size(Dtype::kFloat32);
-        BlockManager blocks(page_count * page_bytes, block_size, config.layers, config.channels, Dtype::kFloat32, device);
+        BlockManager blocks(page_count * AlignBlockSize(device, page_bytes), block_size, config.layers,
+                            config.channels, Dtype::kFloat32, device);
         const auto pages = blocks.allocate_block(page_count);
         Check(pages.has_value(), "allocate checkpoint prefill pages");
         return lm.forward(ModelInput({{prompt.to(device), 0, blocks.block_addresses(*pages, 0), false}}));

@@ -10,6 +10,7 @@
 #endif
 
 #include "mini_infer/core/autograd/autograd.h"
+#include "core/runtime/memory.h"
 #include "inference/block_manager.h"
 #include "mini_infer/inference/model_input.h"
 #include "mini_infer/nn/models/layers/simple_decoder_layer.h"
@@ -183,7 +184,8 @@ void CheckPagedDecoderForward() {
     const float inputs[] = {0.5f, -0.25f, -0.375f, 0.75f};
     const std::int32_t ids[] = {0, 1};
     constexpr std::size_t block_size = 2;
-    BlockManager blocks(2 * block_size * 2 * dtype_size(kFloat), block_size, 1, 2, kFloat, kDevice);
+    const auto budget_bytes = AlignBlockSize(kDevice, 2 * block_size * 2 * dtype_size(kFloat));
+    BlockManager blocks(budget_bytes, block_size, 1, 2, kFloat, kDevice);
     const auto pages = blocks.allocate_block(1);
     Expect(pages.has_value(), "allocate decoder KV page");
     const Tensor token_ids(ids, {2}, Dtype::kInt32, kDevice);

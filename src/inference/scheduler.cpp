@@ -43,6 +43,17 @@ RequestId Scheduler::add_request(Request request) {
     return waiting_queue_.emplace_back(std::move(request)).req_id();
 }
 
+void Scheduler::cancel(RequestId req_id) {
+    for (auto* queue : {&running_queue_, &waiting_queue_}) {
+        const auto it = std::find_if(queue->begin(), queue->end(),
+                                     [req_id](const Request& req) { return req.req_id() == req_id; });
+        if (it == queue->end()) continue;
+        cache_manager_.release(*it);
+        queue->erase(it);
+        return;
+    }
+}
+
 bool Scheduler::has_unfinished_requests() const {
     return !waiting_queue_.empty() || !running_queue_.empty();
 }
