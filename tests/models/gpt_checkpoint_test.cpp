@@ -146,10 +146,7 @@ void CheckConfigDispatch(const fs::path& path) {
     const auto common = GetCommonModelConfig(gpt);
     Check(common.head_dim == 2 && common.num_key_value_heads == 6, "GPT head dimensions follow the current config");
     nlohmann::json fields{
-        {"model_type", "llama"}, {"vocab_size", 49152}, {"hidden_size", 960}, {"intermediate_size", 2560},
-        {"max_position_embeddings", 8192}, {"num_hidden_layers", 32}, {"num_attention_heads", 15},
-        {"num_key_value_heads", 5}, {"rope_theta", 100000.0}, {"rms_norm_eps", 1e-5}, {"tie_word_embeddings", true}
-    };
+        {"model_type", "llama"}, {"vocab_size", 49152}, {"hidden_size", 960}, {"intermediate_size", 2560}, {"max_position_embeddings", 8192}, {"num_hidden_layers", 32}, {"num_attention_heads", 15}, {"num_key_value_heads", 5}, {"rope_theta", 100000.0}, {"rms_norm_eps", 1e-5}, {"tie_word_embeddings", true}};
     std::ofstream(path) << fields;
     const auto config = LoadModelConfig(path);
     const auto& llama = std::get<LlamaConfig>(config);
@@ -168,10 +165,7 @@ void CheckConfigDispatch(const fs::path& path) {
 void CheckLlama(const fs::path& directory, bool tied) {
     NoGradGuard no_grad;
     // 显式 head_dim = 4，不等于 hidden_size / heads = 6。
-    const auto config = LlamaConfig::load_from_json({
-        {"vocab_size", 16}, {"max_position_embeddings", 12}, {"hidden_size", 24},
-        {"num_hidden_layers", 2}, {"num_attention_heads", 4}, {"head_dim", 4},
-        {"num_key_value_heads", 2}, {"intermediate_size", 32}, {"tie_word_embeddings", tied}});
+    const auto config = LlamaConfig::load_from_json({{"vocab_size", 16}, {"max_position_embeddings", 12}, {"hidden_size", 24}, {"num_hidden_layers", 2}, {"num_attention_heads", 4}, {"head_dim", 4}, {"num_key_value_heads", 2}, {"intermediate_size", 32}, {"tie_word_embeddings", tied}});
     const auto common = GetCommonModelConfig(config);
     Check(common.head_dim == 4 && common.num_key_value_heads == 2, "Llama must preserve explicit head dimensions");
     Llama model(config, kLoadDevice);
@@ -182,7 +176,8 @@ void CheckLlama(const fs::path& directory, bool tied) {
         });
     };
     Check(has_weight("model.layers.1.self_attn.k_proj.weight", {8, 24}) &&
-              has_weight("model.layers.1.self_attn.q_proj.weight", {16, 24}), "GQA projection dimensions");
+              has_weight("model.layers.1.self_attn.q_proj.weight", {16, 24}),
+          "GQA projection dimensions");
     Check(has_weight("model.layers.0.mlp.gate_proj.weight", {32, 24}), "Llama SwiGLU gate");
     Check(has_weight("lm_head.weight", {16, 24}) == !tied, "Tied head must reuse the embedding");
     model.save(directory);
@@ -223,7 +218,8 @@ void CheckLlama(const fs::path& directory, bool tied) {
     const auto first = engine.step();
     const auto* last = static_cast<const float*>(full.data_ptr()) + 4 * 16;
     Check(first.size() == 1 && first.front().req_id == id &&
-              first.front().token_id == std::max_element(last, last + 16) - last, "Llama Engine prefill");
+              first.front().token_id == std::max_element(last, last + 16) - last,
+          "Llama Engine prefill");
     Check(engine.step().size() == 1 && !engine.has_unfinished_requests(), "Llama Engine decode");
 
     const auto cancelled = engine.submit({1, 7, 2, 5, 3}, 2);
@@ -388,8 +384,10 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     const auto existing = restored->parameters();
     const auto embedding_version = existing.front().version();
     for (const auto* key : {"shape", "dtype"}) {
-        if (std::string(key) == "shape") index[q][key] = {1};
-        else index[q][key] = "F16";
+        if (std::string(key) == "shape")
+            index[q][key] = {1};
+        else
+            index[q][key] = "F16";
         rewrite();
         ExpectError("Weight shape or dtype mismatch: " + q, [&] { restored->load_weights(weight_file); });
         Check(existing.front().version() == embedding_version, "Invalid weights modified the existing embedding");

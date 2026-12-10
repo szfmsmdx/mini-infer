@@ -139,10 +139,7 @@ int main(int argc, char* argv[]) {
 
         std::ofstream output{std::filesystem::path(argv[1])};
         output.exceptions(std::ios::failbit | std::ios::badbit);
-        const json result{{"device", device_name}, {"heads", kHeads}, {"channels", kChannels},
-                          {"packed_rope", PackedRoPE(device)}, {"split_rope", PackedRoPE(device, false)},
-                          {"paged_attention", PagedAttention(device, kHeads, kHeads, 2)},
-                          {"paged_gqa", PagedAttention(device, 9, 3, 1)}, {"paged_gpt", PagedGPT(device)}};
+        const json result{{"device", device_name}, {"heads", kHeads}, {"channels", kChannels}, {"packed_rope", PackedRoPE(device)}, {"split_rope", PackedRoPE(device, false)}, {"paged_attention", PagedAttention(device, kHeads, kHeads, 2)}, {"paged_gqa", PagedAttention(device, 9, 3, 1)}, {"paged_gpt", PagedGPT(device)}};
         output << result << '\n';
         output.close();
     } catch (const std::exception& error) {

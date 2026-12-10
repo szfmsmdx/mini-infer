@@ -138,11 +138,7 @@ void RegisterCUDAKernels(KernelTable& table) {
         +[](DeviceContext&, const Tensor& grad, const Tensor& indices, Tensor& dw) {
             EmbeddingGradCUDA(grad, indices, dw);
         });
-    table.rope.register_fn(Device::kCUDA,
-        +[](DeviceContext&, const Tensor& x, int head_width, float base,
-            bool inverse, int pos_offset, bool interleaved, Tensor& out) {
-            RoPECUDA(x, head_width, base, inverse, pos_offset, interleaved, out);
-        });
+    table.rope.register_fn(Device::kCUDA, +[](DeviceContext&, const Tensor& x, int head_width, float base, bool inverse, int pos_offset, bool interleaved, Tensor& out) { RoPECUDA(x, head_width, base, inverse, pos_offset, interleaved, out); });
     table.cross_entropy.register_fn(Device::kCUDA,
         +[](DeviceContext&, const Tensor& logits, const Tensor& targets, Tensor& rows) {
             CrossEntropyCUDA(logits, targets, rows);

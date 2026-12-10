@@ -15,11 +15,13 @@ LlamaConfig LlamaConfig::load_from_json(const nlohmann::json& fields) {
     config.channels = ReadDimension(fields, "hidden_size");
     config.heads = ReadDimension(fields, "num_attention_heads");
     config.head_dim = fields.contains("head_dim") && !fields.at("head_dim").is_null()
-        ? ReadDimension(fields, "head_dim") : config.channels / config.heads;
+                          ? ReadDimension(fields, "head_dim")
+                          : config.channels / config.heads;
     config.layers = ReadDimension(fields, "num_hidden_layers");
     config.intermediate_size = ReadDimension(fields, "intermediate_size");
     config.num_key_value_heads = fields.contains("num_key_value_heads") && !fields.at("num_key_value_heads").is_null()
-        ? ReadDimension(fields, "num_key_value_heads") : config.heads;
+                                     ? ReadDimension(fields, "num_key_value_heads")
+                                     : config.heads;
     config.rms_norm_eps = fields.value("rms_norm_eps", config.rms_norm_eps);
     config.rope_theta = fields.value("rope_theta", config.rope_theta);
     config.rope_interleaved = fields.value("rope_interleaved", config.rope_interleaved);
@@ -42,12 +44,7 @@ void LlamaConfig::validate() const {
 }
 
 nlohmann::json LlamaConfig::to_json() const {
-    return {{"model_type", model_type}, {"vocab_size", vocab_size},
-            {"max_position_embeddings", context_length}, {"hidden_size", channels},
-            {"num_attention_heads", heads}, {"head_dim", head_dim}, {"num_hidden_layers", layers},
-            {"intermediate_size", intermediate_size}, {"num_key_value_heads", num_key_value_heads},
-            {"rms_norm_eps", rms_norm_eps}, {"rope_theta", rope_theta},
-            {"rope_interleaved", rope_interleaved}, {"tie_word_embeddings", tie_word_embeddings}};
+    return {{"model_type", model_type}, {"vocab_size", vocab_size}, {"max_position_embeddings", context_length}, {"hidden_size", channels}, {"num_attention_heads", heads}, {"head_dim", head_dim}, {"num_hidden_layers", layers}, {"intermediate_size", intermediate_size}, {"num_key_value_heads", num_key_value_heads}, {"rms_norm_eps", rms_norm_eps}, {"rope_theta", rope_theta}, {"rope_interleaved", rope_interleaved}, {"tie_word_embeddings", tie_word_embeddings}};
 }
 
 } // namespace mtensor

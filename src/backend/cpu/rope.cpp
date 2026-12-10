@@ -22,7 +22,7 @@ void RoPECPU(const Tensor& x, int head_width, float base, bool inverse,
                 const float cosine = std::cos(angle);
                 const float sine = inverse ? -std::sin(angle) : std::sin(angle);
                 const std::size_t index = static_cast<std::size_t>(row) * width +
-                    head_col + (interleaved ? 2 * pair : pair);
+                                          head_col + (interleaved ? 2 * pair : pair);
                 const auto other = index + (interleaved ? 1 : pairs_per_head);
                 const float first = input[index];
                 const float second = input[other];

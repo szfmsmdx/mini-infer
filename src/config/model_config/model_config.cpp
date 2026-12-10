@@ -21,7 +21,8 @@ void SaveModelConfig(const std::filesystem::path& path, const ModelConfig& confi
     const auto fields = std::visit([](const auto& value) {
         value.validate();
         return value.to_json();
-    }, config);
+    },
+                                   config);
     std::ofstream output;
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output.open(path);

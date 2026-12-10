@@ -44,8 +44,7 @@ GPTConfig GPTConfig::load_from_json(const nlohmann::json& fields) {
 }
 
 nlohmann::json GPTConfig::to_json() const {
-    return {{"model_type", model_type}, {"vocab_size", vocab_size}, {"context_length", context_length},
-            {"channels", channels}, {"heads", heads}, {"layers", layers}};
+    return {{"model_type", model_type}, {"vocab_size", vocab_size}, {"context_length", context_length}, {"channels", channels}, {"heads", heads}, {"layers", layers}};
 }
 
 } // namespace mtensor

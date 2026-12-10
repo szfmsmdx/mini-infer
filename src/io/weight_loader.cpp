@@ -18,14 +18,22 @@ namespace st = safetensors;
 
 st::dtype FileDtype(Dtype type) {
     switch (type) {
-        case Dtype::kFloat32: return st::kFLOAT32;
-        case Dtype::kFloat16: return st::kFLOAT16;
-        case Dtype::kBFloat16: return st::kBFLOAT16;
-        case Dtype::kInt8: return st::kINT8;
-        case Dtype::kUInt8: return st::kUINT8;
-        case Dtype::kInt16: return st::kINT16;
-        case Dtype::kInt32: return st::kINT32;
-        case Dtype::kInt64: return st::kINT64;
+    case Dtype::kFloat32:
+        return st::kFLOAT32;
+    case Dtype::kFloat16:
+        return st::kFLOAT16;
+    case Dtype::kBFloat16:
+        return st::kBFLOAT16;
+    case Dtype::kInt8:
+        return st::kINT8;
+    case Dtype::kUInt8:
+        return st::kUINT8;
+    case Dtype::kInt16:
+        return st::kINT16;
+    case Dtype::kInt32:
+        return st::kINT32;
+    case Dtype::kInt64:
+        return st::kINT64;
     }
     throw std::invalid_argument("Unsupported weight dtype");
 }
@@ -86,8 +94,7 @@ void SaveWeights(const std::filesystem::path& path, const Model& model) {
         const auto begin = file.storage.size();
         file.storage.insert(file.storage.end(), data, data + host.nbytes());
         const auto shape = host.shape();
-        file.tensors.insert(name, st::tensor_t{FileDtype(host.dtype()), {shape.begin(), shape.end()},
-                                               {begin, file.storage.size()}});
+        file.tensors.insert(name, st::tensor_t{FileDtype(host.dtype()), {shape.begin(), shape.end()}, {begin, file.storage.size()}});
     }
     std::string error;
     if (!st::save_to_file(file, path.string(), nullptr, &error)) {

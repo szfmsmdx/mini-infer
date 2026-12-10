@@ -13,7 +13,8 @@ namespace {
 // 保留 HF 的模块层级，让 named_parameters() 直接生成 safetensors 的权重名。
 class ModuleGroup : public Module {
 public:
-    explicit ModuleGroup(const char* name) : Module(name) {}
+    explicit ModuleGroup(const char* name)
+        : Module(name) {}
     using Module::register_module;
 };
 
@@ -60,7 +61,8 @@ private:
     std::shared_ptr<Linear> q_, k_, v_, o_, gate_, up_, down_;
 };
 
-Llama::Llama(LlamaConfig config, Device device) : CausalLM("Llama"), config_(config) {
+Llama::Llama(LlamaConfig config, Device device)
+    : CausalLM("Llama"), config_(config) {
     config_.validate();
     auto model = register_module("model", std::make_shared<ModuleGroup>("LlamaModel"));
     embed_tokens_ = model->register_module("embed_tokens", std::make_shared<Embedding>(config.vocab_size, config.channels, device));
