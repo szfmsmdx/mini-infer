@@ -27,6 +27,7 @@
 #include "mini_infer/io/model_loader.h"
 #include "mini_infer/io/tokenizer_loader.h"
 #include "mini_infer/nn/models/gpt.h"
+#include "mini_infer/nn/models/llama.h"
 #include "mini_infer/tokenizer/bpe_tokenizer.h"
 #include "mini_infer/tokenizer/byte_tokenizer.h"
 #include "inference/block_manager.h"
@@ -138,6 +139,10 @@ void ExpectError(const std::string& expected, const std::function<void()>& actio
 }
 
 void CheckConfigDispatch(const fs::path& path) {
+    GPTConfig gpt{16, 8, 12, 3, 1};
+    gpt.heads = 6;
+    const auto common = GetCommonModelConfig(gpt);
+    Check(common.head_dim == 2 && common.num_key_value_heads == 6, "GPT head dimensions follow the current config");
     nlohmann::json fields{
         {"model_type", "llama"}, {"vocab_size", 49152}, {"hidden_size", 960}, {"intermediate_size", 2560},
         {"max_position_embeddings", 8192}, {"num_hidden_layers", 32}, {"num_attention_heads", 15},
@@ -156,6 +161,67 @@ void CheckConfigDispatch(const fs::path& path) {
     std::ofstream(path) << fields;
     ExpectError("Unsupported model: unknown", [&] { (void)LoadModelConfig(path); });
     ExpectError("Unsupported model: unknown", [&] { (void)LoadModel(path, Device::kCPU); });
+}
+
+void CheckLlama(const fs::path& directory, bool tied) {
+    NoGradGuard no_grad;
+    // 显式 head_dim = 4，不等于 hidden_size / heads = 6。
+    const auto config = LlamaConfig::load_from_json({
+        {"vocab_size", 16}, {"max_position_embeddings", 12}, {"hidden_size", 24},
+        {"num_hidden_layers", 2}, {"num_attention_heads", 4}, {"head_dim", 4},
+        {"num_key_value_heads", 2}, {"intermediate_size", 32}, {"tie_word_embeddings", tied}});
+    const auto common = GetCommonModelConfig(config);
+    Check(common.head_dim == 4 && common.num_key_value_heads == 2, "Llama must preserve explicit head dimensions");
+    Llama model(config, kLoadDevice);
+    const auto params = model.named_parameters();
+    const auto has_weight = [&](const char* name, const std::vector<int>& shape) {
+        return std::any_of(params.begin(), params.end(), [&](const auto& p) {
+            return p.first == name && p.second.shape() == shape;
+        });
+    };
+    Check(has_weight("model.layers.1.self_attn.k_proj.weight", {8, 24}) &&
+              has_weight("model.layers.1.self_attn.q_proj.weight", {16, 24}), "GQA projection dimensions");
+    Check(has_weight("model.layers.0.mlp.gate_proj.weight", {32, 24}), "Llama SwiGLU gate");
+    Check(has_weight("lm_head.weight", {16, 24}) == !tied, "Tied head must reuse the embedding");
+    model.save(directory);
+    auto restored = LoadModel(directory, kLoadDevice);
+    auto& llama = dynamic_cast<Llama&>(*restored);
+
+    constexpr int block_size = 4;
+    const auto page_bytes = 2 * config.layers * block_size * config.num_key_value_heads * config.head_dim * sizeof(float);
+    BlockManager blocks(4 * page_bytes, block_size, config.layers, 8, Dtype::kFloat32, kLoadDevice);
+    const auto full_pages = blocks.block_addresses(blocks.allocate_block(2).value(), 0);
+    const auto split_pages = blocks.block_addresses(blocks.allocate_block(2).value(), 0);
+    const std::int32_t ids[] = {1, 7, 2, 5, 3};
+    const auto input = [&](int start, int count, const std::vector<float*>& pages) {
+        return ModelInput({{Tensor(ids + start, {count}, Dtype::kInt32, kLoadDevice),
+                            static_cast<std::size_t>(start), pages, start != 0}});
+    };
+    const Tensor full = model.forward(input(0, 5, full_pages)).to(Device::kCPU);
+    const Tensor prefix = llama.forward(input(0, 4, split_pages)).to(Device::kCPU);
+    const Tensor decode = llama.forward(input(4, 1, split_pages)).to(Device::kCPU);
+    Check(full.shape() == std::vector<int>{5, 16}, "Llama logits shape");
+    for (int row = 0; row < 5; ++row) {
+        const auto* actual = row < 4 ? static_cast<const float*>(prefix.data_ptr()) + row * 16
+                                     : static_cast<const float*>(decode.data_ptr());
+        const auto* expected = static_cast<const float*>(full.data_ptr()) + row * 16;
+        for (int col = 0; col < 16; ++col)
+            Check(std::abs(actual[col] - expected[col]) <= 2e-5f, "Llama loaded prefill/decode differs from full forward");
+    }
+
+    InferenceConfig inference;
+    inference.device = kLoadDevice;
+    inference.max_batch_size = 1;
+    inference.block_size = block_size;
+    inference.kv_cache_budget_bytes = 2 * page_bytes;
+    Engine engine(directory, inference);
+    // 此预算恰好放两个 GQA 页；若误按 hidden_size 分配，连一个页都放不下。
+    const auto id = engine.submit({1, 7, 2, 5, 3}, 2);
+    const auto first = engine.step();
+    const auto* last = static_cast<const float*>(full.data_ptr()) + 4 * 16;
+    Check(first.size() == 1 && first.front().req_id == id &&
+              first.front().token_id == std::max_element(last, last + 16) - last, "Llama Engine prefill");
+    Check(engine.step().size() == 1 && !engine.has_unfinished_requests(), "Llama Engine decode");
 }
 
 void CheckOfflineBatch(const fs::path& config_path) {
@@ -471,6 +537,8 @@ int main() {
         owns_directory = fs::create_directory(directory);
         Check(owns_directory, "Checkpoint test directory already exists");
         CheckConfigDispatch(directory / "config.json");
+        CheckLlama(directory / "llama-tied", true);
+        CheckLlama(directory / "llama-untied", false);
         TestModelRoundTrip(directory / "exported");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

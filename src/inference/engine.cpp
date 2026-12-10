@@ -42,7 +42,7 @@ Engine::Engine(const std::filesystem::path& model_path, const InferenceConfig& c
     const auto& model_config = worker_->model_config();
     config_.max_seq_len = std::min(config_.max_seq_len, static_cast<std::size_t>(model_config.context_length));
     blocks_ = std::make_unique<BlockManager>(config_.kv_cache_budget_bytes, config_.block_size, model_config.layers,
-                                             model_config.channels, Dtype::kFloat32, config_.device);
+                                             (model_config.num_key_value_heads * model_config.head_dim), Dtype::kFloat32, config_.device);
     scheduler_ = std::make_unique<Scheduler>(*blocks_, config_.max_batch_size);
 }
 

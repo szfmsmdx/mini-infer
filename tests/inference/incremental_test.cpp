@@ -295,7 +295,19 @@ void CheckPagedBackward(Device device) {
     paged_causal_attention(prefix_k, prefix_k, prefix_v, 2, prefix, 0);
     const ModelInput input({{Tensor({2}, Dtype::kInt32, device), 5, first_addresses, true},
                             {Tensor({3}, Dtype::kInt32, device), 0, second_addresses, false}});
+    const auto& queries = input.block_queries();
+    Check(queries.size() == 5 && input.block_addresses().size() == 3, "packed block table size");
+    for (std::size_t row = 0; row < queries.size(); ++row) {
+        Check(queries[row].block_start == (row < 2 ? 0u : 2u) &&
+                  queries[row].position == (row < 2 ? 5 + row : row - 2), "packed block query mapping");
+    }
     Tensor q = matrix(5, 7), k = matrix(5, 11), v = matrix(5, 13);
+    CheckThrows<std::invalid_argument>([&] {
+        paged_causal_attention(q, k.narrow(1, 0, 3), v.narrow(1, 0, 3), 2, input, 0);
+    }, "KV channels must contain whole heads");
+    CheckThrows<std::invalid_argument>([&] {
+        paged_causal_attention(q, k, Tensor(v.shape(), Dtype::kInt32, device), 2, input, 0);
+    }, "V must match the attention dtype");
     Tensor q_ref = q.clone(), k_ref = k.clone(), v_ref = v.clone();
     for (auto* tensor : {&q, &k, &v, &q_ref, &k_ref, &v_ref}) tensor->requires_grad_(true);
     const auto& offsets = input.cu_seqlens_q();

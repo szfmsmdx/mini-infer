@@ -112,6 +112,7 @@ add_library(mini_infer STATIC
     src/ops/sample/greedy_sample.cpp
 
     src/nn/models/gpt.cpp
+    src/nn/models/llama.cpp
     src/nn/models/layers/simple_decoder_layer.cpp
     src/nn/models/model.cpp
     src/nn/modules/embedding.cpp

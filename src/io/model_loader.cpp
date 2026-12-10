@@ -9,6 +9,7 @@
 #include "mini_infer/config/model_config/model_config.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/nn/models/gpt.h"
+#include "mini_infer/nn/models/llama.h"
 
 namespace mtensor {
 
@@ -19,9 +20,7 @@ namespace {
 std::unique_ptr<Model> DispatchModel(const ModelConfig& config, Device device) {
     const auto type = std::visit([](const auto& cfg) { return cfg.model_type; }, config);
     if (type == GPTConfig::kModelType) return std::make_unique<GPT>(std::get<GPTConfig>(config), device);
-    if (type == LlamaConfig::kModelType) {
-        // TODO: 接入 Llama 模型后，返回 std::make_unique<Llama>(std::get<LlamaConfig>(config), device)。
-    }
+    if (type == LlamaConfig::kModelType) return std::make_unique<Llama>(std::get<LlamaConfig>(config), device);
     throw std::invalid_argument("No model implementation for " + std::string(type));
 }
 

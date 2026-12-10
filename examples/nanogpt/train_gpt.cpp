@@ -41,7 +41,7 @@ Tensor BatchLoss(GPT& model, const TokenIds& tokens, const std::vector<std::size
         throw std::invalid_argument("Training batch is too large");
     }
     const auto blocks_per_sequence = (length - 1) / kGPTBlockSize + 1;
-    auto blocks = MakeGPTBlockPool(model.config(), blocks_per_sequence * starts.size(), device);
+    auto blocks = MakeGPTBlockPool(GetCommonModelConfig(model.config()), blocks_per_sequence * starts.size(), device);
     std::vector<ModelInputItem> batches;
     TokenIds targets;
     batches.reserve(starts.size());

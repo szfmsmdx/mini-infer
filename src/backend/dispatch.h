@@ -54,7 +54,7 @@ using MeanBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&
 using ExtremaKernel = void (*)(DeviceContext&, const Tensor&, Tensor&, std::size_t, bool);
 using ExtremaBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
                                        const Tensor&, Tensor&, std::size_t);
-using RoPEKernel = void (*)(DeviceContext&, const Tensor&, int, float, bool, int, Tensor&);
+using RoPEKernel = void (*)(DeviceContext&, const Tensor&, int, float, bool, int, bool, Tensor&);
 using TernaryBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
                                         const Tensor&, Tensor&);
 using AttentionKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&,

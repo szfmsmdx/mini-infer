@@ -32,6 +32,10 @@ void SaveModelConfig(const std::filesystem::path& path, const ModelConfig& confi
 CommonModelConfig GetCommonModelConfig(const ModelConfig& config) {
     auto model_config = std::visit([](const auto& value) -> CommonModelConfig { return value; }, config);
     model_config.validate();
+    if (std::holds_alternative<GPTConfig>(config)) {
+        model_config.num_key_value_heads = model_config.heads;
+        model_config.head_dim = model_config.channels / model_config.heads;
+    }
     return model_config;
 }
 

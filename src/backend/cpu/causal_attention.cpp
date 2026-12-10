@@ -43,6 +43,7 @@ void CausalAttentionCPU(const Tensor& q, const Tensor& k, const Tensor& v, int h
 
     for (int head = 0; head < heads; ++head) {
         const int head_start = head * head_width;
+        const int kv_start = (head / (channels / k.size(1))) * head_width;
         for (int row = 0; row < query_len; ++row) {
             const int visible_kv_len = cached_token_len + row + 1;
             float* prob_row = prob_data +
@@ -57,7 +58,7 @@ void CausalAttentionCPU(const Tensor& q, const Tensor& k, const Tensor& v, int h
                 float dot = 0.0f;
                 for (int col = 0; col < head_width; ++col) {
                     dot += ReadMatrix(q, row, head_start + col) *
-                           ReadMatrix(keys, key_row, head_start + col);
+                           ReadMatrix(keys, key_row, kv_start + col);
                 }
                 prob_row[key] = dot * scale;
                 maximum = std::max(maximum, prob_row[key]);
@@ -81,7 +82,7 @@ void CausalAttentionCPU(const Tensor& q, const Tensor& k, const Tensor& v, int h
                 const Tensor& values = from_cache ? v_cache : v;
                 const int value_row = from_cache ? key : key - cached_token_len;
                 for (int col = 0; col < head_width; ++col) {
-                    output_row[col] += prob_row[key] * ReadMatrix(values, value_row, head_start + col);
+                    output_row[col] += prob_row[key] * ReadMatrix(values, value_row, kv_start + col);
                 }
             }
         }
@@ -112,6 +113,7 @@ void CausalAttentionGradCPU(const Tensor& q, const Tensor& k, const Tensor& v, i
 
     for (int head = 0; head < heads; ++head) {
         const int head_start = head * head_width;
+        const int kv_start = (head / (channels / k.size(1))) * head_width;
         for (int row = 0; row < query_len; ++row) {
             const int visible_kv_len = cached_token_len + row + 1;
             const float* prob_row = prob_data +
@@ -126,7 +128,7 @@ void CausalAttentionGradCPU(const Tensor& q, const Tensor& k, const Tensor& v, i
                 float dot = 0.0f;
                 for (int col = 0; col < head_width; ++col) {
                     dot += ReadMatrix(output_grad, row, head_start + col) *
-                           ReadMatrix(values, value_row, head_start + col);
+                           ReadMatrix(values, value_row, kv_start + col);
                 }
                 prob_grad[key] = dot;
                 weighted_prob_grad += prob_row[key] * dot;
@@ -141,12 +143,12 @@ void CausalAttentionGradCPU(const Tensor& q, const Tensor& k, const Tensor& v, i
                 const float weight = prob_row[key];
                 const float dot_grad = (weight * scale) * (prob_grad[key] - weighted_prob_grad);
                 for (int col = 0; col < head_width; ++col) {
-                    dq_row[col] += dot_grad * ReadMatrix(keys, key_row, head_start + col);
+                    dq_row[col] += dot_grad * ReadMatrix(keys, key_row, kv_start + col);
                 }
 
                 // 历史 KV 当作常量，只把梯度写回本轮的 K/V 行。
                 if (from_cache) continue;
-                const std::size_t kv_offset = static_cast<std::size_t>(key_row) * channels + head_start;
+                const std::size_t kv_offset = static_cast<std::size_t>(key_row) * k.size(1) + kv_start;
                 for (int col = 0; col < head_width; ++col) {
                     dk_data[kv_offset + col] += dot_grad * ReadMatrix(q, row, head_start + col);
                     dv_data[kv_offset + col] += weight * ReadMatrix(output_grad, row, head_start + col);
@@ -163,7 +165,9 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
     const auto& cu_seqlens_q = input.cu_seqlens_q();
     const auto channels = static_cast<std::size_t>(q.size(1));
     const auto head_width = channels / heads;
-    const auto value_offset = block_size * channels;
+    const auto kv_channels = static_cast<std::size_t>(k.size(1));
+    const auto group_size = channels / kv_channels;
+    const auto value_offset = block_size * kv_channels;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_width));
     const auto* queries = static_cast<const float*>(q.data_ptr());
     const auto* keys = static_cast<const float*>(k.data_ptr());
@@ -188,23 +192,24 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
         const auto start = static_cast<std::size_t>(cu_seqlens_q[i]);
         const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1]) - start;
         const auto key_at = [&](std::size_t pos) {
-            return block_addresses[pos / block_size] + layer_offset + (pos % block_size) * channels;
+            return block_addresses[pos / block_size] + layer_offset + (pos % block_size) * kv_channels;
         };
 
         for (std::size_t row = 0; row < query_len; ++row) {
             auto* key_row = key_at(kv_len + row);
-            std::copy_n(keys + (start + row) * channels, channels, key_row);
-            std::copy_n(values + (start + row) * channels, channels, key_row + value_offset);
+            std::copy_n(keys + (start + row) * kv_channels, kv_channels, key_row);
+            std::copy_n(values + (start + row) * kv_channels, kv_channels, key_row + value_offset);
         }
 
         for (std::size_t row = 0; row < query_len; ++row) {
             const auto visible = kv_len + row + 1;
             for (int head = 0; head < heads; ++head) {
                 const auto offset = (start + row) * channels + head * head_width;
+                const auto kv_offset = (head / group_size) * head_width;
                 const auto* query = queries + offset;
                 float maximum = -std::numeric_limits<float>::infinity();
                 for (std::size_t pos = 0; pos < visible; ++pos) {
-                    const auto* key = key_at(pos) + head * head_width;
+                    const auto* key = key_at(pos) + kv_offset;
                     float dot = 0.0f;
                     for (std::size_t col = 0; col < head_width; ++col) dot += query[col] * key[col];
                     scores[pos] = dot * scale;
@@ -219,7 +224,7 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
                 auto* out = result + offset;
                 std::fill_n(out, head_width, 0.0f);
                 for (std::size_t pos = 0; pos < visible; ++pos) {
-                    const auto* value = key_at(pos) + value_offset + head * head_width;
+                    const auto* value = key_at(pos) + value_offset + kv_offset;
                     const float weight = scores[pos] / denominator;
                     for (std::size_t col = 0; col < head_width; ++col) out[col] += weight * value[col];
                 }

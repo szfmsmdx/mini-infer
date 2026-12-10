@@ -15,6 +15,8 @@ struct CommonModelConfig : CommonConfig {
     int channels;
     int heads;
     int layers;
+    int num_key_value_heads = 0;
+    int head_dim = 0;
 
     void validate() const override;
 };

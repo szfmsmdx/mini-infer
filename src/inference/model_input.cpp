@@ -35,4 +35,17 @@ ModelInput::ModelInput(std::vector<ModelInputItem> batches)
     }
 }
 
+Tensor ModelInput::pack_ids(Device device, std::size_t context_length) const {
+    if (batches_.empty()) throw std::invalid_argument("Model input requires at least one input sequence");
+    Tensor ids({cu_seqlens_q_.back()}, Dtype::kInt32, device);
+    for (std::size_t i = 0; i < batches_.size(); ++i) {
+        const auto& batch = batches_[i];
+        if (batch.kv_len() + batch.num_input_tokens() > context_length) {
+            throw std::invalid_argument("Model input sequence exceeds context_length");
+        }
+        ids.narrow(0, cu_seqlens_q_[i], cu_seqlens_q_[i + 1] - cu_seqlens_q_[i]).copy_(batch.input_ids());
+    }
+    return ids;
+}
+
 } // namespace mtensor

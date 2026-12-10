@@ -1,4 +1,5 @@
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <nlohmann/json.hpp>
 
@@ -13,6 +14,8 @@ LlamaConfig LlamaConfig::load_from_json(const nlohmann::json& fields) {
     config.context_length = ReadDimension(fields, "max_position_embeddings");
     config.channels = ReadDimension(fields, "hidden_size");
     config.heads = ReadDimension(fields, "num_attention_heads");
+    config.head_dim = fields.contains("head_dim") && !fields.at("head_dim").is_null()
+        ? ReadDimension(fields, "head_dim") : config.channels / config.heads;
     config.layers = ReadDimension(fields, "num_hidden_layers");
     config.intermediate_size = ReadDimension(fields, "intermediate_size");
     config.num_key_value_heads = fields.contains("num_key_value_heads") && !fields.at("num_key_value_heads").is_null()
@@ -27,7 +30,8 @@ LlamaConfig LlamaConfig::load_from_json(const nlohmann::json& fields) {
 
 void LlamaConfig::validate() const {
     CommonModelConfig::validate();
-    if (channels % heads != 0 || (channels / heads) % 2 != 0 ||
+    if (channels % heads != 0 || head_dim <= 0 || head_dim % 2 != 0 ||
+        head_dim > std::numeric_limits<int>::max() / heads ||
         num_key_value_heads <= 0 || heads % num_key_value_heads != 0) {
         throw std::invalid_argument("Invalid Llama attention head dimensions");
     }
@@ -40,7 +44,7 @@ void LlamaConfig::validate() const {
 nlohmann::json LlamaConfig::to_json() const {
     return {{"model_type", model_type}, {"vocab_size", vocab_size},
             {"max_position_embeddings", context_length}, {"hidden_size", channels},
-            {"num_attention_heads", heads}, {"num_hidden_layers", layers},
+            {"num_attention_heads", heads}, {"head_dim", head_dim}, {"num_hidden_layers", layers},
             {"intermediate_size", intermediate_size}, {"num_key_value_heads", num_key_value_heads},
             {"rms_norm_eps", rms_norm_eps}, {"rope_theta", rope_theta},
             {"rope_interleaved", rope_interleaved}, {"tie_word_embeddings", tie_word_embeddings}};

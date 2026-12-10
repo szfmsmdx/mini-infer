@@ -13,7 +13,6 @@ struct LlamaConfig final : CommonModelConfig {
     LlamaConfig() { model_type = kModelType; }
 
     int intermediate_size = 0;
-    int num_key_value_heads = 0;
     float rms_norm_eps = 1e-6f;
     float rope_theta = 10000.0f;
     bool rope_interleaved = false;

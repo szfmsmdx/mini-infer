@@ -14,7 +14,7 @@ void GreedySampleCUDA(DeviceContext& context, const Tensor& logits, const Tensor
 void EmbeddingCUDA(const Tensor& weight, const Tensor& indices, Tensor& output);
 void EmbeddingGradCUDA(const Tensor& grad, const Tensor& indices, Tensor& weight_grad);
 void RoPECUDA(const Tensor& x, int head_width, float base, bool inverse,
-              int pos_offset, Tensor& output);
+              int pos_offset, bool interleaved, Tensor& output);
 void CrossEntropyCUDA(const Tensor& logits, const Tensor& targets, Tensor& row_losses);
 void CrossEntropyBackwardCUDA(const Tensor& logits, const Tensor& targets,
                               const Tensor& grad, Tensor& logits_grad);
@@ -140,8 +140,8 @@ void RegisterCUDAKernels(KernelTable& table) {
         });
     table.rope.register_fn(Device::kCUDA,
         +[](DeviceContext&, const Tensor& x, int head_width, float base,
-            bool inverse, int pos_offset, Tensor& out) {
-            RoPECUDA(x, head_width, base, inverse, pos_offset, out);
+            bool inverse, int pos_offset, bool interleaved, Tensor& out) {
+            RoPECUDA(x, head_width, base, inverse, pos_offset, interleaved, out);
         });
     table.cross_entropy.register_fn(Device::kCUDA,
         +[](DeviceContext&, const Tensor& logits, const Tensor& targets, Tensor& rows) {

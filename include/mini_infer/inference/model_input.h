@@ -42,6 +42,7 @@ class ModelInput {
 public:
     explicit ModelInput(std::vector<ModelInputItem> batches);
 
+    Tensor pack_ids(Device device, std::size_t context_length) const;
     const std::vector<ModelInputItem>& batches() const noexcept { return batches_; }
     // 分页批次的输入 token 累积偏移：[0, len_0, len_0+len_1, ...]。
     const std::vector<int>& cu_seqlens_q() const noexcept { return cu_seqlens_q_; }

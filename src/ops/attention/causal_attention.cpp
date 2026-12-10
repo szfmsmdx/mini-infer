@@ -98,23 +98,23 @@ public:
     }
 };
 
-AttentionCache SnapshotHistory(const ModelInputItem& item, const Tensor& q,
+AttentionCache SnapshotHistory(const ModelInputItem& item, const Tensor& key,
                                std::size_t block_size, std::size_t layer_offset) {
     const auto kv_len = item.kv_len();
     if (kv_len == 0) return {{}, {}, 0};
 
-    const auto channels = q.size(1);
+    const auto channels = key.size(1);
     const auto block_elements = block_size * channels;
     const auto cache_len = static_cast<int>(kv_len);
-    AttentionCache cache{Tensor({cache_len, channels}, q.dtype(), q.device()),
-                         Tensor({cache_len, channels}, q.dtype(), q.device()), cache_len};
+    AttentionCache cache{Tensor({cache_len, channels}, key.dtype(), key.device()),
+                         Tensor({cache_len, channels}, key.dtype(), key.device()), cache_len};
     auto* k = static_cast<float*>(cache.k.data_ptr());
     auto* v = static_cast<float*>(cache.v.data_ptr());
     for (std::size_t start = 0; start < kv_len; start += block_size) {
         const auto* block = item.block_addresses()[start / block_size] + layer_offset;
         const auto bytes = std::min(block_size, kv_len - start) * channels * sizeof(float);
-        CopyBytes(k + start * channels, q.device(), block, q.device(), bytes);
-        CopyBytes(v + start * channels, q.device(), block + block_elements, q.device(), bytes);
+        CopyBytes(k + start * channels, key.device(), block, key.device(), bytes);
+        CopyBytes(v + start * channels, key.device(), block + block_elements, key.device(), bytes);
     }
     return cache;
 }
@@ -188,13 +188,15 @@ Tensor causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int h
 Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                               const ModelInput& input, int layer) {
     CheckFloatMatrix(q, "paged_causal_attention Q must be a nonempty FP32 matrix");
-    CheckSameShape(q, k, "paged_causal_attention K and Q must have the same shape");
-    CheckSameShape(q, v, "paged_causal_attention V and Q must have the same shape");
-    CheckSameDtype(q, k, "paged_causal_attention K and Q must have the same dtype");
+    CheckFloatMatrix(k, "paged_causal_attention K must be a nonempty FP32 matrix");
+    CheckSameShape(k, v, "paged_causal_attention K and V must have the same shape");
+    const int head_dim = HeadWidth(q.size(1), heads);
+    if (q.size(0) != k.size(0) || k.size(1) % head_dim != 0 || q.size(1) % k.size(1) != 0) {
+        throw std::invalid_argument("Paged attention requires equal token counts, head widths and whole Q groups");
+    }
     CheckSameDtype(q, v, "paged_causal_attention V and Q must have the same dtype");
     CheckSameDevice(q, k, "paged_causal_attention K and Q must be on the same device");
     CheckSameDevice(q, v, "paged_causal_attention V and Q must be on the same device");
-    HeadWidth(q.size(1), heads);
 
     if (q.size(0) != input.cu_seqlens_q().back()) {
         throw std::invalid_argument("paged_causal_attention input must match the Q rows");
@@ -203,7 +205,7 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     const auto profile_block_size = input.profile_block_size();
     const auto block_size = profile_block_size ? profile_block_size : Block::block_size();
     if (block_size == 0) throw std::logic_error("Initialize the KV block pool before paged attention");
-    const auto layer_offset = static_cast<std::size_t>(layer) * 2 * block_size * q.size(1);
+    const auto layer_offset = static_cast<std::size_t>(layer) * 2 * block_size * k.size(1);
     if (!profile_block_size) {
         std::unordered_map<float*, bool> block_uses;
         for (const auto& item : input.batches()) {
@@ -241,7 +243,7 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         node->offsets = input.cu_seqlens_q();
         node->history.reserve(input.batches().size());
         for (const auto& item : input.batches()) {
-            node->history.push_back(SnapshotHistory(item, q, block_size, layer_offset));
+            node->history.push_back(SnapshotHistory(item, k, block_size, layer_offset));
         }
         output.set_grad_node(std::move(node));
     }

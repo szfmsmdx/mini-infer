@@ -19,22 +19,27 @@ def rope_reference(case, heads, channels):
     pieces = []
     offsets = case["offsets"]
     for start, end, position in zip(offsets[:-1], offsets[1:], case["positions"], strict=True):
-        pairs = x[start:end].reshape(end - start, heads, head_width // 2, 2)
+        values = x[start:end].reshape(end - start, heads, head_width)
         angles = torch.arange(position, position + end - start, dtype=x.dtype)[:, None, None] * frequencies
-        even, odd = pairs.unbind(-1)
-        rotated = torch.stack((even * angles.cos() - odd * angles.sin(),
-                               even * angles.sin() + odd * angles.cos()), dim=-1)
+        if case["interleaved"]:
+            even, odd = values[..., ::2], values[..., 1::2]
+        else:
+            even, odd = values.chunk(2, dim=-1)
+        rotated = (even * angles.cos() - odd * angles.sin(), even * angles.sin() + odd * angles.cos())
+        rotated = torch.stack(rotated, dim=-1) if case["interleaved"] else torch.cat(rotated, dim=-1)
         pieces.append(rotated.reshape(-1, channels))
     output = torch.cat(pieces)
     output.backward(matrix(case["upstream"], channels))
     return {"output": output.detach(), "dx": x.grad}
 
 
-def attention_reference(case, heads, channels):
-    q, k, v = (matrix(case[name], channels).requires_grad_(True) for name in ("q", "k", "v"))
-    prefix_k = matrix(case["prefix_k"], channels)
-    prefix_v = matrix(case["prefix_v"], channels)
-    head_width = channels // heads
+def attention_reference(case):
+    heads, kv_heads, head_width = case["heads"], case["kv_heads"], case["head_dim"]
+    channels, kv_dim = heads * head_width, kv_heads * head_width
+    q = matrix(case["q"], channels).requires_grad_(True)
+    k, v = (matrix(case[name], kv_dim).requires_grad_(True) for name in ("k", "v"))
+    prefix_k = matrix(case["prefix_k"], kv_dim)
+    prefix_v = matrix(case["prefix_v"], kv_dim)
     pieces = []
     offsets = case["offsets"]
     for i, (start, end) in enumerate(zip(offsets[:-1], offsets[1:], strict=True)):
@@ -44,8 +49,8 @@ def attention_reference(case, heads, channels):
             keys, values = torch.cat((prefix_k, keys)), torch.cat((prefix_v, values))
             history = len(prefix_k)
         queries = q[start:end].reshape(-1, heads, head_width).transpose(0, 1)
-        keys = keys.reshape(-1, heads, head_width).transpose(0, 1)
-        values = values.reshape(-1, heads, head_width).transpose(0, 1)
+        keys = keys.reshape(-1, kv_heads, head_width).repeat_interleave(heads // kv_heads, dim=1).transpose(0, 1)
+        values = values.reshape(-1, kv_heads, head_width).repeat_interleave(heads // kv_heads, dim=1).transpose(0, 1)
         scores = queries @ keys.transpose(-2, -1) / head_width ** 0.5
         visible = torch.arange(keys.shape[1]) <= torch.arange(history, history + end - start)[:, None]
         weights = scores.masked_fill(~visible, -torch.inf).softmax(-1)
@@ -75,11 +80,12 @@ def main():
 
     atol, rtol = 2e-6, 2e-5
     report = {"device": args.device, "torch": torch.__version__, "atol": atol, "rtol": rtol, "checks": {}}
-    for name, reference in (("packed_rope", rope_reference), ("paged_attention", attention_reference)):
+    for name in ("packed_rope", "split_rope", "paged_attention", "paged_gqa"):
         case = data[name]
-        expected = reference(case, data["heads"], data["channels"])
+        expected = (rope_reference(case, data["heads"], data["channels"]) if "interleaved" in case
+                    else attention_reference(case))
         for stage, target in expected.items():
-            actual = matrix(case[stage], data["channels"])
+            actual = matrix(case[stage], target.shape[-1])
             torch.testing.assert_close(actual, target, atol=atol, rtol=rtol, msg=f"{name}.{stage}")
             maximum = (actual - target).abs().max().item()
             report["checks"][f"{name}.{stage}"] = {"max_abs_error": maximum, "values": actual.numel()}

@@ -40,20 +40,7 @@ GPT::GPT(GPTConfig config, Device device, std::mt19937 rng)
 
 Tensor GPT::forward(const ModelInput& model_input) {
     const auto device = token_embedding_->weight().device();
-    const auto& batches = model_input.batches();
-    if (batches.empty()) throw std::invalid_argument("GPT requires at least one input sequence");
-    const auto& offsets = model_input.cu_seqlens_q();
-    const auto context_length = static_cast<std::size_t>(config_.context_length);
-    Tensor ids({offsets.back()}, Dtype::kInt32, device);
-    for (std::size_t i = 0; i < batches.size(); ++i) {
-        const auto& batch = batches[i];
-        if (batch.kv_len() + batch.num_input_tokens() > context_length) {
-            throw std::invalid_argument("GPT input sequence exceeds context_length");
-        }
-        ids.narrow(0, offsets[i], offsets[i + 1] - offsets[i]).copy_(batch.input_ids());
-    }
-
-    Tensor x = token_embedding_->forward(ids);
+    Tensor x = token_embedding_->forward(model_input.pack_ids(device, config_.context_length));
     for (const auto& layer : decoder_layers_) x = layer->forward(x, model_input);
     return final_norm_->forward(x).matmul(token_embedding_->weight().transpose(0, 1));
 }

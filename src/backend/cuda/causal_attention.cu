@@ -38,7 +38,7 @@ __global__ void CausalAttentionKernel(const float* q, const float* k, const floa
                                       const float* k_cache, const float* v_cache,
                                       std::size_t k_cache_row_stride, std::size_t k_cache_col_stride,
                                       std::size_t v_cache_row_stride, std::size_t v_cache_col_stride,
-                                      int query_len, int channels, int heads, int cached_token_len,
+                                      int query_len, int channels, int kv_channels, int heads, int cached_token_len,
                                       float* prob, float* output) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int head = static_cast<int>(i / query_len);
@@ -48,6 +48,7 @@ __global__ void CausalAttentionKernel(const float* q, const float* k, const floa
     const int visible_kv_len = cached_token_len + row + 1;
     const int head_width = channels / heads;
     const int head_start = head * head_width;
+    const int kv_start = (head / (channels / kv_channels)) * head_width;
     const float scale = rsqrtf(static_cast<float>(head_width));
     const std::size_t offset = static_cast<std::size_t>(row) * channels + head_start;
     float* prob_row = prob + i * total_kv_len;
@@ -57,8 +58,8 @@ __global__ void CausalAttentionKernel(const float* q, const float* k, const floa
         const bool from_cache = key < cached_token_len;
         const std::size_t col_stride = from_cache ? k_cache_col_stride : 1;
         const float* k_row = from_cache
-                                 ? k_cache + static_cast<std::size_t>(key) * k_cache_row_stride + head_start * col_stride
-                                 : k + static_cast<std::size_t>(key - cached_token_len) * channels + head_start;
+                                 ? k_cache + static_cast<std::size_t>(key) * k_cache_row_stride + kv_start * col_stride
+                                 : k + static_cast<std::size_t>(key - cached_token_len) * kv_channels + kv_start;
         prob_row[key] = Dot(q + offset, k_row, head_width, col_stride) * scale;
     }
 
@@ -85,8 +86,8 @@ __global__ void CausalAttentionKernel(const float* q, const float* k, const floa
         const bool from_cache = key < cached_token_len;
         const std::size_t col_stride = from_cache ? v_cache_col_stride : 1;
         const float* v_row = from_cache
-                                 ? v_cache + static_cast<std::size_t>(key) * v_cache_row_stride + head_start * col_stride
-                                 : v + static_cast<std::size_t>(key - cached_token_len) * channels + head_start;
+                                 ? v_cache + static_cast<std::size_t>(key) * v_cache_row_stride + kv_start * col_stride
+                                 : v + static_cast<std::size_t>(key - cached_token_len) * kv_channels + kv_start;
         for (int col = 0; col < head_width; ++col) {
             output_row[col] += prob_row[key] * v_row[col * col_stride];
         }
@@ -95,7 +96,7 @@ __global__ void CausalAttentionKernel(const float* q, const float* k, const floa
 
 __global__ void CausalAttentionGradKernel(const float* q, const float* k, const float* v,
                                           const float* k_cache, const float* v_cache,
-                                          int query_len, int channels, int heads, int cached_token_len,
+                                          int query_len, int channels, int kv_channels, int heads, int cached_token_len,
                                           const float* prob, const float* output_grad,
                                           float* dq, float* dk, float* dv) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -106,6 +107,7 @@ __global__ void CausalAttentionGradKernel(const float* q, const float* k, const 
     const int visible_kv_len = cached_token_len + row + 1;
     const int head_width = channels / heads;
     const int head_start = head * head_width;
+    const int kv_start = (head / (channels / kv_channels)) * head_width;
     const float scale = rsqrtf(static_cast<float>(head_width));
     const std::size_t offset = static_cast<std::size_t>(row) * channels + head_start;
     const float* grad_row = output_grad + offset;
@@ -116,7 +118,7 @@ __global__ void CausalAttentionGradKernel(const float* q, const float* k, const 
     for (int key = 0; key < visible_kv_len; ++key) {
         const bool from_cache = key < cached_token_len;
         const int value_row = from_cache ? key : key - cached_token_len;
-        const std::size_t kv_offset = static_cast<std::size_t>(value_row) * channels + head_start;
+        const std::size_t kv_offset = static_cast<std::size_t>(value_row) * kv_channels + kv_start;
         const float* v_row = (from_cache ? v_cache : v) + kv_offset;
         weighted_prob_grad += prob_row[key] * Dot(grad_row, v_row, head_width);
     }
@@ -129,7 +131,7 @@ __global__ void CausalAttentionGradKernel(const float* q, const float* k, const 
     for (int key = 0; key < visible_kv_len; ++key) {
         const bool from_cache = key < cached_token_len;
         const int key_row = from_cache ? key : key - cached_token_len;
-        const std::size_t kv_offset = static_cast<std::size_t>(key_row) * channels + head_start;
+        const std::size_t kv_offset = static_cast<std::size_t>(key_row) * kv_channels + kv_start;
         const float* k_row = (from_cache ? k_cache : k) + kv_offset;
         const float* v_row = (from_cache ? v_cache : v) + kv_offset;
         const float weight = prob_row[key];
@@ -165,13 +167,13 @@ __global__ void WriteBlockKV(const float* k, const float* v, float* const* block
 
 // 每线程计算一个 query head；在线 softmax 不需要分配整张注意力矩阵。
 __global__ void PagedCausalAttentionKernel(const float* q, float* const* block_addresses, const BlockQuery* block_queries,
-                                           std::size_t block_size, std::size_t layer_offset, int channels, int heads,
+                                           std::size_t block_size, std::size_t layer_offset, int channels, int kv_channels, int heads,
                                            std::size_t rows, float* output) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= rows) return;
     const auto block_query = block_queries[i / heads];
     const int head_width = channels / heads;
-    const auto head_offset = (i % heads) * head_width;
+    const auto head_offset = ((i % heads) / (channels / kv_channels)) * head_width;
     const auto* q_row = q + i * head_width;
     auto* out = output + i * head_width;
     const float scale = rsqrtf(static_cast<float>(head_width));
@@ -179,8 +181,8 @@ __global__ void PagedCausalAttentionKernel(const float* q, float* const* block_a
     float denominator = 0.0f;
     for (int col = 0; col < head_width; ++col) out[col] = 0.0f;
     for (std::size_t pos = 0; pos <= block_query.position; ++pos) {
-        const auto* key = BlockRow(block_addresses, block_size, channels, layer_offset, block_query.block_start, pos) + head_offset;
-        const auto* value = key + block_size * channels;
+        const auto* key = BlockRow(block_addresses, block_size, kv_channels, layer_offset, block_query.block_start, pos) + head_offset;
+        const auto* value = key + block_size * kv_channels;
         const float score = Dot(q_row, key, head_width) * scale;
         const float next_max = fmaxf(maximum, score);
         const float previous_scale = expf(maximum - next_max);
@@ -218,7 +220,7 @@ void CausalAttentionCUDA(const Tensor& q, const Tensor& k, const Tensor& v, int 
     CausalAttentionKernel<<<Blocks(rows), kThreads>>>(
         q_data, k_data, v_data, k_cache_data, v_cache_data,
         k_cache.stride()[0], k_cache.stride()[1], v_cache.stride()[0], v_cache.stride()[1],
-        q.size(0), q.size(1), heads, cached_token_len, prob_data, result);
+        q.size(0), q.size(1), k.size(1), heads, cached_token_len, prob_data, result);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -245,7 +247,7 @@ void CausalAttentionGradCUDA(const Tensor& q, const Tensor& k, const Tensor& v, 
     auto* dv_data = static_cast<float*>(dv.data_ptr());
     CausalAttentionGradKernel<<<Blocks(rows), kThreads>>>(
         q_data, k_data, v_data, k_cache_data, v_cache_data,
-        q.size(0), q.size(1), heads, cached_token_len,
+        q.size(0), q.size(1), k.size(1), heads, cached_token_len,
         prob_data, output_grad_data, dq_data, dk_data, dv_data);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -278,11 +280,11 @@ void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, 
     const auto* block_query_table = static_cast<const BlockQuery*>(device_block_queries.get());
     WriteBlockKV<<<Blocks(k.numel()), kThreads>>>(
         static_cast<const float*>(k.data_ptr()), static_cast<const float*>(v.data_ptr()),
-        block_table, block_query_table, block_size, layer_offset, q.size(1), k.numel());
+        block_table, block_query_table, block_size, layer_offset, k.size(1), k.numel());
     CUDA_CHECK(cudaGetLastError());
     const auto rows = block_queries.size() * heads;
     PagedCausalAttentionKernel<<<Blocks(rows), kThreads>>>(
-        static_cast<const float*>(q.data_ptr()), block_table, block_query_table, block_size, layer_offset, q.size(1), heads, rows,
+        static_cast<const float*>(q.data_ptr()), block_table, block_query_table, block_size, layer_offset, q.size(1), k.size(1), heads, rows,
         static_cast<float*>(output.data_ptr()));
     CUDA_CHECK(cudaGetLastError());
 }

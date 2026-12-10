@@ -6,7 +6,7 @@
 namespace mtensor {
 
 void RoPECPU(const Tensor& x, int head_width, float base, bool inverse,
-             int pos_offset, Tensor& output) {
+             int pos_offset, bool interleaved, Tensor& output) {
     const int rows = x.size(0);
     const int width = x.size(1);
     const int pairs_per_head = head_width / 2;
@@ -22,11 +22,12 @@ void RoPECPU(const Tensor& x, int head_width, float base, bool inverse,
                 const float cosine = std::cos(angle);
                 const float sine = inverse ? -std::sin(angle) : std::sin(angle);
                 const std::size_t index = static_cast<std::size_t>(row) * width +
-                    head_col + 2 * pair;
+                    head_col + (interleaved ? 2 * pair : pair);
+                const auto other = index + (interleaved ? 1 : pairs_per_head);
                 const float first = input[index];
-                const float second = input[index + 1];
+                const float second = input[other];
                 result[index] = first * cosine - second * sine;
-                result[index + 1] = first * sine + second * cosine;
+                result[other] = first * sine + second * cosine;
             }
         }
     }
