@@ -15,23 +15,20 @@ namespace mtensor {
 
 namespace fs = std::filesystem;
 
-namespace {
-
-std::unique_ptr<Model> DispatchModel(const ModelConfig& config, Device device) {
-    const auto type = std::visit([](const auto& cfg) { return cfg.model_type; }, config);
-    if (type == GPTConfig::kModelType) return std::make_unique<GPT>(std::get<GPTConfig>(config), device);
-    if (type == LlamaConfig::kModelType) return std::make_unique<Llama>(std::get<LlamaConfig>(config), device);
-    throw std::invalid_argument("No model implementation for " + std::string(type));
-}
-
-} // namespace
-
 std::unique_ptr<Model> LoadModel(const std::filesystem::path& path, Device device) {
     const auto config_file = path.filename() == "config.json" ? path : path / "config.json";
-    const auto config = LoadModelConfig(config_file);
+    return LoadCausalLM(config_file.parent_path(), CommonModelConfig::load_from_json(config_file), device);
+}
+
+std::unique_ptr<CausalLM> LoadCausalLM(const fs::path& model_dir, const ModelConfig& config, Device device) {
     NoGradGuard no_grad;
-    auto model = DispatchModel(config, device);
-    model->load_weights(config_file.parent_path() / "model.safetensors");
+    std::unique_ptr<CausalLM> model;
+    if (const auto* gpt = std::get_if<GPTConfig>(&config)) {
+        model = std::make_unique<GPT>(*gpt, device);
+    } else {
+        model = std::make_unique<Llama>(std::get<LlamaConfig>(config), device);
+    }
+    model->load_weights(model_dir / "model.safetensors");
     return model;
 }
 

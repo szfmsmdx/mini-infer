@@ -8,6 +8,7 @@
 
 #include "inference/block_manager.h"
 #include "core/runtime/memory.h"
+#include "mini_infer/config/inference_config/inference_config.h"
 
 namespace mtensor {
 namespace {
@@ -69,9 +70,13 @@ void Block::reset() noexcept {
 }
 
 // ----------------------------- Block Manager -----------------------------
+BlockManager::BlockManager(const BlockManagerConfig& config)
+    : BlockManager(config.budget_bytes, config.block_size, config.num_layers, config.kv_width,
+                   Dtype::kFloat32, config.device) {}
+
 BlockManager::BlockManager(std::size_t budget_bytes, std::size_t block_size, int num_layers, int kv_width,
                            Dtype dtype, Device device)
-    : num_layers_(num_layers), kv_width_(kv_width), dtype_(dtype), device_(device),
+    : dtype_(dtype), device_(device),
       block_stride_bytes_(AlignBlockSize(device, BlockBytes(block_size, num_layers, kv_width, dtype))),
       storage_(nullptr, device, nullptr) {
     if (Block::block_size() != 0 && Block::block_size() != block_size) {

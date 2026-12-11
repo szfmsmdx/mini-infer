@@ -13,39 +13,43 @@
 #include "mini_infer/ops/sample.h"
 
 namespace mtensor {
-namespace {
 
-std::unique_ptr<CausalLM> LoadCausalLM(const std::filesystem::path& model_path, Device device) {
-    auto model = LoadModel(model_path, device);
-    auto* lm = dynamic_cast<CausalLM*>(model.get());
-    if (!lm) throw std::invalid_argument("Worker requires a CausalLM model");
-    model.release();
-    return std::unique_ptr<CausalLM>(lm);
-}
+Worker::Worker(const WorkerConfig& config)
+    : config_(config), model_config_(GetCommonModelConfig(config.model_config)),
+      model_(LoadCausalLM(model_config_.model_dir, config.model_config, config.device)),
+      logits_buffer_({config.max_batch_size, model_config_.vocab_size}, Dtype::kFloat32, config.device) {}
 
-} // namespace
-
-Worker::Worker(const std::filesystem::path& model_path, int max_batch_size, Device device)
-    : model_(LoadCausalLM(model_path, device)), model_config_(GetCommonModelConfig(model_->config())),
-      device_(device), logits_buffer_({max_batch_size, model_config_.vocab_size}, Dtype::kFloat32, device_) {}
-
-std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size) {
-    const auto batch_size = logits_buffer_.size(0);
-    const auto context_len = static_cast<std::size_t>(model_config_.context_length);
-    const auto prefill_len = std::min(max_seq_len, context_len);
-    if (prefill_len > static_cast<std::size_t>(std::numeric_limits<int>::max() / batch_size)) {
+std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size, std::size_t max_batched_tokens) {
+    // 先按满批估算：每条序列取有效上下文长度，试跑的总 token 数不能超过 ModelInput 的 int 范围。
+    const auto prefill_len = std::min<std::size_t>(max_seq_len, model_config_.context_length);
+    const auto max_batch_size = logits_buffer_.size(0);
+    const auto full_batch_tokens = static_cast<std::uint64_t>(prefill_len) * max_batch_size;
+    const auto profile_tokens = std::min<std::uint64_t>(full_batch_tokens, max_batched_tokens);
+    if (profile_tokens == 0 || profile_tokens > std::numeric_limits<int>::max()) {
         throw std::length_error("Profile prefill exceeds the ModelInput token range");
     }
 
+    // 满批放得下就保持原样；超预算才缩小批次。例如每条最长 32，预算 70，就放 32 + 32 + 6。
+    int batch_size = max_batch_size;
+    std::size_t tail_tokens = 0;
+    if (full_batch_tokens > max_batched_tokens) {
+        tail_tokens = max_batched_tokens % prefill_len;
+        batch_size = static_cast<int>(max_batched_tokens / prefill_len) + (tail_tokens != 0);
+    }
+
+    // 在峰值统计范围内构造输入并跑一次前向，把输入张量的分配也计入设备内存峰值。
     NoGradGuard no_grad;
-    return MeasureDeviceMemoryPeak(device_, [&] {
+    return MeasureDeviceMemoryPeak(config_.device, [&] {
         std::vector<ModelInputItem> batches;
         batches.reserve(batch_size);
         for (int i = 0; i < batch_size; ++i) {
-            Tensor ids({static_cast<int>(prefill_len)}, Dtype::kInt32, device_);
+            const auto len = (i == batch_size - 1 && tail_tokens != 0) ? tail_tokens : prefill_len;
+            Tensor ids({static_cast<int>(len)}, Dtype::kInt32, config_.device);
             ids.zero_();
             batches.emplace_back(std::move(ids), 0, std::vector<float*>{}, false);
         }
+
+        // 试跑时还没有 KV 块池，只传块大小，供注意力后端估算页表空间。
         ModelInput input(std::move(batches));
         input.profile_block_size_ = block_size;
         model_->forward(input);
@@ -58,9 +62,10 @@ std::size_t ComputeKVCacheBudget(std::size_t available_bytes, std::size_t peak_b
     return kv_cache_ratio == 1 ? remaining : static_cast<std::size_t>(remaining * kv_cache_ratio);
 }
 
-std::size_t Worker::compute_kv_cache_budget(std::size_t max_seq_len, std::size_t block_size, double kv_cache_ratio) {
-    const auto peak = profile_run(max_seq_len, block_size);
-    return ComputeKVCacheBudget(AvailableDeviceMemoryBytes(device_), peak, kv_cache_ratio);
+std::size_t Worker::compute_kv_cache_budget(std::size_t max_seq_len, std::size_t block_size,
+                                            std::size_t max_batched_tokens, double kv_cache_ratio) {
+    const auto peak = profile_run(max_seq_len, block_size, max_batched_tokens);
+    return ComputeKVCacheBudget(AvailableDeviceMemoryBytes(config_.device), peak, kv_cache_ratio);
 }
 
 ModelOutput Worker::execute(const ModelInput& input) {
@@ -70,6 +75,8 @@ ModelOutput Worker::execute(const ModelInput& input) {
     }
 
     NoGradGuard no_grad;
+
+    // 每条请求的输出借用 logits_buffer_ 的一行；sample_rows 只记录本轮需要采样的行号。
     ModelOutput output;
     std::vector<std::int32_t> sample_rows;
     output.batches.reserve(batches.size());
@@ -80,16 +87,22 @@ ModelOutput Worker::execute(const ModelInput& input) {
         if (batches[i].need_sample()) sample_rows.push_back(row);
     }
 
+    // 前向输出按输入 token 排行。第 i 条请求的末行是 offsets[i + 1] - 1，用它预测下一个 token。
     const Tensor logits = model_->forward(input);
     const auto& offsets = input.cu_seqlens_q();
     for (std::size_t i = 0; i < batches.size(); ++i) {
         output.batches[i].logits.copy_(logits[offsets[i + 1] - 1].to(logits_buffer_.dtype()));
     }
+
+    // 在模型设备上对选中的行做贪心采样，只将选出的 ID 读到 CPU。
+    // ids[i] 对应原批次的 sample_rows[i] 行；Scheduler 根据该请求的采样结果判断是否结束。
     if (!sample_rows.empty()) {
         const Tensor token_ids = greedy_sample(logits_buffer_, sample_rows).to(Device::kCPU);
         const auto* ids = static_cast<const std::int32_t*>(token_ids.data_ptr());
         for (std::size_t i = 0; i < sample_rows.size(); ++i) {
-            output.batches[sample_rows[i]].sample_token = ids[i];
+            auto& item = output.batches[sample_rows[i]];
+            item.sample_token = ids[i];
+            item.is_eos = config_.sampling_config.is_eos(ids[i]);
         }
     }
     return output;

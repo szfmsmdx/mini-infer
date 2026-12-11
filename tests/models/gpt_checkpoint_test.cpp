@@ -145,31 +145,52 @@ void CheckConfigDispatch(const fs::path& path) {
     gpt.heads = 6;
     const auto common = GetCommonModelConfig(gpt);
     Check(common.head_dim == 2 && common.num_key_value_heads == 6, "GPT head dimensions follow the current config");
+    auto gpt_fields = gpt.to_json();
+    gpt_fields["eos_token_id"] = 0;
+    const auto gpt_eos = GPTConfig::load_from_json(gpt_fields);
+    Check(gpt_eos.eos_token_ids == std::vector<std::int32_t>{0} && gpt_eos.to_json()["eos_token_id"] == 0,
+          "a scalar EOS, including ID zero, survives a GPT config round trip");
     nlohmann::json fields{
         {"model_type", "llama"}, {"vocab_size", 49152}, {"hidden_size", 960}, {"intermediate_size", 2560}, {"max_position_embeddings", 8192}, {"num_hidden_layers", 32}, {"num_attention_heads", 15}, {"num_key_value_heads", 5}, {"rope_theta", 100000.0}, {"rms_norm_eps", 1e-5}, {"tie_word_embeddings", true}};
+    fields["eos_token_id"] = {2, 7};
     std::ofstream(path) << fields;
-    const auto config = LoadModelConfig(path);
+    const auto config = CommonModelConfig::load_from_json(path);
     const auto& llama = std::get<LlamaConfig>(config);
     Check(llama.channels == 960 && llama.context_length == 8192 && llama.layers == 32 && llama.heads == 15 &&
               llama.num_key_value_heads == 5 && llama.intermediate_size == 2560 && llama.vocab_size == 49152 &&
               llama.rope_theta == 100000.0f && llama.rms_norm_eps == 1e-5f && llama.tie_word_embeddings,
           "Llama fields must come from the HF config");
     SaveModelConfig(path, config);
-    Check(std::get<LlamaConfig>(LoadModelConfig(path)).num_key_value_heads == 5, "Llama config round trip");
+    const auto saved = CommonModelConfig::load_from_json(path);
+    WorkerConfig worker_config;
+    worker_config.set_model_config(saved);
+    Check(worker_config.sampling_config.eos_token_ids == std::vector<std::int32_t>{2, 7},
+          "without a generation config, sampling uses the saved Llama EOS list");
+    const auto generation_path = path.parent_path() / "generation_config.json";
+    std::ofstream(generation_path) << R"({"eos_token_id":3})";
+    worker_config.set_model_config(saved);
+    Check(worker_config.sampling_config.eos_token_ids == std::vector<std::int32_t>{3},
+          "generation EOS replaces rather than extends the model defaults");
+    std::ofstream(generation_path) << "{}";
+    worker_config.set_model_config(saved);
+    Check(worker_config.sampling_config.eos_token_ids == llama.eos_token_ids,
+          "a generation config without EOS keeps the model defaults");
+    fs::remove(generation_path);
+    Check(std::get<LlamaConfig>(CommonModelConfig::load_from_json(path)).num_key_value_heads == 5, "Llama config round trip");
     for (const char* key : {"type", "rope_type"}) {
         fields["rope_scaling"] = {{key, "linear"}, {"factor", 2.0}};
         std::ofstream(path) << fields;
-        ExpectError("Llama only supports default RoPE scaling", [&] { (void)LoadModelConfig(path); });
+        ExpectError("Llama only supports default RoPE scaling", [&] { (void)CommonModelConfig::load_from_json(path); });
         fields["rope_scaling"] = {{key, "default"}};
         std::ofstream(path) << fields;
-        Check(std::get<LlamaConfig>(LoadModelConfig(path)).rope_theta == llama.rope_theta, "explicit default RoPE");
+        Check(std::get<LlamaConfig>(CommonModelConfig::load_from_json(path)).rope_theta == llama.rope_theta, "explicit default RoPE");
     }
     fields["rope_scaling"] = nullptr;
     std::ofstream(path) << fields;
-    Check(std::get<LlamaConfig>(LoadModelConfig(path)).rope_theta == llama.rope_theta, "null RoPE scaling");
+    Check(std::get<LlamaConfig>(CommonModelConfig::load_from_json(path)).rope_theta == llama.rope_theta, "null RoPE scaling");
     fields["model_type"] = "unknown";
     std::ofstream(path) << fields;
-    ExpectError("Unsupported model: unknown", [&] { (void)LoadModelConfig(path); });
+    ExpectError("Unsupported model: unknown", [&] { (void)CommonModelConfig::load_from_json(path); });
     ExpectError("Unsupported model: unknown", [&] { (void)LoadModel(path, Device::kCPU); });
 }
 
@@ -224,13 +245,14 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     }
 
     InferenceConfig inference;
-    inference.device = kLoadDevice;
-    inference.max_batch_size = 1;
-    inference.block_size = block_size;
+    inference.worker_config.device = kLoadDevice;
+    inference.scheduler_config.max_batch_size = 1;
+    inference.scheduler_config.block_manager_config.block_size = block_size;
     // 以 2.5 个 GQA 页为目标，给两次设备内存采样之间的波动留出余量。
-    inference.kv_cache_ratio = 2.5 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
-    Engine engine(directory, inference);
-    const auto id = engine.submit({1, 7, 2, 5, 3}, 2);
+    inference.scheduler_config.block_manager_config.kv_cache_ratio = 2.5 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
+    const auto model_config = CommonModelConfig::load_from_json(directory / "config.json");
+    Engine engine(inference, model_config);
+    const auto id = engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
     const auto first = engine.step();
     const auto* last = static_cast<const float*>(full.data_ptr()) + 4 * 16;
     Check(first.size() == 1 && first.front().req_id == id &&
@@ -238,13 +260,27 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
           "Llama Engine prefill");
     Check(engine.step().size() == 1 && !engine.has_unfinished_requests(), "Llama Engine decode");
 
-    const auto cancelled = engine.submit({1, 7, 2, 5, 3}, 2);
+    const auto cancelled = engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
     Check(engine.step().size() == 1, "Llama prefill before cancel");
     engine.cancel(cancelled);
     Check(!engine.has_unfinished_requests(), "Cancelled Llama request still running");
-    const auto next = engine.submit({5, 2, 4, 3, 1}, 1);
+    const auto next = engine.submit({5, 2, 4, 3, 1}, 1).req_id.value();
     const auto reused = engine.step();
     Check(reused.size() == 1 && reused.front().req_id == next, "Llama KV pages not reusable after cancel");
+
+    if (tied && dtype == Dtype::kFloat32) {
+        // 用上面实际采出的 ID 作第二个 EOS，验证模型采样到 Engine 回流的完整路径。
+        const auto eos = first.front().token_id.value();
+        std::ofstream(directory / "generation_config.json") << nlohmann::json{{"eos_token_id", {(eos + 1) % 16, eos}}};
+        // Engine 拿到的是已解析的配置；即使移开 config.json，也能初始化并读出权重。
+        fs::rename(directory / "config.json", directory / "saved-config.json");
+        Engine eos_engine(inference, model_config);
+        fs::rename(directory / "saved-config.json", directory / "config.json");
+        const auto req_id = eos_engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
+        const auto step = eos_engine.step();
+        Check(step.size() == 1 && step[0].req_id == req_id && step[0].status == RequestStatus::kSuccess &&
+                  !step[0].token_id && !eos_engine.has_unfinished_requests(), "prefill EOS stops before the first decode");
+    }
 }
 
 void CheckOfflineBatch(const fs::path& config_path) {
@@ -252,12 +288,12 @@ void CheckOfflineBatch(const fs::path& config_path) {
     const std::vector<std::int32_t> b{7, 11, 13, 17, 19};
     const auto run_single = [&](const std::vector<std::int32_t>& prompt, int expected_steps) {
         auto engine = StartEngine(config_path);
-        const auto id = engine.submit(prompt, 3);
+        const auto id = engine.submit(prompt, 3).req_id.value();
         std::vector<std::int32_t> tokens;
         for (int i = 0; i < expected_steps; ++i) {
             const auto step = engine.step();
             Check(step.size() == 1 && step[0].req_id == id, "single-request Engine token ownership");
-            tokens.push_back(step[0].token_id);
+            tokens.push_back(step[0].token_id.value());
         }
         Check(!engine.has_unfinished_requests(), "single request stopped at the wrong length");
         return tokens;
@@ -266,48 +302,62 @@ void CheckOfflineBatch(const fs::path& config_path) {
     const auto expected_b = run_single(b, 1); // 上下文为 6，B 的 prompt 已占 5 个位置。
 
     auto engine = StartEngine(config_path);
-    const auto a_id = engine.submit(a, 3);
+    const auto submitted = engine.submit(a, 3);
+    Check(submitted.status == RequestStatus::kWaiting && !submitted.token_id, "submitted A must be Waiting");
+    const auto a_id = submitted.req_id.value();
     const auto first = engine.step();
     Check(first.size() == 1 && first[0].req_id == a_id && first[0].token_id == expected_a[0], "first A token");
-    const auto b_id = engine.submit(b, 3);
+    const auto b_id = engine.submit(b, 3).req_id.value();
     const auto mixed = engine.step(); // A decode 与 B prefill 在同一轮执行。
     Check(a_id != b_id && mixed.size() == 2, "both requests must run in the mixed step");
-    Check(mixed[0].req_id == a_id && mixed[0].token_id == expected_a[1], "mixed decode differs from single A");
-    Check(mixed[1].req_id == b_id && mixed[1].token_id == expected_b[0], "mixed prefill differs from single B");
+    Check(mixed[0].req_id == a_id && mixed[0].status == RequestStatus::kRunning && mixed[0].token_id == expected_a[1],
+          "A continues decoding in the mixed batch");
+    Check(mixed[1].req_id == b_id && mixed[1].status == RequestStatus::kSuccess && mixed[1].token_id == expected_b[0],
+          "B returns its last token with Success in the same batch");
     const auto last = engine.step();
     Check(last.size() == 1 && last[0].req_id == a_id && last[0].token_id == expected_a[2], "only A should remain");
     Check(!engine.has_unfinished_requests() && engine.step().empty(), "completed Engine must be idle");
 
-    engine.submit({2}, 0);
-    engine.submit({3}, 0);
-    const auto waiting_id = engine.submit(a, 1);
-    Check(engine.step().empty() && engine.has_unfinished_requests(), "a tokenless step can leave waiting work");
+    // 两条请求符合序列数上限，但 4 + 4 超出单轮的 6-token 预算。
+    const auto c_id = engine.submit({1, 2, 3, 4}, 1).req_id.value();
+    const auto d_id = engine.submit({5, 6, 7, 8}, 1).req_id.value();
+    for (const auto id : {c_id, d_id}) {
+        const auto step = engine.step();
+        Check(step.size() == 1 && step.front().req_id == id, "Engine must pass the YAML token budget to the scheduler");
+    }
+
+    const auto p = engine.submit({2}, 0).req_id.value();
+    const auto q = engine.submit({3}, 0).req_id.value();
+    const auto waiting_id = engine.submit(a, 1).req_id.value();
+    const auto prefill_only = engine.step();
+    Check(prefill_only.size() == 2 && prefill_only[0].req_id == p && prefill_only[1].req_id == q &&
+              prefill_only[0].status == RequestStatus::kSuccess && prefill_only[1].status == RequestStatus::kSuccess &&
+              !prefill_only[0].token_id && !prefill_only[1].token_id && engine.has_unfinished_requests(),
+          "a prefill-only batch completes both requests without tokens and leaves the third waiting");
     const auto resumed = engine.step();
     Check(resumed.size() == 1 && resumed[0].req_id == waiting_id && resumed[0].token_id == expected_a[0] &&
               !engine.has_unfinished_requests(),
           "waiting request must finish after the tokenless batch");
 
-    const auto active_id = engine.submit(a, 3);
+    const auto active_id = engine.submit(a, 3).req_id.value();
     const auto started = engine.step();
     Check(started.size() == 1 && started[0].req_id == active_id, "request must be active before cancellation");
-    const auto skipped_id = engine.submit(b, 1);
-    const auto survivor_id = engine.submit(a, 1);
-    engine.cancel(active_id);
-    engine.cancel(skipped_id);
-    engine.cancel(active_id);
+    const auto skipped_id = engine.submit(b, 1).req_id.value();
+    const auto survivor_id = engine.submit(a, 1).req_id.value();
+    const auto active_cancel = engine.cancel(active_id);
+    const auto waiting_cancel = engine.cancel(skipped_id);
+    Check(active_cancel && active_cancel->status == RequestStatus::kCancelled && active_cancel->req_id == active_id &&
+              waiting_cancel && waiting_cancel->status == RequestStatus::kCancelled && waiting_cancel->req_id == skipped_id &&
+              !engine.cancel(active_id), "cancel reports each request only once");
     const auto survivor = engine.step();
     Check(survivor.size() == 1 && survivor[0].req_id == survivor_id && survivor[0].token_id == expected_a[0] &&
               !engine.has_unfinished_requests(),
           "only the uncancelled request should produce its expected token");
 
     for (const auto& prompt : std::vector<std::vector<std::int32_t>>{{}, {-1}, {258}, std::vector<std::int32_t>(7, 0)}) {
-        bool rejected = false;
-        try {
-            engine.submit(prompt, 1);
-        } catch (const std::logic_error&) {
-            rejected = true;
-        }
-        Check(rejected && !engine.has_unfinished_requests(), "invalid prompt must be rejected before it enters the queue");
+        const auto rejected = engine.submit(prompt, 1);
+        Check(rejected.status == RequestStatus::kError && !rejected.req_id && !rejected.error_message.empty() &&
+                  !engine.has_unfinished_requests(), "invalid prompt returns a reason without entering the queue");
     }
 }
 
@@ -322,21 +372,22 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     const double test_ratio = 65536.0 / static_cast<double>(AvailableDeviceMemoryBytes(kLoadDevice));
     std::ofstream(config_path) << "model_spec:\n  base_model:\n    model_dir: " << directory.filename().string()
                                << "\nsetting:\n  device: " << (kLoadDevice == Device::kCUDA ? "cuda" : "cpu")
-                               << "\n  scheduler: {max_batch_size: 2}\n  generation: {max_new_token: 1}"
-                               << "\n  block_manager: {block_size: 4, kv_cache_ratio: " << test_ratio << "}\n";
+                               << "\n  scheduler:\n    max_batch_size: 2\n    max_batched_tokens: 6"
+                               << "\n    block_manager: {block_size: 4, kv_cache_ratio: " << test_ratio << "}"
+                               << "\n  generation: {max_new_token: 1}\n";
     CheckOfflineBatch(config_path);
     InferenceConfig tiny_budget;
-    tiny_budget.device = kLoadDevice;
-    tiny_budget.block_size = 4;
-    tiny_budget.max_batch_size = 1;
-    tiny_budget.kv_cache_ratio = std::numeric_limits<double>::min();
-    ExpectError("KV cache budget must cover at least one block", [&] { Engine engine(directory, tiny_budget); });
+    tiny_budget.worker_config.device = kLoadDevice;
+    tiny_budget.scheduler_config.block_manager_config.block_size = 4;
+    tiny_budget.scheduler_config.max_batch_size = 1;
+    tiny_budget.scheduler_config.block_manager_config.kv_cache_ratio = std::numeric_limits<double>::min();
+    const auto config_path_json = directory / "config.json";
+    const auto config = CommonModelConfig::load_from_json(config_path_json);
+    ExpectError("KV cache budget must cover at least one block", [&] { Engine engine(tiny_budget, config); });
 
     std::set<fs::path> files;
     for (const auto& entry : fs::directory_iterator(directory)) files.insert(entry.path().filename());
     Check(files == std::set<fs::path>{"config.json", "model.safetensors", "tokenizer_config.json"}, "Model directory layout");
-    const auto config_path_json = directory / "config.json";
-    const auto config = LoadModelConfig(config_path_json);
     Check(std::holds_alternative<GPTConfig>(config), "Saved architecture");
     // 配置文件不可替换时，已经替换的权重应恢复为原模型的权重。
     const auto previous_config = directory / "saved-config.json";
@@ -375,7 +426,7 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     invalid_fields["heads"] = 1.5;
     const auto invalid_config = directory / "invalid-model.json";
     std::ofstream(invalid_config) << invalid_fields;
-    ExpectError("Invalid model dimension: heads", [&] { (void)LoadModelConfig(invalid_config); });
+    ExpectError("Invalid model dimension: heads", [&] { (void)CommonModelConfig::load_from_json(invalid_config); });
 
     // 独立读取 safetensors 文件头；修改映射而不移动数据，验证按名称和偏移加载。
     std::ifstream in(weight_file, std::ios::binary);
@@ -499,7 +550,11 @@ void TestModelRoundTrip(const fs::path& path) {
     const BPETokenizer tokenizer("dca\n", 258);
     model.save(path);
     tokenizer.save(path);
-    Worker worker(path, 2, kLoadDevice);
+    WorkerConfig worker_config;
+    worker_config.max_batch_size = 2;
+    worker_config.device = kLoadDevice;
+    worker_config.set_model_config(CommonModelConfig::load_from_json(path / "config.json"));
+    Worker worker(worker_config);
     Check(worker.model_config().vocab_size == config.vocab_size, "Worker uses the checkpoint vocabulary");
     // 块池尚未建立，试跑两条达到模型上下文上限的序列。
     const auto peak = worker.profile_run(config.context_length + 1, 4);

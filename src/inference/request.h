@@ -5,12 +5,10 @@
 #include <vector>
 
 #include "inference/block_manager.h"
-#include "mini_infer/core/tensor/layout_view.h"
 #include "mini_infer/core/tensor/tensor.h"
+#include "mini_infer/inference/request_result.h"
 
 namespace mtensor {
-
-using RequestId = std::size_t;
 
 class Request {
 public:
@@ -31,14 +29,14 @@ public:
     void mark_tokens_computed(std::size_t count);
     void reset_computed_tokens() noexcept { num_computed_tokens_ = 0; }
     void append_token(std::int32_t token_id);
-    // 批量追加外部结果；token_ids 不得引用本请求的 token 历史。
-    void append_tokens(LayoutView<std::int32_t> token_ids);
 
 private:
     friend class CacheManager;
+    friend class Scheduler;
 
     inline static RequestId next_id_ = 0;
     RequestId req_id_;
+    RequestStatus status_ = RequestStatus::kWaiting;
     std::size_t max_new_token_;
     std::vector<std::int32_t> token_ids_;
     std::vector<BlockId> block_ids_; // 按 token 顺序记录请求实际持有的 KV 块号。
