@@ -46,9 +46,9 @@ inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mt
         std::cerr << "Enter a prompt\n";
         return std::nullopt;
     }
-    const auto model_config = GetCommonModelConfig(model.config());
+    const auto model_config = GetCommonModelConfig(inference.worker_config.model_config);
     const auto context = std::min(inference.max_seq_len, static_cast<std::size_t>(model_config.context_length));
-    const auto blocks = MakeGPTBlockManagerConfig(model_config, (context - 1) / kGPTBlockSize + 1, inference.device);
+    const auto blocks = MakeGPTBlockManagerConfig(model_config, (context - 1) / kGPTBlockSize + 1, inference.worker_config.device);
     Scheduler scheduler(SchedulerConfig{1, inference.scheduler_config.max_batched_tokens, blocks});
     const int vocab = tokenizer.vocab_size();
     std::vector<double> weights(vocab);
@@ -89,7 +89,9 @@ inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mt
             }
             std::discrete_distribution<std::int32_t> sample(weights.begin(), weights.end());
             const auto token = sample(rng);
-            scheduler.update_from_output(input, ModelOutput{{{item.req_id().value(), logits, token}}}, results);
+            const bool is_eos = inference.worker_config.sampling_config.is_eos(token);
+            scheduler.update_from_output(input, ModelOutput{{{item.req_id().value(), logits, token, is_eos}}}, results);
+            if (is_eos) return tokenizer.decode({tokens.begin() + prompt_length, tokens.end()});
             tokens.push_back(token);
         }
     }

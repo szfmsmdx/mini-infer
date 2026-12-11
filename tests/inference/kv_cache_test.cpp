@@ -311,6 +311,27 @@ void CheckSchedulerUpdateFromOutput() {
     CheckPoolReusable(scheduler, 3);
 }
 
+void CheckSchedulerEos() {
+    Scheduler scheduler(MakeSchedulerConfig(2, 2));
+    std::vector<RequestResult> results;
+    const auto a = scheduler.add_request({11}, 3).req_id.value();
+    const auto b = scheduler.add_request({2, 21}, 3).req_id.value();
+
+    // A 在 prefill 采到 EOS；B 的 prompt 含 EOS，但采出的是普通 token。
+    const auto prefill = scheduler.schedule(results);
+    scheduler.update_from_output(prefill, ModelOutput{{{a, {}, 2, true}, {b, {}, 22}}}, results);
+    Check(results.size() == 2 && results[0].req_id == a && results[0].status == RequestStatus::kSuccess &&
+              !results[0].token_id && results[1].req_id == b && results[1].status == RequestStatus::kRunning &&
+              results[1].token_id == 22, "only the sampled EOS ends its request");
+
+    const auto decode = scheduler.schedule(results);
+    Check(decode.batches().size() == 1 && decode.batches().front().req_id() == b, "only B is scheduled for decode");
+    scheduler.update_from_output(decode, ModelOutput{{{b, {}, 2, true}}}, results);
+    Check(results.size() == 1 && results[0].status == RequestStatus::kSuccess && !results[0].token_id,
+          "decode EOS returns completion without a token");
+    CheckPoolReusable(scheduler, 2);
+}
+
 void CheckSchedulerCancel() {
     Scheduler scheduler(MakeSchedulerConfig(2, 3));
     std::vector<RequestResult> results;
@@ -460,6 +481,7 @@ int main() {
         CheckSchedulerTokenBudget();
         CheckOversizedPrefill();
         CheckSchedulerUpdateFromOutput();
+        CheckSchedulerEos();
         CheckSchedulerCancel();
         CheckSchedulerReservesFirstDecodeSlot();
         CheckSchedulerPreemptsAndReplays();

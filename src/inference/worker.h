@@ -1,10 +1,10 @@
 #pragma once
 
 #include <cstddef>
-#include <filesystem>
 #include <limits>
 #include <memory>
 
+#include "mini_infer/config/inference_config/inference_config.h"
 #include "mini_infer/core/tensor/device.h"
 #include "mini_infer/core/tensor/tensor.h"
 #include "mini_infer/inference/model_output.h"
@@ -16,7 +16,7 @@ std::size_t ComputeKVCacheBudget(std::size_t available_bytes, std::size_t peak_b
 
 class Worker {
 public:
-    Worker(const std::filesystem::path& model_path, int max_batch_size, Device device);
+    explicit Worker(const WorkerConfig& config);
     const CommonModelConfig& model_config() const noexcept { return model_config_; }
 
     // 在单轮输入预算内按最大上下文试跑，返回额外内存峰值（字节），不分配 KV 块。
@@ -32,9 +32,9 @@ public:
     ModelOutput execute(const ModelInput& input);
 
 private:
-    std::unique_ptr<CausalLM> model_;
+    WorkerConfig config_;
     CommonModelConfig model_config_;
-    Device device_;
+    std::unique_ptr<CausalLM> model_;
     Tensor logits_buffer_; // [max_batch_size, vocab_size]，每行存一条请求末位置的 logits。
 };
 

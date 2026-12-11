@@ -17,8 +17,7 @@ class Worker;
 
 class Engine {
 public:
-    // Worker 从 model_path 加载模型到 config.device。
-    Engine(const std::filesystem::path& model_path, const InferenceConfig& config);
+    Engine(const InferenceConfig& inference_config, const ModelConfig& model_config);
     ~Engine();
 
     // 接收已分词的 prompt：成功返回 Waiting 和请求 ID，拒绝则返回 Error 和原因。
@@ -31,7 +30,11 @@ public:
     std::vector<RequestResult> step();
 
 private:
+    WorkerConfig init_worker_config(const ModelConfig& model_config) const;
+    SchedulerConfig init_scheduler_config() const;
+
     InferenceConfig config_;
+    CommonModelConfig model_config_;
     std::unique_ptr<Scheduler> scheduler_;
     std::unique_ptr<Worker> worker_;
 };

@@ -13,21 +13,11 @@
 #include "mini_infer/ops/sample.h"
 
 namespace mtensor {
-namespace {
 
-std::unique_ptr<CausalLM> LoadCausalLM(const std::filesystem::path& model_path, Device device) {
-    auto model = LoadModel(model_path, device);
-    auto* lm = dynamic_cast<CausalLM*>(model.get());
-    if (!lm) throw std::invalid_argument("Worker requires a CausalLM model");
-    model.release();
-    return std::unique_ptr<CausalLM>(lm);
-}
-
-} // namespace
-
-Worker::Worker(const std::filesystem::path& model_path, int max_batch_size, Device device)
-    : model_(LoadCausalLM(model_path, device)), model_config_(GetCommonModelConfig(model_->config())),
-      device_(device), logits_buffer_({max_batch_size, model_config_.vocab_size}, Dtype::kFloat32, device_) {}
+Worker::Worker(const WorkerConfig& config)
+    : config_(config), model_config_(GetCommonModelConfig(config.model_config)),
+      model_(LoadCausalLM(model_config_.model_dir, config.model_config, config.device)),
+      logits_buffer_({config.max_batch_size, model_config_.vocab_size}, Dtype::kFloat32, config.device) {}
 
 std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size, std::size_t max_batched_tokens) {
     // 先按满批估算：每条序列取有效上下文长度，试跑的总 token 数不能超过 ModelInput 的 int 范围。
@@ -49,12 +39,12 @@ std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size,
 
     // 在峰值统计范围内构造输入并跑一次前向，把输入张量的分配也计入设备内存峰值。
     NoGradGuard no_grad;
-    return MeasureDeviceMemoryPeak(device_, [&] {
+    return MeasureDeviceMemoryPeak(config_.device, [&] {
         std::vector<ModelInputItem> batches;
         batches.reserve(batch_size);
         for (int i = 0; i < batch_size; ++i) {
             const auto len = (i == batch_size - 1 && tail_tokens != 0) ? tail_tokens : prefill_len;
-            Tensor ids({static_cast<int>(len)}, Dtype::kInt32, device_);
+            Tensor ids({static_cast<int>(len)}, Dtype::kInt32, config_.device);
             ids.zero_();
             batches.emplace_back(std::move(ids), 0, std::vector<float*>{}, false);
         }
@@ -75,7 +65,7 @@ std::size_t ComputeKVCacheBudget(std::size_t available_bytes, std::size_t peak_b
 std::size_t Worker::compute_kv_cache_budget(std::size_t max_seq_len, std::size_t block_size,
                                             std::size_t max_batched_tokens, double kv_cache_ratio) {
     const auto peak = profile_run(max_seq_len, block_size, max_batched_tokens);
-    return ComputeKVCacheBudget(AvailableDeviceMemoryBytes(device_), peak, kv_cache_ratio);
+    return ComputeKVCacheBudget(AvailableDeviceMemoryBytes(config_.device), peak, kv_cache_ratio);
 }
 
 ModelOutput Worker::execute(const ModelInput& input) {
@@ -110,7 +100,9 @@ ModelOutput Worker::execute(const ModelInput& input) {
         const Tensor token_ids = greedy_sample(logits_buffer_, sample_rows).to(Device::kCPU);
         const auto* ids = static_cast<const std::int32_t*>(token_ids.data_ptr());
         for (std::size_t i = 0; i < sample_rows.size(); ++i) {
-            output.batches[sample_rows[i]].sample_token = ids[i];
+            auto& item = output.batches[sample_rows[i]];
+            item.sample_token = ids[i];
+            item.is_eos = config_.sampling_config.is_eos(ids[i]);
         }
     }
     return output;

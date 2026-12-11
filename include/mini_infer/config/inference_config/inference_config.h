@@ -1,9 +1,13 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <limits>
+#include <vector>
 
 #include "mini_infer/config/common_config.h"
+#include "mini_infer/config/model_config/model_config.h"
 #include "mini_infer/core/tensor/device.h"
 
 namespace YAML {
@@ -33,11 +37,29 @@ struct SchedulerConfig {
     void validate() const;
 };
 
-struct InferenceConfig : CommonConfig {
+struct SamplingConfig {
+    std::vector<std::int32_t> eos_token_ids;
+
+    bool is_eos(std::int32_t token_id) const;
+};
+
+struct WorkerConfig {
+    int max_batch_size = 0;
     Device device = Device::kCPU;
+    ModelConfig model_config;
+    SamplingConfig sampling_config{};
+
+    void set_model_config(ModelConfig config);
+
+private:
+    static SamplingConfig load_sampling_config(const CommonModelConfig& model);
+};
+
+struct InferenceConfig : CommonConfig {
     std::size_t max_new_token = 0; // 请求未指定时的默认生成上限。
     std::size_t max_seq_len = std::numeric_limits<std::size_t>::max(); // 不指定时沿用模型的 context_length。
     SchedulerConfig scheduler_config;
+    WorkerConfig worker_config;
 
     static InferenceConfig load_from_yaml(const YAML::Node& setting);
     void validate() const override;

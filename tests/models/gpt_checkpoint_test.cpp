@@ -145,31 +145,52 @@ void CheckConfigDispatch(const fs::path& path) {
     gpt.heads = 6;
     const auto common = GetCommonModelConfig(gpt);
     Check(common.head_dim == 2 && common.num_key_value_heads == 6, "GPT head dimensions follow the current config");
+    auto gpt_fields = gpt.to_json();
+    gpt_fields["eos_token_id"] = 0;
+    const auto gpt_eos = GPTConfig::load_from_json(gpt_fields);
+    Check(gpt_eos.eos_token_ids == std::vector<std::int32_t>{0} && gpt_eos.to_json()["eos_token_id"] == 0,
+          "a scalar EOS, including ID zero, survives a GPT config round trip");
     nlohmann::json fields{
         {"model_type", "llama"}, {"vocab_size", 49152}, {"hidden_size", 960}, {"intermediate_size", 2560}, {"max_position_embeddings", 8192}, {"num_hidden_layers", 32}, {"num_attention_heads", 15}, {"num_key_value_heads", 5}, {"rope_theta", 100000.0}, {"rms_norm_eps", 1e-5}, {"tie_word_embeddings", true}};
+    fields["eos_token_id"] = {2, 7};
     std::ofstream(path) << fields;
-    const auto config = LoadModelConfig(path);
+    const auto config = CommonModelConfig::load_from_json(path);
     const auto& llama = std::get<LlamaConfig>(config);
     Check(llama.channels == 960 && llama.context_length == 8192 && llama.layers == 32 && llama.heads == 15 &&
               llama.num_key_value_heads == 5 && llama.intermediate_size == 2560 && llama.vocab_size == 49152 &&
               llama.rope_theta == 100000.0f && llama.rms_norm_eps == 1e-5f && llama.tie_word_embeddings,
           "Llama fields must come from the HF config");
     SaveModelConfig(path, config);
-    Check(std::get<LlamaConfig>(LoadModelConfig(path)).num_key_value_heads == 5, "Llama config round trip");
+    const auto saved = CommonModelConfig::load_from_json(path);
+    WorkerConfig worker_config;
+    worker_config.set_model_config(saved);
+    Check(worker_config.sampling_config.eos_token_ids == std::vector<std::int32_t>{2, 7},
+          "without a generation config, sampling uses the saved Llama EOS list");
+    const auto generation_path = path.parent_path() / "generation_config.json";
+    std::ofstream(generation_path) << R"({"eos_token_id":3})";
+    worker_config.set_model_config(saved);
+    Check(worker_config.sampling_config.eos_token_ids == std::vector<std::int32_t>{3},
+          "generation EOS replaces rather than extends the model defaults");
+    std::ofstream(generation_path) << "{}";
+    worker_config.set_model_config(saved);
+    Check(worker_config.sampling_config.eos_token_ids == llama.eos_token_ids,
+          "a generation config without EOS keeps the model defaults");
+    fs::remove(generation_path);
+    Check(std::get<LlamaConfig>(CommonModelConfig::load_from_json(path)).num_key_value_heads == 5, "Llama config round trip");
     for (const char* key : {"type", "rope_type"}) {
         fields["rope_scaling"] = {{key, "linear"}, {"factor", 2.0}};
         std::ofstream(path) << fields;
-        ExpectError("Llama only supports default RoPE scaling", [&] { (void)LoadModelConfig(path); });
+        ExpectError("Llama only supports default RoPE scaling", [&] { (void)CommonModelConfig::load_from_json(path); });
         fields["rope_scaling"] = {{key, "default"}};
         std::ofstream(path) << fields;
-        Check(std::get<LlamaConfig>(LoadModelConfig(path)).rope_theta == llama.rope_theta, "explicit default RoPE");
+        Check(std::get<LlamaConfig>(CommonModelConfig::load_from_json(path)).rope_theta == llama.rope_theta, "explicit default RoPE");
     }
     fields["rope_scaling"] = nullptr;
     std::ofstream(path) << fields;
-    Check(std::get<LlamaConfig>(LoadModelConfig(path)).rope_theta == llama.rope_theta, "null RoPE scaling");
+    Check(std::get<LlamaConfig>(CommonModelConfig::load_from_json(path)).rope_theta == llama.rope_theta, "null RoPE scaling");
     fields["model_type"] = "unknown";
     std::ofstream(path) << fields;
-    ExpectError("Unsupported model: unknown", [&] { (void)LoadModelConfig(path); });
+    ExpectError("Unsupported model: unknown", [&] { (void)CommonModelConfig::load_from_json(path); });
     ExpectError("Unsupported model: unknown", [&] { (void)LoadModel(path, Device::kCPU); });
 }
 
@@ -224,12 +245,13 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     }
 
     InferenceConfig inference;
-    inference.device = kLoadDevice;
+    inference.worker_config.device = kLoadDevice;
     inference.scheduler_config.max_batch_size = 1;
     inference.scheduler_config.block_manager_config.block_size = block_size;
     // 以 2.5 个 GQA 页为目标，给两次设备内存采样之间的波动留出余量。
     inference.scheduler_config.block_manager_config.kv_cache_ratio = 2.5 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
-    Engine engine(directory, inference);
+    const auto model_config = CommonModelConfig::load_from_json(directory / "config.json");
+    Engine engine(inference, model_config);
     const auto id = engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
     const auto first = engine.step();
     const auto* last = static_cast<const float*>(full.data_ptr()) + 4 * 16;
@@ -245,6 +267,20 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     const auto next = engine.submit({5, 2, 4, 3, 1}, 1).req_id.value();
     const auto reused = engine.step();
     Check(reused.size() == 1 && reused.front().req_id == next, "Llama KV pages not reusable after cancel");
+
+    if (tied && dtype == Dtype::kFloat32) {
+        // 用上面实际采出的 ID 作第二个 EOS，验证模型采样到 Engine 回流的完整路径。
+        const auto eos = first.front().token_id.value();
+        std::ofstream(directory / "generation_config.json") << nlohmann::json{{"eos_token_id", {(eos + 1) % 16, eos}}};
+        // Engine 拿到的是已解析的配置；即使移开 config.json，也能初始化并读出权重。
+        fs::rename(directory / "config.json", directory / "saved-config.json");
+        Engine eos_engine(inference, model_config);
+        fs::rename(directory / "saved-config.json", directory / "config.json");
+        const auto req_id = eos_engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
+        const auto step = eos_engine.step();
+        Check(step.size() == 1 && step[0].req_id == req_id && step[0].status == RequestStatus::kSuccess &&
+                  !step[0].token_id && !eos_engine.has_unfinished_requests(), "prefill EOS stops before the first decode");
+    }
 }
 
 void CheckOfflineBatch(const fs::path& config_path) {
@@ -341,17 +377,17 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
                                << "\n  generation: {max_new_token: 1}\n";
     CheckOfflineBatch(config_path);
     InferenceConfig tiny_budget;
-    tiny_budget.device = kLoadDevice;
+    tiny_budget.worker_config.device = kLoadDevice;
     tiny_budget.scheduler_config.block_manager_config.block_size = 4;
     tiny_budget.scheduler_config.max_batch_size = 1;
     tiny_budget.scheduler_config.block_manager_config.kv_cache_ratio = std::numeric_limits<double>::min();
-    ExpectError("KV cache budget must cover at least one block", [&] { Engine engine(directory, tiny_budget); });
+    const auto config_path_json = directory / "config.json";
+    const auto config = CommonModelConfig::load_from_json(config_path_json);
+    ExpectError("KV cache budget must cover at least one block", [&] { Engine engine(tiny_budget, config); });
 
     std::set<fs::path> files;
     for (const auto& entry : fs::directory_iterator(directory)) files.insert(entry.path().filename());
     Check(files == std::set<fs::path>{"config.json", "model.safetensors", "tokenizer_config.json"}, "Model directory layout");
-    const auto config_path_json = directory / "config.json";
-    const auto config = LoadModelConfig(config_path_json);
     Check(std::holds_alternative<GPTConfig>(config), "Saved architecture");
     // 配置文件不可替换时，已经替换的权重应恢复为原模型的权重。
     const auto previous_config = directory / "saved-config.json";
@@ -390,7 +426,7 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     invalid_fields["heads"] = 1.5;
     const auto invalid_config = directory / "invalid-model.json";
     std::ofstream(invalid_config) << invalid_fields;
-    ExpectError("Invalid model dimension: heads", [&] { (void)LoadModelConfig(invalid_config); });
+    ExpectError("Invalid model dimension: heads", [&] { (void)CommonModelConfig::load_from_json(invalid_config); });
 
     // 独立读取 safetensors 文件头；修改映射而不移动数据，验证按名称和偏移加载。
     std::ifstream in(weight_file, std::ios::binary);
@@ -514,7 +550,11 @@ void TestModelRoundTrip(const fs::path& path) {
     const BPETokenizer tokenizer("dca\n", 258);
     model.save(path);
     tokenizer.save(path);
-    Worker worker(path, 2, kLoadDevice);
+    WorkerConfig worker_config;
+    worker_config.max_batch_size = 2;
+    worker_config.device = kLoadDevice;
+    worker_config.set_model_config(CommonModelConfig::load_from_json(path / "config.json"));
+    Worker worker(worker_config);
     Check(worker.model_config().vocab_size == config.vocab_size, "Worker uses the checkpoint vocabulary");
     // 块池尚未建立，试跑两条达到模型上下文上限的序列。
     const auto peak = worker.profile_run(config.context_length + 1, 4);

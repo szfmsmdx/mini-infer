@@ -146,25 +146,29 @@ void Scheduler::update_from_output(const ModelInput& input, const ModelOutput& o
     for (const auto& item : input_batches) {
         // 找到本轮调度的请求，核对前向开始时的 KV 长度，以及 Worker 是否按要求返回了采样结果。
         const auto req_id = item.req_id().value();
-        const auto& sample_token = output_by_id.at(req_id)->sample_token;
+        const auto& result = *output_by_id.at(req_id);
         request = std::find_if(request, running_queue_.end(), [req_id](const Request& queued) {
             return queued.req_id() == req_id;
         });
         if (request == running_queue_.end() || request->num_computed_tokens() != item.kv_len()) {
             throw std::invalid_argument("Model input does not match the running request");
         }
-        if (sample_token.has_value() != item.need_sample()) {
+        if (result.sample_token.has_value() != item.need_sample()) {
             throw std::invalid_argument("Worker sample does not match the model input");
         }
 
         // 本轮输入已完成前向：推进计算位置，发布新写满的 KV 块。刚采出的 token 还没有 KV。
         request->mark_tokens_computed(item.num_input_tokens());
         cache_manager_->publish(*request, item.kv_len());
-        if (sample_token) request->append_token(*sample_token);
+        // EOS 只用于判停，不写入请求，也不回流给调用方。
+        const auto token = result.is_eos ? std::nullopt : result.sample_token;
+        if (token) request->append_token(*token);
 
-        // 达到生成上限的请求当轮归还 KV 并出队；未结束的留在 running_queue_，等待下一轮。
-        if (request->num_generated_tokens() >= request->max_new_token()) request->status_ = RequestStatus::kSuccess;
-        results.push_back({req_id, request->status_, sample_token, {}});
+        // 命中 EOS 或达到生成上限时，当轮归还 KV 并出队。
+        if (result.is_eos || request->num_generated_tokens() >= request->max_new_token()) {
+            request->status_ = RequestStatus::kSuccess;
+        }
+        results.push_back({req_id, request->status_, token, {}});
         if (request->status_ == RequestStatus::kSuccess) {
             cache_manager_->release(*request);
             request = running_queue_.erase(request);

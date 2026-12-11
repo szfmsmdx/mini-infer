@@ -27,13 +27,16 @@ void GPTConfig::validate() const {
 GPTConfig GPTConfig::load_from_json(const nlohmann::json& fields) {
     GPTConfig config{ReadDimension(fields, "vocab_size"), ReadDimension(fields, "context_length"),
                      ReadDimension(fields, "channels"), ReadDimension(fields, "heads"), ReadDimension(fields, "layers")};
+    config.eos_token_ids = ReadEosTokenIds(fields, config.vocab_size);
     config.dtype = parse_dtype(fields.value("dtype", fields.value("torch_dtype", std::string("float32"))));
     config.validate();
     return config;
 }
 
 nlohmann::json GPTConfig::to_json() const {
-    return {{"model_type", model_type}, {"dtype", dtype_name(dtype)}, {"vocab_size", vocab_size}, {"context_length", context_length}, {"channels", channels}, {"heads", heads}, {"layers", layers}};
+    nlohmann::json fields{{"model_type", model_type}, {"dtype", dtype_name(dtype)}, {"vocab_size", vocab_size}, {"context_length", context_length}, {"channels", channels}, {"heads", heads}, {"layers", layers}};
+    WriteEosTokenIds(fields, eos_token_ids);
+    return fields;
 }
 
 } // namespace mtensor

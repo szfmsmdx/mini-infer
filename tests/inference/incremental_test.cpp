@@ -128,7 +128,7 @@ void CheckBlockNear(const BlockManagerConfig& config, const float* actual, const
 void CheckConfig(const std::filesystem::path& path) {
     const auto root = ReadYamlConfig(path);
     const auto inference = InferenceConfig::load_from_yaml(GetNode(root, "setting"));
-    Check(inference.device == Device::kCPU && inference.max_new_token == 16 &&
+    Check(inference.worker_config.device == Device::kCPU && inference.max_new_token == 16 &&
               inference.scheduler_config.max_batch_size == 4 && inference.scheduler_config.max_batched_tokens == 64 &&
               inference.scheduler_config.block_manager_config.block_size == 16 && inference.scheduler_config.block_manager_config.kv_cache_ratio == 0.01,
           "YAML inference options");
