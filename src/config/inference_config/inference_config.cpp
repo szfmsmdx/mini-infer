@@ -14,6 +14,9 @@ InferenceConfig InferenceConfig::load_from_yaml(const YAML::Node& setting) {
 
     InferenceConfig config;
     config.max_batch_size = GetNode(scheduler, "max_batch_size").as<std::size_t>();
+    if (const auto max_batched_tokens = scheduler["max_batched_tokens"]) {
+        config.max_batched_tokens = max_batched_tokens.as<std::size_t>();
+    }
     config.max_new_token = GetNode(generation, "max_new_token").as<std::size_t>();
     if (const auto max_seq_len = scheduler["max_seq_len"]) {
         config.max_seq_len = max_seq_len.as<std::size_t>();
@@ -39,6 +42,7 @@ InferenceConfig InferenceConfig::load_from_yaml(const YAML::Node& setting) {
 
 void InferenceConfig::validate() const {
     if (max_seq_len == 0) throw std::invalid_argument("max_seq_len must be positive");
+    if (max_batched_tokens == 0) throw std::invalid_argument("max_batched_tokens must be positive");
     if (block_size == 0) throw std::invalid_argument("block_size must be positive");
     if (!(kv_cache_ratio > 0 && kv_cache_ratio <= 1)) {
         throw std::invalid_argument("kv_cache_ratio must be in (0, 1]");

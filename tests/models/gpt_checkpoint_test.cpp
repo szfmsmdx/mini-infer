@@ -278,6 +278,14 @@ void CheckOfflineBatch(const fs::path& config_path) {
     Check(last.size() == 1 && last[0].req_id == a_id && last[0].token_id == expected_a[2], "only A should remain");
     Check(!engine.has_unfinished_requests() && engine.step().empty(), "completed Engine must be idle");
 
+    // 两条请求符合序列数上限，但 4 + 4 超出单轮的 6-token 预算。
+    const auto c_id = engine.submit({1, 2, 3, 4}, 1);
+    const auto d_id = engine.submit({5, 6, 7, 8}, 1);
+    for (const auto id : {c_id, d_id}) {
+        const auto step = engine.step();
+        Check(step.size() == 1 && step.front().req_id == id, "Engine must pass the YAML token budget to the scheduler");
+    }
+
     engine.submit({2}, 0);
     engine.submit({3}, 0);
     const auto waiting_id = engine.submit(a, 1);
@@ -322,7 +330,7 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     const double test_ratio = 65536.0 / static_cast<double>(AvailableDeviceMemoryBytes(kLoadDevice));
     std::ofstream(config_path) << "model_spec:\n  base_model:\n    model_dir: " << directory.filename().string()
                                << "\nsetting:\n  device: " << (kLoadDevice == Device::kCUDA ? "cuda" : "cpu")
-                               << "\n  scheduler: {max_batch_size: 2}\n  generation: {max_new_token: 1}"
+                               << "\n  scheduler: {max_batch_size: 2, max_batched_tokens: 6}\n  generation: {max_new_token: 1}"
                                << "\n  block_manager: {block_size: 4, kv_cache_ratio: " << test_ratio << "}\n";
     CheckOfflineBatch(config_path);
     InferenceConfig tiny_budget;

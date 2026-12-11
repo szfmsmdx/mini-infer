@@ -129,14 +129,18 @@ void CheckConfig(const std::filesystem::path& path) {
               model.heads == 4 && model.layers == 2,
           "YAML model dimensions");
     Check(inference.device == Device::kCPU && inference.max_seq_len == 1024 &&
-              inference.max_batch_size == 4 && inference.max_new_token == 16,
+              inference.max_batch_size == 4 && inference.max_batched_tokens == 64 && inference.max_new_token == 16,
           "YAML inference options");
 
     const auto setting = YAML::Load("{scheduler: {max_batch_size: 1}, generation: {max_new_token: 0}}");
     const auto defaults = InferenceConfig::load_from_yaml(setting);
+    Check(defaults.max_batched_tokens == std::numeric_limits<std::size_t>::max(), "optional step token budget");
     Check(defaults.max_seq_len == 1024 && defaults.max_new_token == 0 && defaults.kv_cache_ratio == 0.9,
           "inference defaults");
     auto custom = YAML::Clone(setting);
+    auto invalid_budget = YAML::Clone(setting);
+    invalid_budget["scheduler"]["max_batched_tokens"] = 0;
+    CheckThrows<std::invalid_argument>([&] { InferenceConfig::load_from_yaml(invalid_budget); }, "zero step token budget");
     custom["block_manager"]["block_size"] = 8;
     custom["block_manager"]["kv_cache_ratio"] = 0.75;
     const auto cache_config = InferenceConfig::load_from_yaml(custom);

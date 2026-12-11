@@ -29,23 +29,37 @@ Worker::Worker(const std::filesystem::path& model_path, int max_batch_size, Devi
     : model_(LoadCausalLM(model_path, device)), model_config_(GetCommonModelConfig(model_->config())),
       device_(device), logits_buffer_({max_batch_size, model_config_.vocab_size}, Dtype::kFloat32, device_) {}
 
-std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size) {
-    const auto batch_size = logits_buffer_.size(0);
-    const auto context_len = static_cast<std::size_t>(model_config_.context_length);
-    const auto prefill_len = std::min(max_seq_len, context_len);
-    if (prefill_len > static_cast<std::size_t>(std::numeric_limits<int>::max() / batch_size)) {
+std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size, std::size_t max_batched_tokens) {
+    // 先按满批估算：每条序列取有效上下文长度，试跑的总 token 数不能超过 ModelInput 的 int 范围。
+    const auto prefill_len = std::min<std::size_t>(max_seq_len, model_config_.context_length);
+    const auto max_batch_size = logits_buffer_.size(0);
+    const auto full_batch_tokens = static_cast<std::uint64_t>(prefill_len) * max_batch_size;
+    const auto profile_tokens = std::min<std::uint64_t>(full_batch_tokens, max_batched_tokens);
+    if (profile_tokens == 0 || profile_tokens > std::numeric_limits<int>::max()) {
         throw std::length_error("Profile prefill exceeds the ModelInput token range");
     }
 
+    // 满批放得下就保持原样；超预算才缩小批次。例如每条最长 32，预算 70，就放 32 + 32 + 6。
+    int batch_size = max_batch_size;
+    std::size_t tail_tokens = 0;
+    if (full_batch_tokens > max_batched_tokens) {
+        tail_tokens = max_batched_tokens % prefill_len;
+        batch_size = static_cast<int>(max_batched_tokens / prefill_len) + (tail_tokens != 0);
+    }
+
+    // 在峰值统计范围内构造输入并跑一次前向，把输入张量的分配也计入设备内存峰值。
     NoGradGuard no_grad;
     return MeasureDeviceMemoryPeak(device_, [&] {
         std::vector<ModelInputItem> batches;
         batches.reserve(batch_size);
         for (int i = 0; i < batch_size; ++i) {
-            Tensor ids({static_cast<int>(prefill_len)}, Dtype::kInt32, device_);
+            const auto len = (i == batch_size - 1 && tail_tokens != 0) ? tail_tokens : prefill_len;
+            Tensor ids({static_cast<int>(len)}, Dtype::kInt32, device_);
             ids.zero_();
             batches.emplace_back(std::move(ids), 0, std::vector<float*>{}, false);
         }
+
+        // 试跑时还没有 KV 块池，只传块大小，供注意力后端估算页表空间。
         ModelInput input(std::move(batches));
         input.profile_block_size_ = block_size;
         model_->forward(input);
@@ -58,8 +72,9 @@ std::size_t ComputeKVCacheBudget(std::size_t available_bytes, std::size_t peak_b
     return kv_cache_ratio == 1 ? remaining : static_cast<std::size_t>(remaining * kv_cache_ratio);
 }
 
-std::size_t Worker::compute_kv_cache_budget(std::size_t max_seq_len, std::size_t block_size, double kv_cache_ratio) {
-    const auto peak = profile_run(max_seq_len, block_size);
+std::size_t Worker::compute_kv_cache_budget(std::size_t max_seq_len, std::size_t block_size, double kv_cache_ratio,
+                                            std::size_t max_batched_tokens) {
+    const auto peak = profile_run(max_seq_len, block_size, max_batched_tokens);
     return ComputeKVCacheBudget(AvailableDeviceMemoryBytes(device_), peak, kv_cache_ratio);
 }
 

@@ -39,7 +39,7 @@ inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenize
     const auto model_config = GetCommonModelConfig(model.config());
     const auto context = std::min(inference.max_seq_len, static_cast<std::size_t>(model_config.context_length));
     auto blocks = MakeGPTBlockPool(model_config, (context - 1) / kGPTBlockSize + 1, inference.device);
-    Scheduler scheduler(blocks);
+    Scheduler scheduler(blocks, 1, inference.max_batched_tokens);
     const int vocab = tokenizer.vocab_size();
     std::vector<double> weights(vocab);
 

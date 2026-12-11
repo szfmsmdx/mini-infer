@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <vector>
 
 #include "inference/cache_manager.h"
@@ -15,7 +16,8 @@ namespace mtensor {
 class Scheduler {
 public:
     // Scheduler 自己管理请求用块；借用的块池须比 Scheduler 活得更久。
-    explicit Scheduler(BlockManager& blocks, std::size_t max_batch_size = 1);
+    explicit Scheduler(BlockManager& blocks, std::size_t max_batch_size = 1,
+                       std::size_t max_batched_tokens = std::numeric_limits<std::size_t>::max());
 
     // 提交 prompt 时按 KV 总容量限制生成长度，然后创建请求并入队。
     RequestId add_request(std::vector<std::int32_t> prompt, std::size_t max_new_token);
@@ -36,6 +38,7 @@ public:
 private:
     CacheManager cache_manager_;
     std::size_t max_batch_size_;
+    std::size_t max_batched_tokens_;
     std::deque<Request> waiting_queue_; // 等待首次处理或恢复的请求。
     std::deque<Request> running_queue_; // 持有 KV、尚未结束的请求。
 };

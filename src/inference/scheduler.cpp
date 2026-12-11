@@ -25,9 +25,10 @@ void AddToBatch(std::vector<ModelInputItem>& batches, const Request& request, co
 
 } // namespace
 
-Scheduler::Scheduler(BlockManager& blocks, std::size_t max_batch_size)
-    : cache_manager_(blocks), max_batch_size_(max_batch_size) {
+Scheduler::Scheduler(BlockManager& blocks, std::size_t max_batch_size, std::size_t max_batched_tokens)
+    : cache_manager_(blocks), max_batch_size_(max_batch_size), max_batched_tokens_(max_batched_tokens) {
     if (max_batch_size == 0) throw std::invalid_argument("max_batch_size must be positive");
+    if (max_batched_tokens == 0) throw std::invalid_argument("max_batched_tokens must be positive");
 }
 
 RequestId Scheduler::add_request(std::vector<std::int32_t> prompt, std::size_t max_new_token) {
@@ -72,6 +73,7 @@ ModelInput Scheduler::schedule() {
         throw std::invalid_argument("Scheduler paged inference requires FP32 KV blocks");
     }
     std::vector<ModelInputItem> batches;
+    auto remaining_tokens = max_batched_tokens_;
 
     // decode enqueue
     const auto max_kv_tokens = block_manager.num_blocks() * block_manager.block_size();
@@ -85,6 +87,7 @@ ModelInput Scheduler::schedule() {
             continue;
         }
         if (end_pos > max_kv_tokens) throw std::length_error("Decode exceeds KV cache capacity");
+        if (scheduled_tokens > remaining_tokens) break;
         if (!cache_manager_.allocate(request, scheduled_tokens)) {
             // 已入批的请求都在 i 之前，回收队尾后可重试当前请求。
             preempt();
@@ -92,16 +95,23 @@ ModelInput Scheduler::schedule() {
             continue;
         }
         AddToBatch(batches, request, block_manager, end_pos, true);
+        remaining_tokens -= scheduled_tokens;
         ++i;
     }
 
     // prefill enqueue
     // 抢占当轮先让 decode 继续，被抢占的请求从下一轮再恢复。
-    while (!preempted && batches.size() < max_batch_size_ && !waiting_queue_.empty()) {
+    while (!preempted && remaining_tokens > 0 && batches.size() < max_batch_size_ && !waiting_queue_.empty()) {
         auto& request = waiting_queue_.front();
-        if (!cache_manager_.try_prepare_prefill(request)) break;
+        const auto prefix_hits = cache_manager_.get_computed_blocks(request);
+        // 预算只计未命中的后缀；整段装不下时保持队列和 KV 块不变。
+        const auto cached_tokens = prefix_hits.empty() ? request.num_computed_tokens() : prefix_hits.size() * block_manager.block_size();
+        const auto scheduled_tokens = request.token_ids().size() - cached_tokens;
+        if (scheduled_tokens > max_batched_tokens_) throw std::length_error("Prefill exceeds max_batched_tokens");
+        if (scheduled_tokens > remaining_tokens || !cache_manager_.try_prepare_prefill(request, prefix_hits)) break;
 
         AddToBatch(batches, request, block_manager, request.token_ids().size(), false);
+        remaining_tokens -= scheduled_tokens;
         running_queue_.push_back(std::move(request));
         waiting_queue_.pop_front();
     }

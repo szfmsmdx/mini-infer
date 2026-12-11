@@ -15,8 +15,8 @@ public:
     explicit CacheManager(BlockManager& block_manager_);
     const BlockManager& block_manager() const noexcept { return block_manager_; }
 
-    // 为新请求或抢占恢复备齐已知 token 的 KV，按需预留下一轮 decode 的位置，暂时缺块返回 false，超出池容量抛异常。
-    bool try_prepare_prefill(Request& req);
+    // 根据刚查询的前缀命中准备 KV；缺块返回 false，超出池容量抛异常。
+    bool try_prepare_prefill(Request& req, const std::vector<BlockId>& prefix_hits);
 
     // 按请求顺序返回连续命中的前缀块号，不增加块的引用计数。
     std::vector<BlockId> get_computed_blocks(const Request& req) const;

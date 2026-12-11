@@ -169,12 +169,13 @@ void CheckPrefillCapacity() {
     const auto occupied = blocks.allocate_block(1);
     Check(occupied.has_value() && occupied->front() != prefix_block, "occupy an unrelated block");
     Request request({11, 12, 13, 14, 15, 16, 17, 18, 19});
-    Check(!cache.try_prepare_prefill(request), "pinning a free prefix also consumes a free slot");
+    const auto prefix_hits = cache.get_computed_blocks(request);
+    Check(!cache.try_prepare_prefill(request, prefix_hits), "pinning a free prefix also consumes a free slot");
     Check(request.num_blocks() == 0 && request.num_computed_tokens() == 0 && blocks.num_free_blocks() == 2,
           "insufficient prefill capacity leaves request and pool unchanged");
 
     blocks.release_block(occupied->front());
-    Check(cache.try_prepare_prefill(request), "prefill fits once all three blocks are available");
+    Check(cache.try_prepare_prefill(request, prefix_hits), "prefill fits once all three blocks are available");
     Check(request.num_blocks() == 3 && request.block_ids().front() == prefix_block &&
               request.num_computed_tokens() == 4 && blocks.num_free_blocks() == 0,
           "prefill keeps the cached prefix and only counts its tokens as computed");
@@ -202,6 +203,26 @@ void CheckSchedulerPrefill() {
     Check(item.is_prefill() && item.kv_len() == 0 && item.block_addresses().size() == 3 &&
               blocks.num_free_blocks() == 1,
           "prefill carries the first prompt's three writable blocks and no cached history");
+}
+
+void CheckSchedulerTokenBudget() {
+    auto blocks = MakeBlockPool(8);
+    Scheduler scheduler(blocks, 3, 6);
+    const auto a = scheduler.add_request({1, 2, 3, 4}, 2);
+    const auto b = scheduler.add_request({5, 6, 7}, 1);
+    const auto c = scheduler.add_request({1, 2, 3, 4, 8, 9}, 1);
+
+    // A 用 4 个 token；余下 2 个放不下 B，B 不拆分也不占块。
+    const auto first = scheduler.schedule();
+    Check(first.cu_seqlens_q() == std::vector<int>{0, 4} && first.batches()[0].req_id() == a &&
+              blocks.num_free_blocks() == 6, "deferred prefill must not take KV blocks");
+    scheduler.update_from_output(first, ModelOutput{{{a, {}, 10}}});
+
+    // A decode 1 + B prefill 3 + C 未命中的后缀 2 = 6。
+    const auto mixed = scheduler.schedule();
+    Check(mixed.cu_seqlens_q() == std::vector<int>{0, 1, 4, 6} && mixed.batches()[0].req_id() == a &&
+              mixed.batches()[1].req_id() == b && mixed.batches()[2].req_id() == c && mixed.batches()[2].kv_len() == 4,
+          "decode and uncached prefill share the step token budget");
 }
 
 void CheckSchedulerUpdateFromOutput() {
@@ -410,6 +431,7 @@ int main() {
         CheckRequestPrefixReuse();
         CheckPrefillCapacity();
         CheckSchedulerPrefill();
+        CheckSchedulerTokenBudget();
         CheckSchedulerUpdateFromOutput();
         CheckSchedulerCancel();
         CheckSchedulerReservesFirstDecodeSlot();
