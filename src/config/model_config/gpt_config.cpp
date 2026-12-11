@@ -5,26 +5,12 @@
 
 #include "mini_infer/config/model_config/gpt_config.h"
 #include "config/model_config/config_json.h"
-#include "mini_infer/config/config_parser.h"
 
 namespace mtensor {
 
 GPTConfig::GPTConfig(int vocab_size, int context_length, int channels, int heads, int layers)
     : CommonModelConfig{vocab_size, context_length, channels, heads, layers} {
     model_type = kModelType;
-}
-
-GPTConfig GPTConfig::load_from_yaml(const YAML::Node& node) {
-    GPTConfig config{
-        GetNode(node, "vocab_size").as<int>(),
-        GetNode(node, "context_length").as<int>(),
-        GetNode(node, "channels").as<int>(),
-        GetNode(node, "heads").as<int>(),
-        GetNode(node, "layers").as<int>(),
-    };
-    if (const auto field = node["dtype"]) config.dtype = parse_dtype(field.as<std::string>());
-    config.validate();
-    return config;
 }
 
 void GPTConfig::validate() const {

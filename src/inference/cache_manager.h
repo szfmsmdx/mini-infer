@@ -12,10 +12,10 @@ class Request;
 // 块表由请求元数据持有，按逻辑位置排列。
 class CacheManager {
 public:
-    explicit CacheManager(BlockManager& block_manager_);
+    explicit CacheManager(const BlockManagerConfig& config);
     const BlockManager& block_manager() const noexcept { return block_manager_; }
 
-    // 根据刚查询的前缀命中准备 KV；缺块返回 false，超出池容量抛异常。
+    // 根据刚查询的前缀命中准备 KV；可用块不足时返回 false，不改变请求。
     bool try_prepare_prefill(Request& req, const std::vector<BlockId>& prefix_hits);
 
     // 按请求顺序返回连续命中的前缀块号，不增加块的引用计数。
@@ -37,7 +37,7 @@ public:
 private:
     std::size_t blocks_for_tokens(std::size_t token_count) const noexcept;
 
-    BlockManager& block_manager_;
+    BlockManager block_manager_;
 };
 
 } // namespace mtensor

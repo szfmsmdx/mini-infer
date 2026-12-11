@@ -28,7 +28,9 @@ int main(int argc, char** argv) {
         auto& lm = dynamic_cast<CausalLM&>(*model);
         std::mt19937 rng(1338);
         if (!initial_prompt.empty()) {
-            std::cout << GenerateGPT(lm, *tokenizer, initial_prompt, inference, rng) << '\n';
+            const auto generated = GenerateGPT(lm, *tokenizer, initial_prompt, inference, rng);
+            if (!generated) return 1;
+            std::cout << *generated << '\n';
             return 0;
         }
 
@@ -40,13 +42,14 @@ int main(int argc, char** argv) {
             if (prompt.empty()) continue;
             try {
                 const std::string input = history + prompt;
-                const std::string generated = GenerateGPT(lm, *tokenizer, input, inference, rng);
-                history = input + generated;
+                const auto generated = GenerateGPT(lm, *tokenizer, input, inference, rng);
+                if (!generated) continue;
+                history = input + *generated;
                 const auto ids = tokenizer->encode(history);
                 if (ids.size() > context) {
                     history = tokenizer->decode({ids.end() - context, ids.end()});
                 }
-                std::cout << generated << '\n';
+                std::cout << *generated << '\n';
             } catch (const std::invalid_argument& error) {
                 std::cerr << error.what() << '\n';
             }

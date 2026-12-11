@@ -23,8 +23,8 @@ public:
     std::size_t profile_run(std::size_t max_seq_len, std::size_t block_size,
                             std::size_t max_batched_tokens = std::numeric_limits<std::size_t>::max());
     // 试跑并清理缓存后，按本设备的可用内存计算 KV 预算（字节）。
-    std::size_t compute_kv_cache_budget(std::size_t max_seq_len, std::size_t block_size, double kv_cache_ratio,
-                                        std::size_t max_batched_tokens = std::numeric_limits<std::size_t>::max());
+    std::size_t compute_kv_cache_budget(std::size_t max_seq_len, std::size_t block_size,
+                                        std::size_t max_batched_tokens, double kv_cache_ratio);
 
     // 执行非空批次。有采样时读回 token；无采样时 CUDA 工作可能仍在默认流上执行。
     // 后续使用同一 KV 块时，须与本轮访问保持执行顺序。

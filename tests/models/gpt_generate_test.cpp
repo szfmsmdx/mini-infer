@@ -29,4 +29,9 @@ int main() {
         std::cerr << "Chat sampler must read the last BF16 logits row as FP32\n";
         return 1;
     }
+    inference.scheduler_config.max_batched_tokens = 1;
+    if (GenerateGPT(model, tokenizer, "aa", inference, rng).has_value()) {
+        std::cerr << "A failed prefill must not return a successful empty generation\n";
+        return 1;
+    }
 }

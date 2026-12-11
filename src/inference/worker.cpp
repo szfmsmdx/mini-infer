@@ -72,8 +72,8 @@ std::size_t ComputeKVCacheBudget(std::size_t available_bytes, std::size_t peak_b
     return kv_cache_ratio == 1 ? remaining : static_cast<std::size_t>(remaining * kv_cache_ratio);
 }
 
-std::size_t Worker::compute_kv_cache_budget(std::size_t max_seq_len, std::size_t block_size, double kv_cache_ratio,
-                                            std::size_t max_batched_tokens) {
+std::size_t Worker::compute_kv_cache_budget(std::size_t max_seq_len, std::size_t block_size,
+                                            std::size_t max_batched_tokens, double kv_cache_ratio) {
     const auto peak = profile_run(max_seq_len, block_size, max_batched_tokens);
     return ComputeKVCacheBudget(AvailableDeviceMemoryBytes(device_), peak, kv_cache_ratio);
 }
@@ -85,6 +85,8 @@ ModelOutput Worker::execute(const ModelInput& input) {
     }
 
     NoGradGuard no_grad;
+
+    // 每条请求的输出借用 logits_buffer_ 的一行；sample_rows 只记录本轮需要采样的行号。
     ModelOutput output;
     std::vector<std::int32_t> sample_rows;
     output.batches.reserve(batches.size());
@@ -95,11 +97,15 @@ ModelOutput Worker::execute(const ModelInput& input) {
         if (batches[i].need_sample()) sample_rows.push_back(row);
     }
 
+    // 前向输出按输入 token 排行。第 i 条请求的末行是 offsets[i + 1] - 1，用它预测下一个 token。
     const Tensor logits = model_->forward(input);
     const auto& offsets = input.cu_seqlens_q();
     for (std::size_t i = 0; i < batches.size(); ++i) {
         output.batches[i].logits.copy_(logits[offsets[i + 1] - 1].to(logits_buffer_.dtype()));
     }
+
+    // 在模型设备上对选中的行做贪心采样，只将选出的 ID 读到 CPU。
+    // ids[i] 对应原批次的 sample_rows[i] 行；Scheduler 根据该请求的采样结果判断是否结束。
     if (!sample_rows.empty()) {
         const Tensor token_ids = greedy_sample(logits_buffer_, sample_rows).to(Device::kCPU);
         const auto* ids = static_cast<const std::int32_t*>(token_ids.data_ptr());

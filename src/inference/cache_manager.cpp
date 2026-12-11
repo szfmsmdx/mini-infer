@@ -6,8 +6,8 @@
 
 namespace mtensor {
 
-CacheManager::CacheManager(BlockManager& block_manager)
-    : block_manager_(block_manager) {}
+CacheManager::CacheManager(const BlockManagerConfig& config)
+    : block_manager_(config) {}
 
 std::size_t CacheManager::blocks_for_tokens(std::size_t token_count) const noexcept {
     // 最后一个 token 的逻辑块下标加 1，就是本轮结束时所需的总块数。
@@ -20,8 +20,6 @@ bool CacheManager::try_prepare_prefill(Request& req, const std::vector<BlockId>&
     // 只有采样后还要继续 decode 时，才为这个新 token 预留 KV。
     const bool reserve_next_token = req.num_generated_tokens() + 1 < req.max_new_token();
     const auto total_blocks = blocks_for_tokens(prefill_len + (reserve_next_token ? 1 : 0));
-    if (total_blocks > block_manager_.num_blocks()) throw std::length_error("Prefill exceeds KV cache capacity");
-
     const auto new_blocks = total_blocks - prefix_hits.size();
     const auto free_hits = block_manager_.num_free_blocks(prefix_hits);
     if (!block_manager_.can_allocate(new_blocks + free_hits)) return false;

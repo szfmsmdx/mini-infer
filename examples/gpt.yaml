@@ -13,12 +13,11 @@ model_spec:
 setting:
   device: cpu
   scheduler:
-    max_seq_len: 1024  # 单条序列总长度上限，包含 prompt。
     max_batch_size: 4  # 一次前向最多处理的序列数。
     max_batched_tokens: 64  # 一次前向的输入 token 总数上限，不含已缓存的前缀。
-  block_manager:
-    block_size: 16  # 每个 KV 块容纳的 token 数。
-    kv_cache_ratio: 0.01  # 小模型 CPU 示例：扣除 prefill 峰值后的可用内存，取 1% 给 KV。
+    block_manager:
+      block_size: 16  # 每个 KV 块容纳的 token 数。
+      kv_cache_ratio: 0.01  # 小模型 CPU 示例：扣除 prefill 峰值后的可用内存，取 1% 给 KV。
   generation:
     max_new_token: 16  # 请求没有指定时的默认值。
 

@@ -12,14 +12,32 @@ class Node;
 
 namespace mtensor {
 
-struct InferenceConfig : CommonConfig {
-    Device device = Device::kCPU;
-    std::size_t max_new_token = 0;  // 请求未指定时的默认生成上限。
-    std::size_t max_seq_len = 1024; // 框架的单序列总长度上限（含 prompt）。接入 KV 块池后按容量设置。
-    std::size_t max_batch_size = 0;
-    std::size_t max_batched_tokens = std::numeric_limits<std::size_t>::max(); // 省略时不限制每轮输入 token 数。
+struct BlockManagerConfig {
     std::size_t block_size = 16; // 每个 KV 块的 token 数。
     double kv_cache_ratio = 0.9; // 扣除 prefill 峰值后分给 KV 的比例。
+
+    // 建池时由调用方填入，不从 YAML 读取。
+    std::size_t budget_bytes = 0;
+    int num_layers = 0;
+    int kv_width = 0;
+    Device device = Device::kCPU;
+
+    void validate() const;
+};
+
+struct SchedulerConfig {
+    std::size_t max_batch_size = 0;
+    std::size_t max_batched_tokens = std::numeric_limits<std::size_t>::max(); // 省略时不限制每轮输入 token 数。
+    BlockManagerConfig block_manager_config{};
+
+    void validate() const;
+};
+
+struct InferenceConfig : CommonConfig {
+    Device device = Device::kCPU;
+    std::size_t max_new_token = 0; // 请求未指定时的默认生成上限。
+    std::size_t max_seq_len = std::numeric_limits<std::size_t>::max(); // 不指定时沿用模型的 context_length。
+    SchedulerConfig scheduler_config;
 
     static InferenceConfig load_from_yaml(const YAML::Node& setting);
     void validate() const override;

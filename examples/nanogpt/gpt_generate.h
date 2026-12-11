@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -19,27 +21,35 @@
 
 inline constexpr std::size_t kGPTBlockSize = 16;
 
-inline mtensor::BlockManager MakeGPTBlockPool(const mtensor::CommonModelConfig& config, std::size_t num_blocks,
-                                              mtensor::Device device) {
+inline mtensor::BlockManagerConfig MakeGPTBlockManagerConfig(const mtensor::CommonModelConfig& config,
+                                                             std::size_t num_blocks, mtensor::Device device) {
     using namespace mtensor;
     const int kv_dim = config.num_key_value_heads * config.head_dim;
     const auto block_bytes = 2 * kGPTBlockSize * config.layers * kv_dim * dtype_size(Dtype::kFloat32);
-    return BlockManager(num_blocks * AlignBlockSize(device, block_bytes), kGPTBlockSize, config.layers,
-                        kv_dim, Dtype::kFloat32, device);
+    BlockManagerConfig blocks;
+    blocks.block_size = kGPTBlockSize;
+    blocks.budget_bytes = num_blocks * AlignBlockSize(device, block_bytes);
+    blocks.num_layers = config.layers;
+    blocks.kv_width = kv_dim;
+    blocks.device = device;
+    return blocks;
 }
 
-inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenizer& tokenizer,
-                               const std::string& prompt, const mtensor::InferenceConfig& inference,
-                               std::mt19937& rng) {
+inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenizer& tokenizer,
+                                              const std::string& prompt, const mtensor::InferenceConfig& inference,
+                                              std::mt19937& rng) {
     using namespace mtensor;
     NogradNode no_grad;
     auto tokens = tokenizer.encode(prompt);
     const std::size_t prompt_length = tokens.size();
-    if (prompt_length == 0) throw std::invalid_argument("Enter a prompt");
+    if (prompt_length == 0) {
+        std::cerr << "Enter a prompt\n";
+        return std::nullopt;
+    }
     const auto model_config = GetCommonModelConfig(model.config());
     const auto context = std::min(inference.max_seq_len, static_cast<std::size_t>(model_config.context_length));
-    auto blocks = MakeGPTBlockPool(model_config, (context - 1) / kGPTBlockSize + 1, inference.device);
-    Scheduler scheduler(blocks, 1, inference.max_batched_tokens);
+    const auto blocks = MakeGPTBlockManagerConfig(model_config, (context - 1) / kGPTBlockSize + 1, inference.device);
+    Scheduler scheduler(SchedulerConfig{1, inference.scheduler_config.max_batched_tokens, blocks});
     const int vocab = tokenizer.vocab_size();
     std::vector<double> weights(vocab);
 
@@ -47,10 +57,23 @@ inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenize
         // 窗口写满的那一轮仍可采出一个 token，下一轮从最新窗口重新计算位置。
         const auto length = std::min(context, tokens.size());
         const auto remaining = inference.max_new_token - (tokens.size() - prompt_length);
-        scheduler.add_request(Request({tokens.end() - length, tokens.end()}, std::min(remaining, context - length + 1)));
+        const auto submitted = scheduler.add_request({tokens.end() - length, tokens.end()}, std::min(remaining, context - length + 1));
+        if (submitted.status == RequestStatus::kError) {
+            std::cerr << submitted.error_message << '\n';
+            return std::nullopt;
+        }
 
+        std::vector<RequestResult> results;
         while (scheduler.has_unfinished_requests()) {
-            const auto input = scheduler.schedule();
+            const auto input = scheduler.schedule(results);
+            if (input.batches().empty()) {
+                // 示例每次只提交一个请求，不可执行的 prefill 没有模型输入。
+                if (!results.empty() && results.front().status == RequestStatus::kError) {
+                    std::cerr << results.front().error_message << '\n';
+                    return std::nullopt;
+                }
+                continue;
+            }
             const auto& item = input.batches().front();
             const Tensor logits = model.forward(input);
             const Tensor last = logits[logits.size(0) - 1].to(Dtype::kFloat32).to(Device::kCPU);
@@ -66,7 +89,7 @@ inline std::string GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenize
             }
             std::discrete_distribution<std::int32_t> sample(weights.begin(), weights.end());
             const auto token = sample(rng);
-            scheduler.update_from_output(input, ModelOutput{{{item.req_id().value(), logits, token}}});
+            scheduler.update_from_output(input, ModelOutput{{{item.req_id().value(), logits, token}}}, results);
             tokens.push_back(token);
         }
     }

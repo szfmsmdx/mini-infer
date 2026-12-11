@@ -225,12 +225,12 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
 
     InferenceConfig inference;
     inference.device = kLoadDevice;
-    inference.max_batch_size = 1;
-    inference.block_size = block_size;
+    inference.scheduler_config.max_batch_size = 1;
+    inference.scheduler_config.block_manager_config.block_size = block_size;
     // 以 2.5 个 GQA 页为目标，给两次设备内存采样之间的波动留出余量。
-    inference.kv_cache_ratio = 2.5 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
+    inference.scheduler_config.block_manager_config.kv_cache_ratio = 2.5 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
     Engine engine(directory, inference);
-    const auto id = engine.submit({1, 7, 2, 5, 3}, 2);
+    const auto id = engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
     const auto first = engine.step();
     const auto* last = static_cast<const float*>(full.data_ptr()) + 4 * 16;
     Check(first.size() == 1 && first.front().req_id == id &&
@@ -238,11 +238,11 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
           "Llama Engine prefill");
     Check(engine.step().size() == 1 && !engine.has_unfinished_requests(), "Llama Engine decode");
 
-    const auto cancelled = engine.submit({1, 7, 2, 5, 3}, 2);
+    const auto cancelled = engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
     Check(engine.step().size() == 1, "Llama prefill before cancel");
     engine.cancel(cancelled);
     Check(!engine.has_unfinished_requests(), "Cancelled Llama request still running");
-    const auto next = engine.submit({5, 2, 4, 3, 1}, 1);
+    const auto next = engine.submit({5, 2, 4, 3, 1}, 1).req_id.value();
     const auto reused = engine.step();
     Check(reused.size() == 1 && reused.front().req_id == next, "Llama KV pages not reusable after cancel");
 }
@@ -252,12 +252,12 @@ void CheckOfflineBatch(const fs::path& config_path) {
     const std::vector<std::int32_t> b{7, 11, 13, 17, 19};
     const auto run_single = [&](const std::vector<std::int32_t>& prompt, int expected_steps) {
         auto engine = StartEngine(config_path);
-        const auto id = engine.submit(prompt, 3);
+        const auto id = engine.submit(prompt, 3).req_id.value();
         std::vector<std::int32_t> tokens;
         for (int i = 0; i < expected_steps; ++i) {
             const auto step = engine.step();
             Check(step.size() == 1 && step[0].req_id == id, "single-request Engine token ownership");
-            tokens.push_back(step[0].token_id);
+            tokens.push_back(step[0].token_id.value());
         }
         Check(!engine.has_unfinished_requests(), "single request stopped at the wrong length");
         return tokens;
@@ -266,56 +266,62 @@ void CheckOfflineBatch(const fs::path& config_path) {
     const auto expected_b = run_single(b, 1); // 上下文为 6，B 的 prompt 已占 5 个位置。
 
     auto engine = StartEngine(config_path);
-    const auto a_id = engine.submit(a, 3);
+    const auto submitted = engine.submit(a, 3);
+    Check(submitted.status == RequestStatus::kWaiting && !submitted.token_id, "submitted A must be Waiting");
+    const auto a_id = submitted.req_id.value();
     const auto first = engine.step();
     Check(first.size() == 1 && first[0].req_id == a_id && first[0].token_id == expected_a[0], "first A token");
-    const auto b_id = engine.submit(b, 3);
+    const auto b_id = engine.submit(b, 3).req_id.value();
     const auto mixed = engine.step(); // A decode 与 B prefill 在同一轮执行。
     Check(a_id != b_id && mixed.size() == 2, "both requests must run in the mixed step");
-    Check(mixed[0].req_id == a_id && mixed[0].token_id == expected_a[1], "mixed decode differs from single A");
-    Check(mixed[1].req_id == b_id && mixed[1].token_id == expected_b[0], "mixed prefill differs from single B");
+    Check(mixed[0].req_id == a_id && mixed[0].status == RequestStatus::kRunning && mixed[0].token_id == expected_a[1],
+          "A continues decoding in the mixed batch");
+    Check(mixed[1].req_id == b_id && mixed[1].status == RequestStatus::kSuccess && mixed[1].token_id == expected_b[0],
+          "B returns its last token with Success in the same batch");
     const auto last = engine.step();
     Check(last.size() == 1 && last[0].req_id == a_id && last[0].token_id == expected_a[2], "only A should remain");
     Check(!engine.has_unfinished_requests() && engine.step().empty(), "completed Engine must be idle");
 
     // 两条请求符合序列数上限，但 4 + 4 超出单轮的 6-token 预算。
-    const auto c_id = engine.submit({1, 2, 3, 4}, 1);
-    const auto d_id = engine.submit({5, 6, 7, 8}, 1);
+    const auto c_id = engine.submit({1, 2, 3, 4}, 1).req_id.value();
+    const auto d_id = engine.submit({5, 6, 7, 8}, 1).req_id.value();
     for (const auto id : {c_id, d_id}) {
         const auto step = engine.step();
         Check(step.size() == 1 && step.front().req_id == id, "Engine must pass the YAML token budget to the scheduler");
     }
 
-    engine.submit({2}, 0);
-    engine.submit({3}, 0);
-    const auto waiting_id = engine.submit(a, 1);
-    Check(engine.step().empty() && engine.has_unfinished_requests(), "a tokenless step can leave waiting work");
+    const auto p = engine.submit({2}, 0).req_id.value();
+    const auto q = engine.submit({3}, 0).req_id.value();
+    const auto waiting_id = engine.submit(a, 1).req_id.value();
+    const auto prefill_only = engine.step();
+    Check(prefill_only.size() == 2 && prefill_only[0].req_id == p && prefill_only[1].req_id == q &&
+              prefill_only[0].status == RequestStatus::kSuccess && prefill_only[1].status == RequestStatus::kSuccess &&
+              !prefill_only[0].token_id && !prefill_only[1].token_id && engine.has_unfinished_requests(),
+          "a prefill-only batch completes both requests without tokens and leaves the third waiting");
     const auto resumed = engine.step();
     Check(resumed.size() == 1 && resumed[0].req_id == waiting_id && resumed[0].token_id == expected_a[0] &&
               !engine.has_unfinished_requests(),
           "waiting request must finish after the tokenless batch");
 
-    const auto active_id = engine.submit(a, 3);
+    const auto active_id = engine.submit(a, 3).req_id.value();
     const auto started = engine.step();
     Check(started.size() == 1 && started[0].req_id == active_id, "request must be active before cancellation");
-    const auto skipped_id = engine.submit(b, 1);
-    const auto survivor_id = engine.submit(a, 1);
-    engine.cancel(active_id);
-    engine.cancel(skipped_id);
-    engine.cancel(active_id);
+    const auto skipped_id = engine.submit(b, 1).req_id.value();
+    const auto survivor_id = engine.submit(a, 1).req_id.value();
+    const auto active_cancel = engine.cancel(active_id);
+    const auto waiting_cancel = engine.cancel(skipped_id);
+    Check(active_cancel && active_cancel->status == RequestStatus::kCancelled && active_cancel->req_id == active_id &&
+              waiting_cancel && waiting_cancel->status == RequestStatus::kCancelled && waiting_cancel->req_id == skipped_id &&
+              !engine.cancel(active_id), "cancel reports each request only once");
     const auto survivor = engine.step();
     Check(survivor.size() == 1 && survivor[0].req_id == survivor_id && survivor[0].token_id == expected_a[0] &&
               !engine.has_unfinished_requests(),
           "only the uncancelled request should produce its expected token");
 
     for (const auto& prompt : std::vector<std::vector<std::int32_t>>{{}, {-1}, {258}, std::vector<std::int32_t>(7, 0)}) {
-        bool rejected = false;
-        try {
-            engine.submit(prompt, 1);
-        } catch (const std::logic_error&) {
-            rejected = true;
-        }
-        Check(rejected && !engine.has_unfinished_requests(), "invalid prompt must be rejected before it enters the queue");
+        const auto rejected = engine.submit(prompt, 1);
+        Check(rejected.status == RequestStatus::kError && !rejected.req_id && !rejected.error_message.empty() &&
+                  !engine.has_unfinished_requests(), "invalid prompt returns a reason without entering the queue");
     }
 }
 
@@ -330,14 +336,15 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     const double test_ratio = 65536.0 / static_cast<double>(AvailableDeviceMemoryBytes(kLoadDevice));
     std::ofstream(config_path) << "model_spec:\n  base_model:\n    model_dir: " << directory.filename().string()
                                << "\nsetting:\n  device: " << (kLoadDevice == Device::kCUDA ? "cuda" : "cpu")
-                               << "\n  scheduler: {max_batch_size: 2, max_batched_tokens: 6}\n  generation: {max_new_token: 1}"
-                               << "\n  block_manager: {block_size: 4, kv_cache_ratio: " << test_ratio << "}\n";
+                               << "\n  scheduler:\n    max_batch_size: 2\n    max_batched_tokens: 6"
+                               << "\n    block_manager: {block_size: 4, kv_cache_ratio: " << test_ratio << "}"
+                               << "\n  generation: {max_new_token: 1}\n";
     CheckOfflineBatch(config_path);
     InferenceConfig tiny_budget;
     tiny_budget.device = kLoadDevice;
-    tiny_budget.block_size = 4;
-    tiny_budget.max_batch_size = 1;
-    tiny_budget.kv_cache_ratio = std::numeric_limits<double>::min();
+    tiny_budget.scheduler_config.block_manager_config.block_size = 4;
+    tiny_budget.scheduler_config.max_batch_size = 1;
+    tiny_budget.scheduler_config.block_manager_config.kv_cache_ratio = std::numeric_limits<double>::min();
     ExpectError("KV cache budget must cover at least one block", [&] { Engine engine(directory, tiny_budget); });
 
     std::set<fs::path> files;

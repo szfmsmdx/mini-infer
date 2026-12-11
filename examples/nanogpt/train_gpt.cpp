@@ -41,7 +41,7 @@ Tensor BatchLoss(GPT& model, const TokenIds& tokens, const std::vector<std::size
         throw std::invalid_argument("Training batch is too large");
     }
     const auto blocks_per_sequence = (length - 1) / kGPTBlockSize + 1;
-    auto blocks = MakeGPTBlockPool(GetCommonModelConfig(model.config()), blocks_per_sequence * starts.size(), device);
+    BlockManager blocks(MakeGPTBlockManagerConfig(GetCommonModelConfig(model.config()), blocks_per_sequence * starts.size(), device));
     std::vector<ModelInputItem> batches;
     TokenIds targets;
     batches.reserve(starts.size());
@@ -102,8 +102,7 @@ int main(int argc, char** argv) {
         const Device device = inference.device;
         const char* backend = device == Device::kCUDA ? "cuda" : "cpu";
         const auto training = GetNode(root, "training");
-        const auto setting = root["setting"];
-        const int max_batch_size = ReadPositiveInt(setting ? GetNode(setting, "scheduler") : training, "max_batch_size");
+        const auto max_batch_size = inference.scheduler_config.max_batch_size;
         const int steps = ReadPositiveInt(training, "steps");
         const auto corpus_path = ReadPath(training, "corpus", config_path);
         const auto log_path = ReadPath(training, "log", config_path);
@@ -186,8 +185,9 @@ int main(int argc, char** argv) {
         std::cout << saved << '\n';
         const std::string prompt = corpus.substr(0, 10);
         std::mt19937 sample_rng(1338);
-        const std::string generated = GenerateGPT(model, tokenizer, prompt, inference, sample_rng);
-        const std::string sample = "[test input]: " + prompt + "\n[test output]: " + generated;
+        const auto generated = GenerateGPT(model, tokenizer, prompt, inference, sample_rng);
+        if (!generated) return 1;
+        const std::string sample = "[test input]: " + prompt + "\n[test output]: " + *generated;
         training_log << "[INFO] " << sample << std::endl;
         std::cout << sample << '\n';
     } catch (const std::exception& error) {

@@ -4,20 +4,16 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "mini_infer/config/inference_config/inference_config.h"
+#include "mini_infer/inference/request_result.h"
 
 namespace mtensor {
 
-class BlockManager;
 class Scheduler;
 class Worker;
-
-struct GeneratedToken {
-    std::size_t req_id;
-    std::int32_t token_id;
-};
 
 class Engine {
 public:
@@ -25,18 +21,17 @@ public:
     Engine(const std::filesystem::path& model_path, const InferenceConfig& config);
     ~Engine();
 
-    // 提交已分词的 prompt，生成长度受上下文和 KV 容量限制。返回跨轮使用的请求 ID。
-    std::size_t submit(std::vector<std::int32_t> prompt, std::size_t max_new_token);
-    // 在两次 step 之间或首次 step 前调用；请求已结束或不存在时无操作。
-    void cancel(std::size_t req_id);
+    // 接收已分词的 prompt：成功返回 Waiting 和请求 ID，拒绝则返回 Error 和原因。
+    RequestResult submit(std::vector<std::int32_t> prompt, std::size_t max_new_token);
+    // 在轮次之间取消；请求不在队列时返回 nullopt。
+    std::optional<RequestResult> cancel(RequestId req_id);
     bool has_unfinished_requests() const;
 
-    // 执行并提交一轮，只返回本轮实际生成的 token 及其请求 ID。
-    std::vector<GeneratedToken> step();
+    // 返回本轮有进展的请求。即使没有生成 token，也返回抢占、完成或失败的状态。
+    std::vector<RequestResult> step();
 
 private:
     InferenceConfig config_;
-    std::unique_ptr<BlockManager> blocks_; // 先于 Scheduler 创建，后于 Worker 和 Scheduler 销毁。
     std::unique_ptr<Scheduler> scheduler_;
     std::unique_ptr<Worker> worker_;
 };
