@@ -164,8 +164,9 @@ def assess(files, changed, cuda=None):
         path = Path(name)
         if path.parts[0] not in PRODUCT or path.suffix not in CPP:
             continue
-        lines = files.get(name)
-        if path.suffix in {".cu", ".cuh"} or not lines:
+        # Headers may contain only declarations. Count reported lines and CUDA-only changes below.
+        lines = files.get(name, {})
+        if path.suffix in {".cu", ".cuh"} or (not lines and path.suffix not in {".h", ".hpp"}):
             patch += sum(end - start + 1 for start, end in ranges)
             unmeasured.append(name)
             continue
