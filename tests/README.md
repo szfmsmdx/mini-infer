@@ -5,12 +5,12 @@
 | 目录 | 内容 |
 | --- | --- |
 | `tensor/` | Tensor、布局、标量和 dtype |
-| `tokenizer/` | 字节 tokenizer 和 BPE |
+| `tokenizer/` | 字节 tokenizer、BPE 和 GPT-2 ByteLevel BPE |
 | `ops/` | 逐元素、激活、归约、矩阵乘和 Transformer 算子 |
 | `modules/` | Module、Linear 和 RMSNorm |
 | `init/` | 参数初始化 |
-| `models/` | GPT checkpoint |
-| `inference/` | Scheduler、分页 KV、GPT 增量前向与反向 |
+| `models/` | GPT 和 Llama 权重加载、离线 Engine、nanoGPT 续写 |
+| `inference/` | Scheduler、分页 KV、GPT 增量前向与反向、AsyncEngine 和 HTTP 流式推理 |
 | `autograd/` | CPU/CUDA 自动微分 |
 | `optim/` | SGD、Adam 和训练回归 |
 | `utils/` | 日志 |
@@ -22,9 +22,17 @@
 需要支持 C++17 的编译器和 CMake 3.18+。从仓库根目录运行：
 
 ```powershell
-cmake -S . -B build/tests -DBUILD_TESTING=ON
+cmake -S . -B build/tests -DBUILD_TESTING=ON -DBUILD_SERVER=ON
 cmake --build build/tests --config Release --parallel 2
 ctest --test-dir build/tests -C Release --output-on-failure
+```
+
+首次配置时，`BUILD_SERVER` 默认沿用 `BUILD_TESTING`。在线测试在临时目录生成小型 GPT 权重和词表，监听 `127.0.0.1` 的空闲端口，无需下载模型或手动启动服务。启用 CUDA 后，CTest 还会注册 `online_inference_cuda_test`。
+
+只跑推理和分词相关用例可用下列命令。配置时传入 `-DBUILD_SERVER=OFF` 会跳过在线测试，保留离线推理和分词测试。
+
+```powershell
+ctest --test-dir build/tests -C Release -R '^(online_inference|gpt_checkpoint|gpt_generate|gpt2_tokenizer|kv_cache|logger)_' --output-on-failure
 ```
 
 ## 测试覆盖
@@ -33,13 +41,16 @@ ctest --test-dir build/tests -C Release --output-on-failure
 | --- | --- |
 | `tokenizer_test` | 字节词表顺序、编解码往返和词表恢复 |
 | `bpe_tokenizer_test` | 合并顺序、同频选对、片段边界和规则重建 |
+| `gpt2_tokenizer_test` | ByteLevel 分词、合并优先级、前导空格、UTF-8、相邻特殊 token、SmolLM 逐位数字切分、保存与恢复、非法配置 |
+| `online_inference_test` / `online_inference_cuda_test` | 并发请求分流、取消与停机、健康检查、SSE 文本与错误事件、跨 token 的 UTF-8、EOS、断连后继续服务、访问日志脱敏 |
 | `transformer_cpu_test` / `transformer_cuda_test` | 重复 token 梯度、索引上下界、RoPE 正逆旋转、Decoder 维度与分页前向、极端 logits 的交叉熵和非连续输入 |
 | `attention_cpu_test` / `attention_cuda_test` | FP64 前向参考、Q/K/V 梯度的中心差分、非连续输入和上游梯度、因果遮罩及输入版本检查 |
 | `incremental_cpu_test` / `incremental_cuda_test` | 增量前向与完整序列对照、混合 prefill/decode、跨块和前缀共享、分页梯度对照及 GPT 的 Q/K/V 权重梯度 |
 | `kv_cache_cpu_test` | 块分配与前缀复用、按请求 ID 提交结果、首次 decode 预留、队尾抢占与自抢占、恢复时重用 KV、超出池容量报错 |
 | `paged_ops_precision_cpu_test` / `paged_ops_precision_cuda_test` | `packed_rope` 的输出与输入梯度、`paged_causal_attention` 的输出与 Q/K/V 梯度，均与 PyTorch FP64 参考比较 |
 | `module_test` | 直接子模块、共享模块遍历去重、子树起始登记名和深度、参数顺序和打印；拒绝非法名、重名和空子模块后保留原登记 |
-| `gpt_checkpoint_test` / `gpt_checkpoint_cuda_test` | 按名恢复 Q/K 权重、BPE 和字节 tokenizer 恢复、词表大小校验、旧版参数顺序、子模块和打印、文件覆盖、词表和截断校验；另覆盖 SHA-256 不匹配、v1/v2 目录迁移、保存失败回滚。CPU 保存后分别加载到 CPU、CUDA，核对权重设备、内容和前向 logits |
+| `gpt_checkpoint_test` / `gpt_checkpoint_cuda_test` | GPT 和 Llama 配置与权重恢复、前向 logits、Worker 采样、离线 Engine 混合组批与取消、单轮 token 预算和有效上下文边界 |
+| `gpt_generate_test` | nanoGPT 从最后一行 BF16 logits 采样、遇到 EOS 时停止、区分 prefill 失败和空输出 |
 | `sqrt_cpu_test` / `sqrt_cuda_test` | sqrt、rsqrt 的 8 种输入 dtype、整数提升、跨步视图、特殊值、浮点梯度和原地修改检测；rsqrt 低精度反向失败样本、不同 stride 的输入与上游梯度、跨 block 长度和零维标量 |
 | `exp_cpu_test` / `exp_cuda_test` | exp 的 8 种输入 dtype、转置视图、跨 block 长度，以及复用输出的反向和版本检查 |
 | `log_cpu_test` / `log_cuda_test` | log 的 8 种输入 dtype、转置视图、负值和零的行为、三种浮点 dtype 的非连续输入反向与版本检查 |
@@ -54,7 +65,7 @@ ctest --test-dir build/tests -C Release --output-on-failure
 | `layout_cpu_test` | `permute` 的维度排列、共享存储、非法输入、反向梯度位置和端到端传播 |
 | `scalar_test` | 标量转换与构造、零维判断、标量 Tensor 填充、full、共享存储及 SumNode 直接反向 |
 | `autograd_cpu_test` | 梯度开关、元数据共享、直接反向公式、保护路径；端到端反向、共享分支、重复累加、三种浮点 dtype 与有限差分 |
-| `logger_test` | 两个 logger 实例分别写入各自的文件、日志级别、追加写入及无效路径 |
+| `logger_test` | 独立日志文件、追加写入、无效路径、控制台级别与耗时、重定向时保留 UTF-8 并去掉颜色控制码 |
 | `tensor_cpu_test` | 构造、shape 查询、空对象与标量、共享拷贝、移动、索引视图与生命周期、clone、copy_、同设备 to、禁用 CUDA 时的迁移异常、填充、清零、打印和解码 |
 | `elementwise_cpu_test` | `add()` / `sub()` / `mul()` / `div()` / `neg()` 的 Float32、整数回绕与除零边界、FP16/BF16、无穷与 NaN、零维标量与索引视图、输入不变、输出独立，以及空对象、shape、dtype 错误 |
 | `dtype_encode_test` | FP16/BF16 编码、舍入、特殊值、所有非 NaN 编码往返，以及 16 位 Tensor 填充 |

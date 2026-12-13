@@ -1,0 +1,141 @@
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+
+#include "mini_infer/inference/async_engine.h"
+
+namespace mtensor {
+
+bool Response::wait_for(std::vector<RequestResult>& results, std::chrono::milliseconds timeout) {
+    results.clear();
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!ready_.wait_for(lock, timeout, [&] { return !results_.empty(); })) return false;
+    results.swap(results_);
+    return true;
+}
+
+void Response::publish(RequestResult result) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    const bool wake = results_.empty();
+    results_.push_back(std::move(result));
+    lock.unlock();
+    if (wake) ready_.notify_one();
+}
+
+AsyncEngine::AsyncEngine(const InferenceConfig& inference_config, const ModelConfig& model_config)
+    : engine_(inference_config, model_config), thread_(&AsyncEngine::run, this) {}
+
+AsyncEngine::~AsyncEngine() {
+    stop();
+    thread_.join();
+}
+
+std::shared_ptr<Response> AsyncEngine::submit(std::vector<std::int32_t> prompt, std::size_t max_new_token) {
+    auto response = std::make_shared<Response>();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_) throw std::runtime_error("AsyncEngine is stopped");
+        pending_.push_back({std::move(prompt), max_new_token, response});
+    }
+    work_.notify_one();
+    return response;
+}
+
+void AsyncEngine::cancel(const std::shared_ptr<Response>& response) {
+    if (!response || response->cancel_requested_.exchange(true)) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_) return;
+        cancellations_.push_back(response);
+    }
+    work_.notify_one();
+}
+
+bool AsyncEngine::is_running() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !stopping_;
+}
+
+void AsyncEngine::stop() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = true;
+    }
+    work_.notify_one();
+}
+
+void AsyncEngine::run() {
+    std::unordered_map<RequestId, std::shared_ptr<Response>> responses;
+    std::vector<PendingRequest> pending;
+    std::vector<std::shared_ptr<Response>> cancellations;
+    RequestStatus status = RequestStatus::kCancelled;
+    std::string failure;
+    try {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                work_.wait(lock, [&] {
+                    return stopping_ || !pending_.empty() || !cancellations_.empty() || engine_.has_unfinished_requests();
+                });
+                if (stopping_) break;
+                pending.swap(pending_);
+                cancellations.swap(cancellations_);
+            }
+
+            // 未提交的请求在下面直接跳过。已结束的请求不再发出第二个终态。
+            for (const auto& response : cancellations) {
+                if (!response->req_id_) continue;
+                const auto id = *response->req_id_;
+                if (auto result = engine_.cancel(id)) {
+                    response->publish(std::move(*result));
+                    responses.erase(id);
+                }
+            }
+            cancellations.clear();
+
+            for (auto& request : pending) {
+                auto& response = request.response;
+                if (response->cancel_requested_) {
+                    response->publish({std::nullopt, RequestStatus::kCancelled, std::nullopt, {}});
+                } else {
+                    auto result = engine_.submit(std::move(request.prompt), request.max_new_token);
+                    response->req_id_ = result.req_id;
+                    if (result.req_id) responses.emplace(*result.req_id, response);
+                    response->publish(std::move(result));
+                }
+                response.reset();
+            }
+            pending.clear();
+
+            if (!engine_.has_unfinished_requests()) continue;
+            for (auto& result : engine_.step()) {
+                const auto id = result.req_id.value();
+                const bool finished = result.is_finished();
+                responses.at(id)->publish(std::move(result));
+                if (finished) responses.erase(id);
+            }
+        }
+    } catch (const std::exception& error) {
+        // 前向失败后 KV 可能只写入了一部分，停止使用这个 Engine。
+        status = RequestStatus::kError;
+        failure = error.what();
+        stop();
+    }
+
+    // stopping_ 已阻止生产者继续入队，唤醒所有尚在等待的消费者。
+    for (auto& [id, response] : responses) {
+        if (status == RequestStatus::kCancelled) engine_.cancel(id);
+        response->publish({id, status, std::nullopt, failure});
+    }
+    for (const auto& request : pending) {
+        if (request.response) request.response->publish({std::nullopt, status, std::nullopt, failure});
+    }
+    for (const auto& request : pending_) {
+        request.response->publish({std::nullopt, status, std::nullopt, failure});
+    }
+    pending_.clear();
+    cancellations_.clear();
+}
+
+} // namespace mtensor

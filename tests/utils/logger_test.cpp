@@ -66,6 +66,31 @@ void TestInvalidPath() {
     Check(threw, "Empty log path must be rejected");
 }
 
+void TestConsole() {
+    const std::filesystem::path path = "logger_console_test.log";
+    std::filesystem::remove(path);
+    mtensor::Logger log(path.string());
+    log.progress("hidden");
+    log.use_console();
+    std::ostringstream output;
+    auto* previous = std::clog.rdbuf(output.rdbuf());
+    log.progress("startup");
+    log.info("ready");
+    log.success("HEALTHY ██▄▀");
+    log.warn("warning");
+    log.error("failed");
+    std::clog.rdbuf(previous);
+    const auto text = output.str();
+    Check(text.find("[OK]") == std::string::npos && text.find("HEALTHY ██▄▀\n") != std::string::npos &&
+              text.find('\x1b') == std::string::npos,
+          "Redirected console logs preserve UTF-8 without terminal color codes");
+    Check(text.find("[INFO] [+") == 0 && text.find(" ms] startup\n") != std::string::npos &&
+              text.find(" ms] ready\n") != std::string::npos && text.find("[WARN] [+") != std::string::npos &&
+              text.find("[ERROR] [+") != std::string::npos,
+          "Console log levels and elapsed time");
+    Check(!std::filesystem::exists(path), "Console output must not create a log file");
+}
+
 void TestDefaultLogger() {
     const std::filesystem::path original = std::filesystem::current_path();
     const std::filesystem::path directory = original / "logger_test_output";
@@ -92,6 +117,7 @@ int main() {
         TestSeparateFiles();
         TestInvalidPath();
         TestDefaultLogger();
+        TestConsole();
         std::cout << "Logger tests passed\n";
         return 0;
     } catch (const std::exception& error) {

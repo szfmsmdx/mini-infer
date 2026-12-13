@@ -9,6 +9,7 @@
 #include "inference/scheduler.h"
 #include "inference/block_manager.h"
 #include "inference/request.h"
+#include "utils/logger.h"
 
 namespace mtensor {
 
@@ -30,6 +31,10 @@ Scheduler::Scheduler(const SchedulerConfig& scheduler_config, const BlockManager
     : config_(scheduler_config) {
     config_.validate();
     cache_manager_.emplace(block_manager_config);
+    const auto& blocks = cache_manager_->block_manager();
+    logger.progress("KV cache | " + std::to_string(blocks.num_blocks()) + " blocks x " +
+                    std::to_string(blocks.block_size()) + " tokens = " +
+                    std::to_string(blocks.num_blocks() * blocks.block_size()) + " tokens");
 }
 
 RequestResult Scheduler::add_request(std::vector<std::int32_t> prompt, std::size_t max_new_token) {

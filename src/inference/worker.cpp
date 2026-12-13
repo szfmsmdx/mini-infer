@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -11,6 +12,7 @@
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/io/model_loader.h"
 #include "mini_infer/ops/sample.h"
+#include "utils/logger.h"
 
 namespace mtensor {
 
@@ -67,8 +69,15 @@ std::size_t ComputeKVCacheBudget(std::size_t available_bytes, std::size_t peak_b
 
 std::size_t Worker::compute_kv_cache_budget() {
     const auto peak = profile_run();
-    return ComputeKVCacheBudget(AvailableDeviceMemoryBytes(inference_config_.device), peak,
-                                inference_config_.cache_config.kv_cache_ratio);
+    const auto available = AvailableDeviceMemoryBytes(inference_config_.device);
+    const auto ratio = inference_config_.cache_config.kv_cache_ratio;
+    const auto budget = ComputeKVCacheBudget(available, peak, ratio);
+    constexpr double mib = 1024.0 * 1024.0;
+    std::ostringstream message;
+    message << "Memory | available=" << available / mib << " MiB  prefill_peak=" << peak / mib
+            << " MiB  kv_cache_ratio=" << ratio << "  kv_budget=" << budget / mib << " MiB";
+    logger.progress(message.str());
+    return budget;
 }
 
 ModelOutput Worker::execute(const ModelInput& input) {

@@ -1,6 +1,12 @@
 # 离线推理引擎设计
 
-GPT 已接入分页 KV，并支持同一批混合 prefill 和 decode。Scheduler 负责组批、提交结果和缺块时的抢占恢复。nanoGPT 续写示例驱动这套接口，通用 Engine 和 ModelRunner 待接入。
+离线调用方把 token ID 交给 `Engine`，按轮调用 `step()` 取回结果。在线服务由 `AsyncEngine` 的推理线程驱动同一个接口，HTTP 连接和文本编解码由 `Server` 管理。
+
+`StartEngine(config_path)` 分别从 YAML 的 `setting` 和 `model_spec` 加载推理配置与模型配置。有效序列长度取 `max_seq_len` 和模型上下文长度的较小值。当前 prefill 不分块，因此 `max_batched_tokens` 至少要能容纳一条完整的有效序列。
+
+- `submit(prompt, max_new_token)` 返回 `RequestResult`。接收成功时带有请求 ID 和 `kWaiting`，拒绝时返回无 ID 的 `kError` 和原因。
+- `has_unfinished_requests()` 检查等待和运行队列。`step()` 返回本轮的 `std::vector<RequestResult>`，每条结果最多携带一个新增 token。
+- `cancel(req_id)` 释放该请求的 KV，移出队列并返回 `kCancelled`。找不到请求时返回 `std::nullopt`。
 
 ## 组件与接口
 
@@ -10,18 +16,26 @@ GPT 已接入分页 KV，并支持同一批混合 prefill 和 decode。Scheduler
 classDiagram
     direction LR
 
+    class Engine {
+        +submit(prompt, max_new_token) RequestResult
+        +step() RequestResults
+        +cancel(req_id)
+    }
+    class Worker {
+        +execute(input) ModelOutput
+    }
     class Scheduler {
         -RequestQueue waiting
         -RequestQueue running
         -size_t max_batch_size
-        +add_request(request)
+        +add_request(prompt, max_new_token) RequestResult
         +has_unfinished_requests() bool
-        +schedule() ModelInput
-        +update_from_output(input, output)
+        +schedule(results) ModelInput
+        +update_from_output(input, output, results)
         +preempt()
     }
     class CacheManager {
-        +try_prepare_prefill(req) bool
+        +try_prepare_prefill(req, hits) bool
         +get_computed_blocks(req) BlockIds
         +pin(req, hits)
         +allocate(req, scheduled_tokens, reserve_next_token) bool
@@ -36,7 +50,7 @@ classDiagram
         +pin_block(hits)
         +release_block(id)
     }
-    class GPT {
+    class CausalLM {
         +forward(input) Tensor
     }
     class ModelInput {
@@ -47,17 +61,20 @@ classDiagram
         +ModelOutputItems batches
     }
     class Request {
-        +RequestId id
-        +TokenIds token_ids
-        +int prompt_len
-        +int num_computed_tokens
-        +int max_new_token
+        +req_id() RequestId
+        +token_ids() TokenIds
+        +prompt_len() size_t
+        +num_computed_tokens() size_t
+        +max_new_token() size_t
         -BlockIds block_ids_
     }
 
+    Engine *-- Scheduler
+    Engine *-- Worker
+    Worker --> CausalLM : 分页前向
+    Worker ..> ModelOutput : 采样并标记 EOS
     Scheduler ..> ModelInput : 组批
     Scheduler ..> ModelOutput : 提交结果
-    GPT ..> ModelInput : 分页前向
     Scheduler --> CacheManager : 请求用块
     Scheduler *-- Request : 管理请求
     CacheManager --> BlockManager : 块池操作
@@ -66,15 +83,17 @@ classDiagram
     style Scheduler fill:#eaf2ff,stroke:#4978af,color:#142e4b,stroke-width:1.5px
     style CacheManager fill:#e9f7f3,stroke:#438776,color:#173e37,stroke-width:1.5px
     style BlockManager fill:#e9f7f3,stroke:#438776,color:#173e37,stroke-width:1.5px
-    style GPT fill:#dceaff,stroke:#4978af,color:#142e4b,stroke-width:1.5px
+    style CausalLM fill:#dceaff,stroke:#4978af,color:#142e4b,stroke-width:1.5px
     style Request fill:#f4f6f8,stroke:#788697,color:#25354a,stroke-width:1.5px
 ```
 
-**`Request` 持有块表，`BlockManager` 持有物理块和 K/V 存储，`CacheManager` 把两者接起来。** Scheduler 用块号取得物理地址。GPT 按请求的块地址和层偏移读写分页 KV。调用方采样后构造 `ModelOutput` 并交回 Scheduler。
+**`Request` 持有块表，`BlockManager` 持有物理块和 K/V 存储，`CacheManager` 把两者接起来。** Scheduler 用块号取得物理地址。模型按请求的块地址和层偏移读写分页 KV。Worker 按需采样，Engine 将 `ModelOutput` 交给 Scheduler 更新请求。
 
 ## KV 块按本轮需求分配
 
-`BlockManager` 建池时按字节预算分配存储。每块字节数为 `2 × block_size × num_layers × kv_width × dtype_size`，总块数是预算除以每块字节数后向下取整。这里 `block_size` 是每块的 token 数，`kv_width` 是单个 token 在单层的 K 向量宽度，系数 2 同时计入 K 和 V。请求领块时只拿块号，不再分配底层存储，也不按请求最大长度预留整段空间。
+Worker 加载权重后，按 `min(max_batch_size × 有效序列长度, max_batched_tokens)` 个 token 试跑 prefill。KV 预算为 `max(可用内存 − 试跑峰值, 0) × kv_cache_ratio`。
+
+`BlockManager` 一次分配整个块池。每块的 FP32 数据占 `2 × block_size × num_layers × kv_width × sizeof(float)` 字节，总块数是预算除以对齐后的块步长再向下取整。这里 `block_size` 是每块的 token 数，`kv_width` 是单个 token 在单层的 K 向量宽度，系数 2 同时计入 K 和 V。请求领块时只拿块号。
 
 - **空闲队列记录可重新分配的块。** `free_blocks` 只放引用计数为 0 的块。从队头领新块，最后一份引用释放时放回队尾。
 - **前缀索引记录可复用的满块。** `hash_to_id` 用前驱哈希和本块 token IDs 算出的键定位块号。释放最后一份引用时保留索引；只有该块重新分配用于写入时，才清理仍指向它的旧索引并重置块元数据。
@@ -91,19 +110,16 @@ classDiagram
 
 ## 一轮调度的接口
 
-下图是同步调用方驱动一轮调度的顺序，nanoGPT 续写使用同一套接口。
+一次 `Engine::step()` 先调度 decode，再用剩余 token 预算和批次名额接纳 prefill。前缀命中的 token 不占本轮预算。空批次跳过 Worker，仍返回调度时产生的抢占或失败状态。
 
 ```mermaid
 sequenceDiagram
-    participant C as 调用方
+    participant C as Engine
     participant S as Scheduler
     participant K as CacheManager
-    participant M as GPT
+    participant M as Worker
 
-    opt 有新请求
-        C->>S: add_request(request)
-    end
-    C->>S: schedule()
+    C->>S: schedule(results)
     loop 优先调度 running
         S->>K: allocate(req, scheduled_tokens)
         opt 申请不到块
@@ -113,39 +129,41 @@ sequenceDiagram
         end
     end
     opt 本轮没有抢占且 batch 还有位置
-        S->>K: try_prepare_prefill(waiting 队头)
+        S->>K: get_computed_blocks(req)
+        S->>K: try_prepare_prefill(req, hits)
     end
     S-->>C: ModelInput
     opt 本轮有输入
-        C->>M: forward(ModelInput)
-        M-->>C: logits
-        C->>C: 按需采样，构造 ModelOutput
-        C->>S: update_from_output(input, output)
+        C->>M: execute(input)
+        M-->>C: ModelOutput
+        C->>S: update_from_output(input, output, results)
         S->>K: publish(req, previous_computed_tokens)
-        opt 请求达到生成上限
+        opt 命中 EOS 或达到生成上限
             S->>K: release(req)
         end
     end
 ```
 
-- **输入与输出。** `ModelInputItem` 携带请求 ID、本轮 token、`kv_len`、块地址和 `need_sample`。`ModelInput::cu_seqlens_q()` 划分变长 batch。`ModelOutputItem` 包含请求 ID、logits 和可选 `sample_token`。提交按 `req_id` 匹配输入和输出。
-- **抢占与恢复。** 缺块时从尚未入批的 running 队尾释放 KV，必要时抢占当前请求自己。请求 ID、原始 prompt 长度和已生成的 token 都保留。本轮暂停接纳 waiting，下一轮从 waiting 队头恢复时用完整 token 历史查前缀，只补算未命中的部分。单条请求超出整个块池容量时抛异常。
-- **提交与回收。** `item.kv_len()` 是本轮开始前的进度，包含已认领的前缀。提交先累加本轮实际算过的 token 数，再发布新满块，最后追加采样 token。达到 `max_new_token` 时归还 KV。调用方在调度下一轮或提交结果前，须确保设备已经用完对应的块。
+- **输入与输出。** `ModelInputItem` 携带请求 ID、本轮 token、`kv_len`、块地址和 `need_sample`。Worker 按 `cu_seqlens_q()` 取每条序列末行的 logits，按需贪心采样，并在 `ModelOutputItem` 中标记 `is_eos`。Scheduler 按 `req_id` 匹配输入和输出。
+- **抢占与恢复。** 缺块时从尚未入批的 running 队尾释放 KV，必要时抢占当前请求自己。请求 ID、原始 prompt 长度和已生成的 token 都保留。本轮暂停接纳 waiting，下一轮从 waiting 队头恢复时用完整 token 历史查前缀，只补算未命中的部分。prompt 本身超过整个块池容量时，提交立即返回 `kError`。
+- **提交与回收。** `item.kv_len()` 是本轮开始前的进度，包含已认领的前缀。提交先累加本轮实际算过的 token 数，再发布新满块，最后追加普通采样 token。命中 EOS 或达到生成上限时，只归还该请求的 KV。EOS 不写入历史，也不回传给调用方。
 
-## CPU 单测与接入顺序
+## 相关测试
 
 `kv_cache_cpu_test` 用小块池检查前缀查找、认领、满块发布、首次 decode 预留，以及队尾抢占、自抢占和恢复。测试用构造的 `ModelOutput` 提交进度。`incremental_cpu_test` 和 `incremental_cuda_test` 另跑 GPT 的分页前向和反向。
 
-CPU 构建完成后，可单独运行这组测试：
+`gpt_checkpoint_test` 覆盖离线 Engine 的提交、组批、取消和 token 预算。开启 `BUILD_SERVER` 时，`online_inference_test` 还会通过本地 HTTP 请求检查异步分发和流式回传。
 
 ```sh
-ctest --test-dir build/tests -C Release -R '^kv_cache_cpu_test$' --output-on-failure
+ctest --test-dir build/tests -C Release -R '^(kv_cache_cpu|gpt_checkpoint|online_inference)_test$' --output-on-failure
 ```
-
-通用 Engine、ModelRunner/Worker、取消、EOS 停止和异常退出时的 KV 清理仍待接入。
 
 ## 参考链接
 
+- [在线推理设计](../../../docs/online-inference.md)
+- [Engine 实现](../../../src/inference/engine.cpp)
+- [Scheduler 实现](../../../src/inference/scheduler.cpp)
+- [Worker 实现](../../../src/inference/worker.cpp)
 - [GPT 模型接口](../../../include/mini_infer/nn/models/gpt.h)
 - [BlockManager 实现](../../../src/inference/block_manager.cpp)
 - [CacheManager 实现](../../../src/inference/cache_manager.cpp)
