@@ -1,0 +1,10 @@
+setting:
+  device: cpu
+  scheduler:
+    max_batch_size: 4
+    max_batched_tokens: 64
+    block_manager:
+      block_size: 8
+      kv_cache_ratio: 0.25
+  generation:
+    max_new_token: 16

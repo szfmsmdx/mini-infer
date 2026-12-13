@@ -3,15 +3,18 @@
 #include <utility>
 
 #include "inference/request.h"
+#include "utils/logger.h"
 
 namespace mtensor {
 
-Request::Request(std::vector<std::int32_t> prompt, std::size_t max_new_token)
-    : max_new_token_(max_new_token), token_ids_(std::move(prompt)),
-      prompt_len_(token_ids_.size()) {
-    if (token_ids_.empty()) throw std::invalid_argument("Cannot create a request with an empty prompt");
-    req_id_ = next_id_++;
+RequestResult RequestResult::error(std::string reason, std::optional<RequestId> id) {
+    logger.warn(id ? "Request " + std::to_string(*id) + ": " + reason : reason);
+    return {id, RequestStatus::kError, std::nullopt, std::move(reason)};
 }
+
+Request::Request(std::vector<std::int32_t> prompt, std::size_t max_new_token)
+    : req_id_(next_id_++), max_new_token_(max_new_token), token_ids_(std::move(prompt)),
+      prompt_len_(token_ids_.size()) {}
 
 Tensor Request::next_input_tokens(std::size_t count, Device device) const {
     if (count > token_ids_.size() - num_computed_tokens_) {
@@ -33,10 +36,6 @@ void Request::mark_tokens_computed(std::size_t count) {
 
 void Request::append_token(std::int32_t token_id) {
     token_ids_.push_back(token_id);
-}
-
-void Request::append_tokens(LayoutView<std::int32_t> token_ids) {
-    token_ids_.insert(token_ids_.end(), token_ids.begin(), token_ids.end());
 }
 
 } // namespace mtensor

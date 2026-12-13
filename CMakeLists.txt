@@ -132,6 +132,7 @@ add_library(mini_infer STATIC
 
     src/config/config_parser.cpp
     src/config/inference_config/inference_config.cpp
+    src/config/inference_config/sampling_config.cpp
     src/config/model_config/common_model_config.cpp
     src/config/model_config/model_config.cpp
     src/config/model_config/gpt_config.cpp

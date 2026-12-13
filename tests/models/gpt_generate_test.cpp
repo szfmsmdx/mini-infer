@@ -23,10 +23,23 @@ int main() {
     SampleModel model;
     const mtensor::ByteTokenizer tokenizer("abcd");
     mtensor::InferenceConfig inference;
+    inference.scheduler_config.max_batch_size = 1;
+    mtensor::SamplingConfig sampling_config;
     inference.max_new_token = 1;
     std::mt19937 rng(42);
-    if (GenerateGPT(model, tokenizer, "aa", inference, rng) != "b") {
+    if (GenerateGPT(model, tokenizer, "aa", inference, sampling_config, rng) != "b") {
         std::cerr << "Chat sampler must read the last BF16 logits row as FP32\n";
+        return 1;
+    }
+    inference.max_new_token = 4;
+    sampling_config.eos_token_ids = {1};
+    if (GenerateGPT(model, tokenizer, "aa", inference, sampling_config, rng) != "") {
+        std::cerr << "The first sampled EOS must stop generation without returning its text\n";
+        return 1;
+    }
+    inference.scheduler_config.max_batched_tokens = 1;
+    if (GenerateGPT(model, tokenizer, "aa", inference, sampling_config, rng).has_value()) {
+        std::cerr << "A failed prefill must not return a successful empty generation\n";
         return 1;
     }
 }

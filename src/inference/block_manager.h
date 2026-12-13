@@ -9,9 +9,23 @@
 
 #include "mini_infer/core/tensor/allocator.h"
 #include "mini_infer/core/tensor/device.h"
-#include "mini_infer/core/tensor/dtype.h"
 
 namespace mtensor {
+
+struct InferenceConfig;
+struct CommonModelConfig;
+
+struct BlockManagerConfig {
+    BlockManagerConfig() = default;
+    BlockManagerConfig(const InferenceConfig& inference_config, const CommonModelConfig& model_config,
+                       std::size_t budget_bytes);
+
+    std::size_t block_size = 0;   // 每个块容纳的 token 数。
+    std::size_t budget_bytes = 0; // 设备分配预算，包含每块的对齐开销。
+    int num_layers = 0;
+    int kv_width = 0; // 一个 token 在本设备单层的 K 向量宽度，V 的宽度相同。
+    Device device = Device::kCPU;
+};
 
 using BlockId = std::size_t;
 
@@ -41,17 +55,11 @@ private:
 // 按预算创建并持有 K/V 块。
 class BlockManager {
 public:
-    // budget_bytes 是设备分配预算，包含每块的对齐开销；block_size 以 token 为单位。
-    // kv_width 是一个 token 在本设备单层的 K 向量宽度，V 的宽度相同。
-    BlockManager(std::size_t budget_bytes, std::size_t block_size, int num_layers, int kv_width,
-                 Dtype dtype, Device device);
+    explicit BlockManager(const BlockManagerConfig& config);
     BlockManager(const BlockManager&) = delete;
     BlockManager& operator=(const BlockManager&) = delete;
 
     std::size_t block_size() const noexcept;
-    int num_layers() const noexcept { return num_layers_; }
-    int kv_width() const noexcept { return kv_width_; }
-    Dtype dtype() const noexcept { return dtype_; }
     Device device() const noexcept { return device_; }
     // 借用已认领的 FP32 块。历史整块只读，之后的块必须可写。
     std::vector<float*> block_addresses(const std::vector<BlockId>& block_ids, std::size_t kv_len) const;
@@ -78,9 +86,6 @@ public:
                                        const std::vector<std::int32_t>& block_token_ids) const;
 
 private:
-    int num_layers_;
-    int kv_width_;
-    Dtype dtype_;
     Device device_;
     std::size_t block_stride_bytes_;
     DataPtr storage_;           // 整个 KV 池只分配一次，页起点由块号和字节步长计算。

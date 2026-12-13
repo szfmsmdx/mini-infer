@@ -9,74 +9,62 @@
 #include "inference/block_manager.h"
 #include "inference/scheduler.h"
 #include "inference/worker.h"
-#include "mini_infer/inference/model_output.h"
 
 namespace mtensor {
-namespace {
-
-std::vector<GeneratedToken> CollectGeneratedTokens(const ModelOutput& output) {
-    std::vector<GeneratedToken> tokens;
-    tokens.reserve(output.batches.size());
-    for (const auto& item : output.batches) {
-        if (item.sample_token.has_value()) {
-            tokens.push_back({item.req_id, *item.sample_token});
-        }
-    }
-    return tokens;
-}
-
-} // namespace
 
 Engine StartEngine(const std::filesystem::path& config_path) {
     const auto root = ReadYamlConfig(config_path);
-    const auto config = InferenceConfig::load_from_yaml(GetNode(root, "setting"));
-    const auto base_model = GetNode(GetNode(root, "model_spec"), "base_model");
-    const auto model_path = ReadPath(base_model, "model_dir", config_path);
-    return Engine(model_path, config);
+    const auto inference_config = LoadInferenceConfig(GetNode(root, "setting"));
+    const auto model_config = LoadModelConfig(GetNode(root, "model_spec"), config_path);
+    return Engine(inference_config, model_config);
 }
 
-Engine::Engine(const std::filesystem::path& model_path, const InferenceConfig& config)
-    : config_(config) {
-    config_.validate();
-    worker_ = std::make_unique<Worker>(model_path, static_cast<int>(config_.max_batch_size), config_.device);
-    const auto& model_config = worker_->model_config();
-    config_.max_seq_len = std::min(config_.max_seq_len, static_cast<std::size_t>(model_config.context_length));
-    const auto budget_bytes = worker_->compute_kv_cache_budget(config_.max_seq_len, config_.block_size,
-                                                               config_.kv_cache_ratio);
-    blocks_ = std::make_unique<BlockManager>(budget_bytes, config_.block_size, model_config.layers,
-                                             model_config.num_key_value_heads * model_config.head_dim,
-                                             Dtype::kFloat32, config_.device);
-    scheduler_ = std::make_unique<Scheduler>(*blocks_, config_.max_batch_size);
+Engine::Engine(const InferenceConfig& inference_config, const ModelConfig& model_config) {
+    inference_config.validate();
+    const auto common_model_config = GetCommonModelConfig(model_config);
+    max_seq_len_ = std::min<std::size_t>(inference_config.max_seq_len, common_model_config.context_length);
+
+    // 未支持分块 prefill 时，单轮预算必须能容纳一条完整序列，
+    // 保证请求被抢占后即使没有命中前缀缓存，也能重新计算。
+    if (inference_config.scheduler_config.max_batched_tokens < max_seq_len_) {
+        throw std::invalid_argument(
+            "max_batched_tokens must be at least max_seq_len");
+    }
+
+    vocab_size_ = common_model_config.vocab_size;
+
+    worker_ = std::make_unique<Worker>(inference_config, model_config);
+    const auto budget_bytes = worker_->compute_kv_cache_budget();
+    const BlockManagerConfig block_manager_config(inference_config, common_model_config, budget_bytes);
+    scheduler_ = std::make_unique<Scheduler>(inference_config.scheduler_config, block_manager_config);
 }
 
 Engine::~Engine() = default;
 
-std::size_t Engine::submit(std::vector<std::int32_t> prompt, std::size_t max_new_token) {
-    if (prompt.size() > config_.max_seq_len) throw std::length_error("Prompt exceeds the context limit");
-    const auto vocab_size = worker_->model_config().vocab_size;
+RequestResult Engine::submit(std::vector<std::int32_t> prompt, std::size_t max_new_token) {
+    if (prompt.size() > max_seq_len_) return RequestResult::error("Prompt exceeds the context limit");
     for (const auto token : prompt) {
-        if (token < 0 || token >= vocab_size) throw std::out_of_range("Prompt token is outside the vocabulary");
+        if (token < 0 || token >= vocab_size_) return RequestResult::error("Prompt token is outside the vocabulary");
     }
-    const auto limit = std::min(max_new_token, config_.max_seq_len - prompt.size());
+    const auto limit = std::min(max_new_token, max_seq_len_ - prompt.size());
     return scheduler_->add_request(std::move(prompt), limit);
 }
 
-void Engine::cancel(std::size_t req_id) {
-    scheduler_->cancel(req_id);
+std::optional<RequestResult> Engine::cancel(RequestId req_id) {
+    return scheduler_->cancel(req_id);
 }
 
 bool Engine::has_unfinished_requests() const {
     return scheduler_->has_unfinished_requests();
 }
 
-std::vector<GeneratedToken> Engine::step() {
-    const auto input = scheduler_->schedule();
-    if (input.batches().empty()) return {};
-
-    const auto output = worker_->execute(input);
-    auto tokens = CollectGeneratedTokens(output);
-    scheduler_->update_from_output(input, output);
-    return tokens;
+std::vector<RequestResult> Engine::step() {
+    std::vector<RequestResult> results;
+    const auto input = scheduler_->schedule(results);
+    if (!input.batches().empty()) {
+        scheduler_->update_from_output(input, worker_->execute(input), results);
+    }
+    return results;
 }
 
 } // namespace mtensor

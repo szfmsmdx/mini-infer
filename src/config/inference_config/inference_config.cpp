@@ -1,4 +1,3 @@
-#include <cstddef>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -8,22 +7,26 @@
 
 namespace mtensor {
 
-InferenceConfig InferenceConfig::load_from_yaml(const YAML::Node& setting) {
+InferenceConfig LoadInferenceConfig(const YAML::Node& setting) {
     const auto scheduler = GetNode(setting, "scheduler");
-    const auto generation = GetNode(setting, "generation");
 
     InferenceConfig config;
-    config.max_batch_size = GetNode(scheduler, "max_batch_size").as<std::size_t>();
-    config.max_new_token = GetNode(generation, "max_new_token").as<std::size_t>();
-    if (const auto max_seq_len = scheduler["max_seq_len"]) {
+    config.scheduler_config.max_batch_size = GetNode(scheduler, "max_batch_size").as<std::size_t>();
+    if (const auto max_batched_tokens = scheduler["max_batched_tokens"]) {
+        config.scheduler_config.max_batched_tokens = max_batched_tokens.as<std::size_t>();
+    }
+    if (const auto generation = setting["generation"]) {
+        config.max_new_token = GetNode(generation, "max_new_token").as<std::size_t>();
+    }
+    if (const auto max_seq_len = setting["max_seq_len"]) {
         config.max_seq_len = max_seq_len.as<std::size_t>();
     }
-    if (const auto block_manager = setting["block_manager"]) {
+    if (const auto block_manager = scheduler["block_manager"]) {
         if (const auto block_size = block_manager["block_size"]) {
-            config.block_size = block_size.as<std::size_t>();
+            config.cache_config.block_size = block_size.as<std::size_t>();
         }
         if (const auto ratio = block_manager["kv_cache_ratio"]) {
-            config.kv_cache_ratio = ratio.as<double>();
+            config.cache_config.kv_cache_ratio = ratio.as<double>();
         }
     }
     if (const auto device = setting["device"]) {
@@ -37,15 +40,24 @@ InferenceConfig InferenceConfig::load_from_yaml(const YAML::Node& setting) {
     return config;
 }
 
-void InferenceConfig::validate() const {
-    if (max_seq_len == 0) throw std::invalid_argument("max_seq_len must be positive");
+void SchedulerConfig::validate() const {
+    if (max_batch_size == 0 || max_batch_size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("max_batch_size must be in [1, INT_MAX]");
+    }
+    if (max_batched_tokens == 0) throw std::invalid_argument("max_batched_tokens must be positive");
+}
+
+void CacheConfig::validate() const {
     if (block_size == 0) throw std::invalid_argument("block_size must be positive");
     if (!(kv_cache_ratio > 0 && kv_cache_ratio <= 1)) {
         throw std::invalid_argument("kv_cache_ratio must be in (0, 1]");
     }
-    if (max_batch_size == 0 || max_batch_size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        throw std::invalid_argument("max_batch_size must be in [1, INT_MAX]");
-    }
+}
+
+void InferenceConfig::validate() const {
+    if (max_seq_len == 0) throw std::invalid_argument("max_seq_len must be positive");
+    scheduler_config.validate();
+    cache_config.validate();
 #ifndef ENABLE_CUDA
     if (device == Device::kCUDA) throw std::invalid_argument("device cuda requires a CUDA build");
 #endif
