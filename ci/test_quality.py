@@ -68,9 +68,23 @@ class CoveragePolicy(unittest.TestCase):
     def test_unmeasured_sources(self):
         files = {"src/a.cpp": {5: True}}
         self.assertEqual(quality.assess(files, {}), (1, 1, 0, 0, [], False))
-        for name in ("src/unused.cpp", "include/new.h", "src/backend/cuda/kernel.cu"):
+        for name in ("src/unused.cpp", "src/backend/cuda/kernel.cu", "include/kernel.cuh"):
             with self.subTest(name=name):
                 self.assertEqual(quality.assess(files, {name: [[1, 3]]}), (1, 1, 0, 3, [name], True))
+
+    def test_unmeasured_headers_do_not_dilute_patch_coverage(self):
+        files = {"src/a.cpp": {5: True}, "include/empty.hpp": {}}
+        headers = {"include/new.h": [[1, 14]], "include/empty.hpp": [[2, 4]]}
+        self.assertEqual(quality.assess(files, headers), (1, 1, 0, 0, [], False))
+        changed = {**headers, "src/a.cpp": [[5, 5]]}
+        self.assertEqual(quality.assess(files, changed), (1, 1, 1, 1, [], False))
+
+    def test_header_counts_measured_lines_and_unmeasured_cuda_lines_once(self):
+        files = {"include/inline.h": {2: True, 3: False, 8: True}}
+        changed = {"include/inline.h": [[1, 5]], "src/mixed.hpp": [[1, 6]]}
+        cuda = {"include/inline.h": {2, 4}, "src/mixed.hpp": {3}}
+        self.assertEqual(quality.assess(files, changed, cuda),
+                         (2, 3, 1, 4, ["include/inline.h", "src/mixed.hpp"], True))
 
     def test_cuda_uses_the_same_patch_threshold(self):
         files = {"src/cpu.cpp": dict.fromkeys(range(1, 8), True)}
