@@ -17,10 +17,10 @@ namespace fs = std::filesystem;
 
 std::unique_ptr<Model> LoadModel(const std::filesystem::path& path, Device device) {
     const auto config_file = path.filename() == "config.json" ? path : path / "config.json";
-    return LoadCausalLM(config_file.parent_path(), CommonModelConfig::load_from_json(config_file), device);
+    return LoadCausalLM(LoadModelConfig(config_file), device);
 }
 
-std::unique_ptr<CausalLM> LoadCausalLM(const fs::path& model_dir, const ModelConfig& config, Device device) {
+std::unique_ptr<CausalLM> LoadCausalLM(const ModelConfig& config, Device device) {
     NoGradGuard no_grad;
     std::unique_ptr<CausalLM> model;
     if (const auto* gpt = std::get_if<GPTConfig>(&config)) {
@@ -28,7 +28,8 @@ std::unique_ptr<CausalLM> LoadCausalLM(const fs::path& model_dir, const ModelCon
     } else {
         model = std::make_unique<Llama>(std::get<LlamaConfig>(config), device);
     }
-    model->load_weights(model_dir / "model.safetensors");
+    const auto weight_path = std::visit([](const auto& value) { return value.model_dir / "model.safetensors"; }, config);
+    model->load_weights(weight_path);
     return model;
 }
 

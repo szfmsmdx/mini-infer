@@ -16,28 +16,23 @@
 #include "inference/scheduler.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/config/inference_config/inference_config.h"
+#include "mini_infer/config/inference_config/sampling_config.h"
 #include "mini_infer/nn/models/model.h"
 #include "mini_infer/tokenizer/tokenizer.h"
 
-inline constexpr std::size_t kGPTBlockSize = 16;
-
-inline mtensor::BlockManagerConfig MakeGPTBlockManagerConfig(const mtensor::CommonModelConfig& config,
-                                                             std::size_t num_blocks, mtensor::Device device) {
+inline mtensor::BlockManagerConfig MakeGPTBlockManagerConfig(const mtensor::InferenceConfig& inference_config,
+                                                             const mtensor::CommonModelConfig& model_config,
+                                                             std::size_t num_blocks) {
     using namespace mtensor;
-    const int kv_dim = config.num_key_value_heads * config.head_dim;
-    const auto block_bytes = 2 * kGPTBlockSize * config.layers * kv_dim * dtype_size(Dtype::kFloat32);
-    BlockManagerConfig blocks;
-    blocks.block_size = kGPTBlockSize;
-    blocks.budget_bytes = num_blocks * AlignBlockSize(device, block_bytes);
-    blocks.num_layers = config.layers;
-    blocks.kv_width = kv_dim;
-    blocks.device = device;
-    return blocks;
+    const int kv_dim = model_config.num_key_value_heads * model_config.head_dim;
+    const auto block_bytes = 2 * inference_config.cache_config.block_size * model_config.layers * kv_dim * sizeof(float);
+    const auto budget_bytes = num_blocks * AlignBlockSize(inference_config.device, block_bytes);
+    return BlockManagerConfig(inference_config, model_config, budget_bytes);
 }
 
 inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenizer& tokenizer,
                                               const std::string& prompt, const mtensor::InferenceConfig& inference,
-                                              std::mt19937& rng) {
+                                              const mtensor::SamplingConfig& sampling_config, std::mt19937& rng) {
     using namespace mtensor;
     NogradNode no_grad;
     auto tokens = tokenizer.encode(prompt);
@@ -46,10 +41,11 @@ inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mt
         std::cerr << "Enter a prompt\n";
         return std::nullopt;
     }
-    const auto model_config = GetCommonModelConfig(inference.worker_config.model_config);
+    const auto model_config = GetCommonModelConfig(model.config());
     const auto context = std::min(inference.max_seq_len, static_cast<std::size_t>(model_config.context_length));
-    const auto blocks = MakeGPTBlockManagerConfig(model_config, (context - 1) / kGPTBlockSize + 1, inference.worker_config.device);
-    Scheduler scheduler(SchedulerConfig{1, inference.scheduler_config.max_batched_tokens, blocks});
+    const auto num_blocks = (context - 1) / inference.cache_config.block_size + 1;
+    const auto blocks = MakeGPTBlockManagerConfig(inference, model_config, num_blocks);
+    Scheduler scheduler(inference.scheduler_config, blocks);
     const int vocab = tokenizer.vocab_size();
     std::vector<double> weights(vocab);
 
@@ -89,7 +85,7 @@ inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mt
             }
             std::discrete_distribution<std::int32_t> sample(weights.begin(), weights.end());
             const auto token = sample(rng);
-            const bool is_eos = inference.worker_config.sampling_config.is_eos(token);
+            const bool is_eos = sampling_config.is_eos(token);
             scheduler.update_from_output(input, ModelOutput{{{item.req_id().value(), logits, token, is_eos}}}, results);
             if (is_eos) return tokenizer.decode({tokens.begin() + prompt_length, tokens.end()});
             tokens.push_back(token);

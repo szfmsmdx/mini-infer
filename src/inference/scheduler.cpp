@@ -26,10 +26,10 @@ void AddToBatch(std::vector<ModelInputItem>& batches, const Request& request, co
 
 } // namespace
 
-Scheduler::Scheduler(const SchedulerConfig& config) {
-    config.validate();
-    config_ = config;
-    cache_manager_.emplace(config.block_manager_config);
+Scheduler::Scheduler(const SchedulerConfig& scheduler_config, const BlockManagerConfig& block_manager_config)
+    : config_(scheduler_config) {
+    config_.validate();
+    cache_manager_.emplace(block_manager_config);
 }
 
 RequestResult Scheduler::add_request(std::vector<std::int32_t> prompt, std::size_t max_new_token) {
@@ -74,9 +74,6 @@ RequestResult Scheduler::preempt() {
 ModelInput Scheduler::schedule(std::vector<RequestResult>& results) {
     results.clear();
     const auto& block_manager = cache_manager_->block_manager();
-    if (block_manager.dtype() != Dtype::kFloat32) {
-        throw std::invalid_argument("Scheduler paged inference requires FP32 KV blocks");
-    }
     std::vector<ModelInputItem> batches;
     auto remaining_tokens = config_.max_batched_tokens;
 
@@ -114,7 +111,8 @@ ModelInput Scheduler::schedule(std::vector<RequestResult>& results) {
             if (!batches.empty()) break; // 先执行已选请求，下轮重新查前缀。
             // 空批次拥有整轮预算；不分块 prefill 时，这条请求无法执行。
             auto failure = RequestResult::error("Prefill needs " + std::to_string(scheduled_tokens) +
-                " tokens, max_batched_tokens is " + std::to_string(config_.max_batched_tokens), request.req_id());
+                                                    " tokens, max_batched_tokens is " + std::to_string(config_.max_batched_tokens),
+                                                request.req_id());
             request.status_ = failure.status;
             results.push_back(std::move(failure));
             waiting_queue_.pop_front();

@@ -85,7 +85,13 @@ void CheckBlockPoolStorage(Device device) {
     const auto before = stats();
     {
         // 每页 64 字节；CUDA 页起点按 256 字节对齐。
-        BlockManager blocks(512, kBlockSize, 1, 2, Dtype::kFloat32, device);
+        BlockManagerConfig block_manager_config;
+        block_manager_config.block_size = kBlockSize;
+        block_manager_config.budget_bytes = 512;
+        block_manager_config.num_layers = 1;
+        block_manager_config.kv_width = 2;
+        block_manager_config.device = device;
+        BlockManager blocks(block_manager_config);
         const std::size_t stride = device == Device::kCPU ? 64 : 256;
         Check(blocks.num_blocks() == 512 / stride, "profile budget includes block alignment");
         const auto ids = blocks.allocate_block(blocks.num_blocks()).value();
@@ -127,42 +133,43 @@ void CheckBlockNear(const BlockManagerConfig& config, const float* actual, const
 
 void CheckConfig(const std::filesystem::path& path) {
     const auto root = ReadYamlConfig(path);
-    const auto inference = InferenceConfig::load_from_yaml(GetNode(root, "setting"));
-    Check(inference.worker_config.device == Device::kCPU && inference.max_new_token == 16 &&
+    const auto inference = LoadInferenceConfig(GetNode(root, "setting"));
+    Check(inference.device == Device::kCPU && inference.max_new_token == 16 &&
               inference.scheduler_config.max_batch_size == 4 && inference.scheduler_config.max_batched_tokens == 64 &&
-              inference.scheduler_config.block_manager_config.block_size == 16 && inference.scheduler_config.block_manager_config.kv_cache_ratio == 0.01,
+              inference.cache_config.block_size == 8 && inference.cache_config.kv_cache_ratio == 0.25,
           "YAML inference options");
 
-    const auto setting = YAML::Load("{scheduler: {max_batch_size: 1}, generation: {max_new_token: 0}}");
-    const auto defaults = InferenceConfig::load_from_yaml(setting);
+    const auto setting = YAML::Load("{scheduler: {max_batch_size: 1}}");
+    const auto defaults = LoadInferenceConfig(setting);
     Check(defaults.scheduler_config.max_batched_tokens == std::numeric_limits<std::size_t>::max(), "optional step token budget");
     Check(defaults.max_seq_len == std::numeric_limits<std::size_t>::max() && defaults.max_new_token == 0 &&
-              defaults.scheduler_config.block_manager_config.kv_cache_ratio == 0.9,
+              defaults.cache_config.block_size == 16 && defaults.cache_config.kv_cache_ratio == 0.9,
           "inference defaults");
     auto custom = YAML::Clone(setting);
     custom["max_seq_len"] = 32;
-    Check(InferenceConfig::load_from_yaml(custom).max_seq_len == 32, "engine sequence length cap");
+    Check(LoadInferenceConfig(custom).max_seq_len == 32, "engine sequence length cap");
     auto invalid_budget = YAML::Clone(setting);
     invalid_budget["scheduler"]["max_batched_tokens"] = 0;
-    CheckThrows<std::invalid_argument>([&] { InferenceConfig::load_from_yaml(invalid_budget); }, "zero step token budget");
+    CheckThrows<std::invalid_argument>([&] { LoadInferenceConfig(invalid_budget); }, "zero step token budget");
     custom["scheduler"]["block_manager"]["block_size"] = 8;
     custom["scheduler"]["block_manager"]["kv_cache_ratio"] = 0.75;
-    const auto block_manager = InferenceConfig::load_from_yaml(custom).scheduler_config.block_manager_config;
-    Check(block_manager.block_size == 8 && block_manager.kv_cache_ratio == 0.75, "scheduler block manager options");
+    const auto custom_config = LoadInferenceConfig(custom);
+    Check(custom_config.cache_config.block_size == 8 && custom_config.cache_config.kv_cache_ratio == 0.75,
+          "cache options");
     for (const double invalid_ratio : {0.0, -0.25, 1.01, std::numeric_limits<double>::quiet_NaN()}) {
         auto invalid = defaults;
-        invalid.scheduler_config.block_manager_config.kv_cache_ratio = invalid_ratio;
+        invalid.cache_config.kv_cache_ratio = invalid_ratio;
         CheckThrows<std::invalid_argument>([&] { invalid.validate(); }, "invalid KV cache ratio");
     }
     custom["scheduler"]["block_manager"]["block_size"] = 0;
-    CheckThrows<std::invalid_argument>([&] { InferenceConfig::load_from_yaml(custom); }, "zero block size");
+    CheckThrows<std::invalid_argument>([&] { LoadInferenceConfig(custom); }, "zero block size");
     CheckThrows<std::runtime_error>([&] { ReadYamlConfig(path.string() + ".missing"); }, "missing YAML file");
     CheckThrows<std::invalid_argument>([&] { GetNode(root, "missing"); }, "missing YAML key");
     CheckThrows<std::invalid_argument>([] { GetNode(YAML::Load("[1, 2]"), "setting"); }, "YAML parent must be a mapping");
     CheckThrows<std::invalid_argument>([&] {
         auto invalid = YAML::Clone(setting);
         invalid["scheduler"]["max_batch_size"] = 0;
-        InferenceConfig::load_from_yaml(invalid);
+        LoadInferenceConfig(invalid);
     },
                                        "zero batch size");
     auto batch_limit = defaults;
@@ -173,7 +180,7 @@ void CheckConfig(const std::filesystem::path& path) {
     CheckThrows<std::invalid_argument>([&] {
         auto invalid = YAML::Clone(setting);
         invalid["device"] = "gpu";
-        InferenceConfig::load_from_yaml(invalid);
+        LoadInferenceConfig(invalid);
     },
                                        "unsupported device");
 }
@@ -268,10 +275,8 @@ void CheckPagedBatchForward(Device device) {
     NogradNode no_grad;
     const GPTConfig config{16, 8, 8, 2, 2};
     GPT model(config, device, 7);
-    SchedulerConfig scheduler_config;
-    scheduler_config.max_batch_size = 2;
-    scheduler_config.block_manager_config = MakeBlockManagerConfig(config, 3, device);
-    Scheduler scheduler(scheduler_config);
+    const SchedulerConfig scheduler_config{2};
+    Scheduler scheduler(scheduler_config, MakeBlockManagerConfig(config, 3, device));
     std::vector<RequestResult> results;
 
     const std::vector<std::int32_t> prefill{2, 4, 5, 7, 3, 6, 8, 10};
@@ -399,7 +404,7 @@ void CheckPagedGPTBackward(Device device) {
 
 int main(int argc, char* argv[]) {
     try {
-        Check(argc == 2 || argc == 3, "expected path to GPT YAML config and optional CUDA device");
+        Check(argc == 2 || argc == 3, "expected path to inference YAML config and optional CUDA device");
         Device device = Device::kCPU;
 #ifdef ENABLE_CUDA
         if (argc == 3) {

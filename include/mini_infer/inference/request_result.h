@@ -9,7 +9,11 @@ namespace mtensor {
 
 using RequestId = std::size_t;
 
-enum class RequestStatus { kWaiting, kRunning, kSuccess, kError, kCancelled };
+enum class RequestStatus { kWaiting,
+                           kRunning,
+                           kSuccess,
+                           kError,
+                           kCancelled };
 
 struct RequestResult {
     std::optional<RequestId> req_id; // 提交被拒绝时没有 ID。

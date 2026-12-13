@@ -14,15 +14,18 @@
 
 namespace mtensor {
 
-Worker::Worker(const WorkerConfig& config)
-    : config_(config), model_config_(GetCommonModelConfig(config.model_config)),
-      model_(LoadCausalLM(model_config_.model_dir, config.model_config, config.device)),
-      logits_buffer_({config.max_batch_size, model_config_.vocab_size}, Dtype::kFloat32, config.device) {}
+Worker::Worker(const InferenceConfig& inference_config, const ModelConfig& model_config)
+    : inference_config_(inference_config), model_config_(GetCommonModelConfig(model_config)),
+      sampling_config_(SamplingConfig::load_from_model(model_config_)),
+      model_(LoadCausalLM(model_config, inference_config.device)),
+      logits_buffer_({static_cast<int>(inference_config.scheduler_config.max_batch_size), model_config_.vocab_size},
+                     Dtype::kFloat32, inference_config.device) {}
 
-std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size, std::size_t max_batched_tokens) {
+std::size_t Worker::profile_run() {
     // 先按满批估算：每条序列取有效上下文长度，试跑的总 token 数不能超过 ModelInput 的 int 范围。
-    const auto prefill_len = std::min<std::size_t>(max_seq_len, model_config_.context_length);
+    const auto prefill_len = std::min<std::size_t>(inference_config_.max_seq_len, model_config_.context_length);
     const auto max_batch_size = logits_buffer_.size(0);
+    const auto max_batched_tokens = inference_config_.scheduler_config.max_batched_tokens;
     const auto full_batch_tokens = static_cast<std::uint64_t>(prefill_len) * max_batch_size;
     const auto profile_tokens = std::min<std::uint64_t>(full_batch_tokens, max_batched_tokens);
     if (profile_tokens == 0 || profile_tokens > std::numeric_limits<int>::max()) {
@@ -39,19 +42,19 @@ std::size_t Worker::profile_run(std::size_t max_seq_len, std::size_t block_size,
 
     // 在峰值统计范围内构造输入并跑一次前向，把输入张量的分配也计入设备内存峰值。
     NoGradGuard no_grad;
-    return MeasureDeviceMemoryPeak(config_.device, [&] {
+    return MeasureDeviceMemoryPeak(inference_config_.device, [&] {
         std::vector<ModelInputItem> batches;
         batches.reserve(batch_size);
         for (int i = 0; i < batch_size; ++i) {
             const auto len = (i == batch_size - 1 && tail_tokens != 0) ? tail_tokens : prefill_len;
-            Tensor ids({static_cast<int>(len)}, Dtype::kInt32, config_.device);
+            Tensor ids({static_cast<int>(len)}, Dtype::kInt32, inference_config_.device);
             ids.zero_();
             batches.emplace_back(std::move(ids), 0, std::vector<float*>{}, false);
         }
 
         // 试跑时还没有 KV 块池，只传块大小，供注意力后端估算页表空间。
         ModelInput input(std::move(batches));
-        input.profile_block_size_ = block_size;
+        input.profile_block_size_ = inference_config_.cache_config.block_size;
         model_->forward(input);
     });
 }
@@ -62,10 +65,10 @@ std::size_t ComputeKVCacheBudget(std::size_t available_bytes, std::size_t peak_b
     return kv_cache_ratio == 1 ? remaining : static_cast<std::size_t>(remaining * kv_cache_ratio);
 }
 
-std::size_t Worker::compute_kv_cache_budget(std::size_t max_seq_len, std::size_t block_size,
-                                            std::size_t max_batched_tokens, double kv_cache_ratio) {
-    const auto peak = profile_run(max_seq_len, block_size, max_batched_tokens);
-    return ComputeKVCacheBudget(AvailableDeviceMemoryBytes(config_.device), peak, kv_cache_ratio);
+std::size_t Worker::compute_kv_cache_budget() {
+    const auto peak = profile_run();
+    return ComputeKVCacheBudget(AvailableDeviceMemoryBytes(inference_config_.device), peak,
+                                inference_config_.cache_config.kv_cache_ratio);
 }
 
 ModelOutput Worker::execute(const ModelInput& input) {
@@ -102,7 +105,7 @@ ModelOutput Worker::execute(const ModelInput& input) {
         for (std::size_t i = 0; i < sample_rows.size(); ++i) {
             auto& item = output.batches[sample_rows[i]];
             item.sample_token = ids[i];
-            item.is_eos = config_.sampling_config.is_eos(ids[i]);
+            item.is_eos = sampling_config_.is_eos(ids[i]);
         }
     }
     return output;

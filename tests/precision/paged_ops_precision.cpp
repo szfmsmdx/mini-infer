@@ -56,8 +56,14 @@ json PackedRoPE(Device device, bool interleaved = true) {
 json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dtype dtype = Dtype::kFloat32) {
     constexpr int head_dim = kChannels / kHeads;
     const int q_dim = heads * head_dim, kv_dim = kv_heads * head_dim;
-    const auto page_bytes = 2 * kBlockSize * kv_dim * dtype_size(Dtype::kFloat32);
-    BlockManager blocks(3 * AlignBlockSize(device, page_bytes), kBlockSize, 1, kv_dim, Dtype::kFloat32, device);
+    const auto page_bytes = 2 * kBlockSize * kv_dim * sizeof(float);
+    BlockManagerConfig block_manager_config;
+    block_manager_config.block_size = kBlockSize;
+    block_manager_config.budget_bytes = 3 * AlignBlockSize(device, page_bytes);
+    block_manager_config.num_layers = 1;
+    block_manager_config.kv_width = kv_dim;
+    block_manager_config.device = device;
+    BlockManager blocks(block_manager_config);
     const auto first = blocks.block_addresses(blocks.allocate_block(2).value(), 0);
     const auto second = blocks.block_addresses(blocks.allocate_block(1).value(), 0);
     const Tensor prefix_k = Matrix(5, 3, device, kv_dim);
@@ -88,8 +94,13 @@ json PagedGPT(Device device) {
     const std::vector<std::int32_t> ids{2, 4, 5, 7, 3, 6};
     const Tensor tokens(ids.data(), {static_cast<int>(ids.size())}, Dtype::kInt32, device);
     constexpr auto plane = kBlockSize * kChannels;
-    BlockManager blocks(3 * AlignBlockSize(device, 2 * config.layers * plane * sizeof(float)), kBlockSize, config.layers,
-                        kChannels, Dtype::kFloat32, device);
+    BlockManagerConfig block_manager_config;
+    block_manager_config.block_size = kBlockSize;
+    block_manager_config.budget_bytes = 3 * AlignBlockSize(device, 2 * config.layers * plane * sizeof(float));
+    block_manager_config.num_layers = config.layers;
+    block_manager_config.kv_width = kChannels;
+    block_manager_config.device = device;
+    BlockManager blocks(block_manager_config);
     const auto allocated = blocks.allocate_block(3).value();
     // 逻辑页 0、1 分别写到物理块 2、0，块 1 不参与前向。
     const auto pages = blocks.block_addresses({allocated[2], allocated[0]}, 0);

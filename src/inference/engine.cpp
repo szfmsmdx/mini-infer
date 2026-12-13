@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include "mini_infer/inference/engine.h"
 #include "mini_infer/config/config_parser.h"
+#include "inference/block_manager.h"
 #include "inference/scheduler.h"
 #include "inference/worker.h"
 
@@ -12,47 +14,39 @@ namespace mtensor {
 
 Engine StartEngine(const std::filesystem::path& config_path) {
     const auto root = ReadYamlConfig(config_path);
-    const auto inference_config = InferenceConfig::load_from_yaml(GetNode(root, "setting"));
-    const auto model_config = CommonModelConfig::load_from_yaml(GetNode(root, "model_spec"), config_path);
+    const auto inference_config = LoadInferenceConfig(GetNode(root, "setting"));
+    const auto model_config = LoadModelConfig(GetNode(root, "model_spec"), config_path);
     return Engine(inference_config, model_config);
 }
 
-Engine::Engine(const InferenceConfig& inference_config, const ModelConfig& model_config)
-    : config_(inference_config), model_config_(GetCommonModelConfig(model_config)) {
-    config_.validate();
-    config_.max_seq_len = std::min(config_.max_seq_len, static_cast<std::size_t>(model_config_.context_length));
-    worker_ = std::make_unique<Worker>(init_worker_config(model_config));
-    scheduler_ = std::make_unique<Scheduler>(init_scheduler_config());
-}
+Engine::Engine(const InferenceConfig& inference_config, const ModelConfig& model_config) {
+    inference_config.validate();
+    const auto common_model_config = GetCommonModelConfig(model_config);
+    max_seq_len_ = std::min<std::size_t>(inference_config.max_seq_len, common_model_config.context_length);
 
-WorkerConfig Engine::init_worker_config(const ModelConfig& model_config) const {
-    auto worker_config = config_.worker_config;
-    worker_config.set_model_config(model_config);
-    worker_config.max_batch_size = static_cast<int>(config_.scheduler_config.max_batch_size);
-    return worker_config;
-}
+    // 未支持分块 prefill 时，单轮预算必须能容纳一条完整序列，
+    // 保证请求被抢占后即使没有命中前缀缓存，也能重新计算。
+    if (inference_config.scheduler_config.max_batched_tokens < max_seq_len_) {
+        throw std::invalid_argument(
+            "max_batched_tokens must be at least max_seq_len");
+    }
 
-SchedulerConfig Engine::init_scheduler_config() const {
-    auto scheduler_config = config_.scheduler_config;
-    auto& block_manager_config = scheduler_config.block_manager_config;
-    block_manager_config.budget_bytes = worker_->compute_kv_cache_budget(
-        config_.max_seq_len, block_manager_config.block_size,
-        scheduler_config.max_batched_tokens, block_manager_config.kv_cache_ratio);
-    block_manager_config.num_layers = model_config_.layers;
-    block_manager_config.kv_width = model_config_.num_key_value_heads * model_config_.head_dim;
-    block_manager_config.device = config_.worker_config.device;
-    return scheduler_config;
+    vocab_size_ = common_model_config.vocab_size;
+
+    worker_ = std::make_unique<Worker>(inference_config, model_config);
+    const auto budget_bytes = worker_->compute_kv_cache_budget();
+    const BlockManagerConfig block_manager_config(inference_config, common_model_config, budget_bytes);
+    scheduler_ = std::make_unique<Scheduler>(inference_config.scheduler_config, block_manager_config);
 }
 
 Engine::~Engine() = default;
 
 RequestResult Engine::submit(std::vector<std::int32_t> prompt, std::size_t max_new_token) {
-    if (prompt.size() > config_.max_seq_len) return RequestResult::error("Prompt exceeds the context limit");
-    const auto vocab_size = model_config_.vocab_size;
+    if (prompt.size() > max_seq_len_) return RequestResult::error("Prompt exceeds the context limit");
     for (const auto token : prompt) {
-        if (token < 0 || token >= vocab_size) return RequestResult::error("Prompt token is outside the vocabulary");
+        if (token < 0 || token >= vocab_size_) return RequestResult::error("Prompt token is outside the vocabulary");
     }
-    const auto limit = std::min(max_new_token, config_.max_seq_len - prompt.size());
+    const auto limit = std::min(max_new_token, max_seq_len_ - prompt.size());
     return scheduler_->add_request(std::move(prompt), limit);
 }
 

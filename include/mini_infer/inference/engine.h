@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "mini_infer/config/inference_config/inference_config.h"
+#include "mini_infer/config/model_config/model_config.h"
 #include "mini_infer/inference/request_result.h"
 
 namespace mtensor {
@@ -30,11 +31,8 @@ public:
     std::vector<RequestResult> step();
 
 private:
-    WorkerConfig init_worker_config(const ModelConfig& model_config) const;
-    SchedulerConfig init_scheduler_config() const;
-
-    InferenceConfig config_;
-    CommonModelConfig model_config_;
+    std::size_t max_seq_len_;
+    int vocab_size_;
     std::unique_ptr<Scheduler> scheduler_;
     std::unique_ptr<Worker> worker_;
 };

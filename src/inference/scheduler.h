@@ -8,7 +8,7 @@
 
 #include "inference/cache_manager.h"
 #include "inference/request.h"
-#include "mini_infer/config/inference_config/inference_config.h"
+#include "mini_infer/config/inference_config/scheduler_config.h"
 #include "mini_infer/inference/model_input.h"
 #include "mini_infer/inference/model_output.h"
 
@@ -16,7 +16,7 @@ namespace mtensor {
 
 class Scheduler {
 public:
-    explicit Scheduler(const SchedulerConfig& config);
+    Scheduler(const SchedulerConfig& scheduler_config, const BlockManagerConfig& block_manager_config);
 
     // 提交 prompt 时按 KV 总容量限制生成长度，然后创建请求并入队。
     RequestResult add_request(std::vector<std::int32_t> prompt, std::size_t max_new_token);

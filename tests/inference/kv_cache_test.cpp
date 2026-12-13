@@ -19,7 +19,7 @@ using namespace mtensor;
 constexpr std::size_t kBlockSize = 4;
 constexpr int kNumLayers = 2;
 constexpr int kKvWidth = 3;
-constexpr auto kBlockBytes = 2 * kBlockSize * kNumLayers * kKvWidth * dtype_size(Dtype::kFloat32);
+constexpr auto kBlockBytes = 2 * kBlockSize * kNumLayers * kKvWidth * sizeof(float);
 
 void Check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -34,13 +34,6 @@ BlockManagerConfig MakeBlockManagerConfig(std::size_t num_blocks) {
     return config;
 }
 
-SchedulerConfig MakeSchedulerConfig(std::size_t num_blocks, std::size_t max_batch_size = 1) {
-    SchedulerConfig config;
-    config.max_batch_size = max_batch_size;
-    config.block_manager_config = MakeBlockManagerConfig(num_blocks);
-    return config;
-}
-
 void CheckBlockBudget() {
     // 固定 F 和 P，不依赖运行测试时机器还剩多少内存。
     const auto budget = [](std::size_t free) { return ComputeKVCacheBudget(free, 1024, 0.5); };
@@ -49,7 +42,9 @@ void CheckBlockBudget() {
     Check(budget(1031) == 3, "fractional budget rounds down to whole bytes");
     Check(ComputeKVCacheBudget(1031, 1024, 1.0) == 7, "ratio one keeps all remaining bytes");
     const auto make_pool = [&](std::size_t free) {
-        return BlockManager(budget(free), kBlockSize, kNumLayers, kKvWidth, Dtype::kFloat32, Device::kCPU);
+        auto config = MakeBlockManagerConfig(0);
+        config.budget_bytes = budget(free);
+        return BlockManager(config);
     };
     Check(make_pool(1024 + 6 * kBlockBytes + 2).num_blocks() == 3, "discard a partial KV block");
     Check(make_pool(1024 + 2 * kBlockBytes).num_blocks() == 1, "profile leaves exactly one KV block");
@@ -195,7 +190,7 @@ void CheckPrefillCapacity() {
 }
 
 void CheckSchedulerPrefill() {
-    Scheduler scheduler(MakeSchedulerConfig(4, 2));
+    Scheduler scheduler(SchedulerConfig{2}, MakeBlockManagerConfig(4));
     std::vector<RequestResult> results;
     Check(!scheduler.has_unfinished_requests() && scheduler.schedule(results).batches().empty(), "new scheduler is empty");
 
@@ -229,9 +224,7 @@ void CheckPoolReusable(Scheduler& scheduler, std::size_t num_blocks) {
 }
 
 void CheckSchedulerTokenBudget() {
-    auto config = MakeSchedulerConfig(4, 3);
-    config.max_batched_tokens = 6;
-    Scheduler scheduler(config);
+    Scheduler scheduler(SchedulerConfig{3, 6}, MakeBlockManagerConfig(4));
     std::vector<RequestResult> results;
     const auto a = scheduler.add_request({1, 2, 3, 4}, 2).req_id.value();
     const auto b = scheduler.add_request({5, 6, 7}, 1).req_id.value();
@@ -251,9 +244,7 @@ void CheckSchedulerTokenBudget() {
 }
 
 void CheckOversizedPrefill() {
-    auto config = MakeSchedulerConfig(8, 2);
-    config.max_batched_tokens = 6;
-    Scheduler scheduler(config);
+    Scheduler scheduler(SchedulerConfig{2, 6}, MakeBlockManagerConfig(8));
     std::vector<RequestResult> results;
     const auto a = scheduler.add_request({1, 2, 3, 4}, 1).req_id.value();
     const auto b = scheduler.add_request({1, 2, 3, 4, 5, 6, 7}, 1).req_id.value();
@@ -282,7 +273,7 @@ void CheckOversizedPrefill() {
 }
 
 void CheckSchedulerUpdateFromOutput() {
-    Scheduler scheduler(MakeSchedulerConfig(3, 2));
+    Scheduler scheduler(SchedulerConfig{2}, MakeBlockManagerConfig(3));
     std::vector<RequestResult> results;
     const auto generate_id = scheduler.add_request({11, 12, 13}, 2).req_id.value();
     const auto prefill_id = scheduler.add_request({21, 22, 23, 24}, 0).req_id.value();
@@ -295,7 +286,8 @@ void CheckSchedulerUpdateFromOutput() {
     const auto prefill_probe = scheduler.add_request({21, 22, 23, 24, 25}, 0).req_id.value();
     const auto decode = scheduler.schedule(results);
     Check(decode.batches().size() == 2 && decode.batches()[1].req_id() == prefill_probe &&
-              decode.batches()[1].kv_len() == 4, "new prefill reuses the completed prefill-only request's block");
+              decode.batches()[1].kv_len() == 4,
+          "new prefill reuses the completed prefill-only request's block");
     const auto& item = decode.batches().front();
     Check(item.req_id() == generate_id && item.is_decode() && item.kv_len() == 3 && item.num_input_tokens() == 1 &&
               *static_cast<const std::int32_t*>(item.input_ids().data_ptr()) == 14,
@@ -306,13 +298,14 @@ void CheckSchedulerUpdateFromOutput() {
     const auto decode_probe = scheduler.add_request({11, 12, 13, 14, 15}, 0).req_id.value();
     const auto replay = scheduler.schedule(results);
     Check(replay.batches().size() == 1 && replay.batches()[0].req_id() == decode_probe &&
-              replay.batches()[0].kv_len() == 4, "new prefill reuses the block just completed by decode");
+              replay.batches()[0].kv_len() == 4,
+          "new prefill reuses the block just completed by decode");
     scheduler.update_from_output(replay, ModelOutput{{{decode_probe, {}, std::nullopt}}}, results);
     CheckPoolReusable(scheduler, 3);
 }
 
 void CheckSchedulerEos() {
-    Scheduler scheduler(MakeSchedulerConfig(2, 2));
+    Scheduler scheduler(SchedulerConfig{2}, MakeBlockManagerConfig(2));
     std::vector<RequestResult> results;
     const auto a = scheduler.add_request({11}, 3).req_id.value();
     const auto b = scheduler.add_request({2, 21}, 3).req_id.value();
@@ -322,7 +315,8 @@ void CheckSchedulerEos() {
     scheduler.update_from_output(prefill, ModelOutput{{{a, {}, 2, true}, {b, {}, 22}}}, results);
     Check(results.size() == 2 && results[0].req_id == a && results[0].status == RequestStatus::kSuccess &&
               !results[0].token_id && results[1].req_id == b && results[1].status == RequestStatus::kRunning &&
-              results[1].token_id == 22, "only the sampled EOS ends its request");
+              results[1].token_id == 22,
+          "only the sampled EOS ends its request");
 
     const auto decode = scheduler.schedule(results);
     Check(decode.batches().size() == 1 && decode.batches().front().req_id() == b, "only B is scheduled for decode");
@@ -333,7 +327,7 @@ void CheckSchedulerEos() {
 }
 
 void CheckSchedulerCancel() {
-    Scheduler scheduler(MakeSchedulerConfig(2, 3));
+    Scheduler scheduler(SchedulerConfig{3}, MakeBlockManagerConfig(2));
     std::vector<RequestResult> results;
     const auto a = scheduler.add_request({11}, 2).req_id.value();
     const auto b = scheduler.add_request({21}, 2).req_id.value();
@@ -359,7 +353,7 @@ void CheckSchedulerCancel() {
 }
 
 void CheckSchedulerReservesFirstDecodeSlot() {
-    Scheduler scheduler(MakeSchedulerConfig(2, 2));
+    Scheduler scheduler(SchedulerConfig{2}, MakeBlockManagerConfig(2));
     std::vector<RequestResult> results;
     const auto first_id = scheduler.add_request({11, 12, 13, 14}, 2).req_id.value();
     const auto second_id = scheduler.add_request({21, 22, 23, 24}, 2).req_id.value();
@@ -381,7 +375,7 @@ void CheckSchedulerReservesFirstDecodeSlot() {
 }
 
 void CheckSchedulerPreemptsAndReplays() {
-    Scheduler scheduler(MakeSchedulerConfig(4, 2));
+    Scheduler scheduler(SchedulerConfig{2}, MakeBlockManagerConfig(4));
     std::vector<RequestResult> results;
     const auto first_id = scheduler.add_request({11, 12, 13, 14}, 6).req_id.value();
     const auto second_id = scheduler.add_request({21, 22, 23, 24}, 6).req_id.value();
@@ -398,7 +392,8 @@ void CheckSchedulerPreemptsAndReplays() {
               decode.batches().front().kv_len() == 8,
           "the first request crosses the block boundary after preempting the tail");
     Check(results.size() == 1 && results[0].req_id == second_id && results[0].status == RequestStatus::kWaiting &&
-              !results[0].token_id, "preemption returns the running request to Waiting without repeating its token");
+              !results[0].token_id,
+          "preemption returns the running request to Waiting without repeating its token");
     scheduler.update_from_output(decode, ModelOutput{{{first_id, {}, 36}}}, results);
 
     const auto replay = scheduler.schedule(results);
@@ -418,7 +413,7 @@ void CheckSchedulerPreemptsAndReplays() {
 }
 
 void CheckSchedulerPreemptsCurrentTail() {
-    Scheduler scheduler(MakeSchedulerConfig(3, 2));
+    Scheduler scheduler(SchedulerConfig{2}, MakeBlockManagerConfig(3));
     std::vector<RequestResult> results;
     const auto first_id = scheduler.add_request({11, 12, 13, 14}, 3).req_id.value();
     const auto second_id = scheduler.add_request({21, 22, 23}, 3).req_id.value();
@@ -445,7 +440,7 @@ void CheckSchedulerPreemptsCurrentTail() {
 }
 
 void CheckSchedulerLimitsDecodeToPoolCapacity() {
-    Scheduler scheduler(MakeSchedulerConfig(1));
+    Scheduler scheduler(SchedulerConfig{1}, MakeBlockManagerConfig(1));
     std::vector<RequestResult> results;
     const auto id = scheduler.add_request({11, 12, 13}, 3).req_id.value();
     scheduler.update_from_output(scheduler.schedule(results), ModelOutput{{{id, {}, 14}}}, results);
@@ -455,7 +450,7 @@ void CheckSchedulerLimitsDecodeToPoolCapacity() {
 }
 
 void CheckSchedulerSubmissionLimit() {
-    Scheduler scheduler(MakeSchedulerConfig(1));
+    Scheduler scheduler(SchedulerConfig{1}, MakeBlockManagerConfig(1));
     std::vector<RequestResult> results;
     const auto rejected = scheduler.add_request({1, 2, 3, 4, 5}, 1);
     Check(rejected.status == RequestStatus::kError && !rejected.req_id &&

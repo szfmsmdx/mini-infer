@@ -9,18 +9,19 @@
 #include "inference/block_manager.h"
 #include "core/runtime/memory.h"
 #include "mini_infer/config/inference_config/inference_config.h"
+#include "mini_infer/config/model_config/common_model_config.h"
 
 namespace mtensor {
 namespace {
 
-std::size_t BlockBytes(std::size_t block_size, int num_layers, int kv_width, Dtype dtype) {
-    const std::size_t element_bytes = dtype_size(dtype);
-    if (block_size == 0 || num_layers <= 0 || kv_width <= 0 || element_bytes == 0) {
-        throw std::invalid_argument("Invalid KV block dimensions or dtype");
+std::size_t BlockBytes(const BlockManagerConfig& config) {
+    if (config.block_size == 0 || config.num_layers <= 0 || config.kv_width <= 0) {
+        throw std::invalid_argument("Invalid KV block dimensions");
     }
 
-    std::size_t bytes = 2 * element_bytes; // 每个位置同时存 K 和 V。
-    for (std::size_t extent : {block_size, static_cast<std::size_t>(num_layers), static_cast<std::size_t>(kv_width)}) {
+    std::size_t bytes = 2 * sizeof(float); // 每个位置同时存 FP32 的 K 和 V。
+    for (std::size_t extent : {config.block_size, static_cast<std::size_t>(config.num_layers),
+                               static_cast<std::size_t>(config.kv_width)}) {
         if (bytes > std::numeric_limits<std::size_t>::max() / extent) {
             throw std::overflow_error("KV block byte size exceeds size_t");
         }
@@ -70,27 +71,26 @@ void Block::reset() noexcept {
 }
 
 // ----------------------------- Block Manager -----------------------------
-BlockManager::BlockManager(const BlockManagerConfig& config)
-    : BlockManager(config.budget_bytes, config.block_size, config.num_layers, config.kv_width,
-                   Dtype::kFloat32, config.device) {}
+BlockManagerConfig::BlockManagerConfig(const InferenceConfig& inference_config, const CommonModelConfig& model_config,
+                                       std::size_t budget_bytes)
+    : block_size(inference_config.cache_config.block_size), budget_bytes(budget_bytes), num_layers(model_config.layers),
+      kv_width(model_config.num_key_value_heads * model_config.head_dim), device(inference_config.device) {}
 
-BlockManager::BlockManager(std::size_t budget_bytes, std::size_t block_size, int num_layers, int kv_width,
-                           Dtype dtype, Device device)
-    : dtype_(dtype), device_(device),
-      block_stride_bytes_(AlignBlockSize(device, BlockBytes(block_size, num_layers, kv_width, dtype))),
-      storage_(nullptr, device, nullptr) {
-    if (Block::block_size() != 0 && Block::block_size() != block_size) {
+BlockManager::BlockManager(const BlockManagerConfig& config)
+    : device_(config.device), block_stride_bytes_(AlignBlockSize(device_, BlockBytes(config))),
+      storage_(nullptr, device_, nullptr) {
+    if (Block::block_size() != 0 && Block::block_size() != config.block_size) {
         throw std::invalid_argument("All block pools must use the same token capacity");
     }
-    const auto count = budget_bytes / block_stride_bytes_;
+    const auto count = config.budget_bytes / block_stride_bytes_;
     if (count == 0) throw std::invalid_argument("KV cache budget must cover at least one block");
     blocks_.reserve(count);
     for (BlockId id = 0; id < count; ++id) {
         blocks_.emplace_back(id);
         free_blocks.push_back(id);
     }
-    storage_ = GetAllocator(device).allocate(count * block_stride_bytes_);
-    if (Block::block_size() == 0) Block::block_size_ = block_size;
+    storage_ = GetAllocator(device_).allocate(count * block_stride_bytes_);
+    if (Block::block_size() == 0) Block::block_size_ = config.block_size;
 }
 
 std::size_t BlockManager::block_size() const noexcept {
@@ -99,7 +99,6 @@ std::size_t BlockManager::block_size() const noexcept {
 
 std::vector<float*> BlockManager::block_addresses(const std::vector<BlockId>& block_ids,
                                                   std::size_t kv_len) const {
-    if (dtype_ != Dtype::kFloat32) throw std::invalid_argument("Paged attention requires FP32 KV blocks");
     const auto history_blocks = kv_len / block_size();
     std::vector<float*> addresses;
     addresses.reserve(block_ids.size());

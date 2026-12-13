@@ -28,8 +28,10 @@ inline std::vector<std::int32_t> ReadEosTokenIds(const nlohmann::json& fields, i
 }
 
 inline void WriteEosTokenIds(nlohmann::json& fields, const std::vector<std::int32_t>& ids) {
-    if (ids.size() == 1) fields["eos_token_id"] = ids.front();
-    else if (!ids.empty()) fields["eos_token_id"] = ids;
+    if (ids.size() == 1)
+        fields["eos_token_id"] = ids.front();
+    else if (!ids.empty())
+        fields["eos_token_id"] = ids;
 }
 
 inline int ReadDimension(const nlohmann::json& fields, const char* name) {

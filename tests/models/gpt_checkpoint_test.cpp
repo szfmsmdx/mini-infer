@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 #endif
 
+#include "mini_infer/config/inference_config/sampling_config.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/inference/engine.h"
 #include "mini_infer/io/model_loader.h"
@@ -154,43 +155,39 @@ void CheckConfigDispatch(const fs::path& path) {
         {"model_type", "llama"}, {"vocab_size", 49152}, {"hidden_size", 960}, {"intermediate_size", 2560}, {"max_position_embeddings", 8192}, {"num_hidden_layers", 32}, {"num_attention_heads", 15}, {"num_key_value_heads", 5}, {"rope_theta", 100000.0}, {"rms_norm_eps", 1e-5}, {"tie_word_embeddings", true}};
     fields["eos_token_id"] = {2, 7};
     std::ofstream(path) << fields;
-    const auto config = CommonModelConfig::load_from_json(path);
+    const auto config = LoadModelConfig(path);
     const auto& llama = std::get<LlamaConfig>(config);
     Check(llama.channels == 960 && llama.context_length == 8192 && llama.layers == 32 && llama.heads == 15 &&
               llama.num_key_value_heads == 5 && llama.intermediate_size == 2560 && llama.vocab_size == 49152 &&
               llama.rope_theta == 100000.0f && llama.rms_norm_eps == 1e-5f && llama.tie_word_embeddings,
           "Llama fields must come from the HF config");
     SaveModelConfig(path, config);
-    const auto saved = CommonModelConfig::load_from_json(path);
-    WorkerConfig worker_config;
-    worker_config.set_model_config(saved);
-    Check(worker_config.sampling_config.eos_token_ids == std::vector<std::int32_t>{2, 7},
+    const auto saved = GetCommonModelConfig(LoadModelConfig(path));
+    Check(SamplingConfig::load_from_model(saved).eos_token_ids == std::vector<std::int32_t>{2, 7},
           "without a generation config, sampling uses the saved Llama EOS list");
     const auto generation_path = path.parent_path() / "generation_config.json";
     std::ofstream(generation_path) << R"({"eos_token_id":3})";
-    worker_config.set_model_config(saved);
-    Check(worker_config.sampling_config.eos_token_ids == std::vector<std::int32_t>{3},
+    Check(SamplingConfig::load_from_model(saved).eos_token_ids == std::vector<std::int32_t>{3},
           "generation EOS replaces rather than extends the model defaults");
     std::ofstream(generation_path) << "{}";
-    worker_config.set_model_config(saved);
-    Check(worker_config.sampling_config.eos_token_ids == llama.eos_token_ids,
+    Check(SamplingConfig::load_from_model(saved).eos_token_ids == llama.eos_token_ids,
           "a generation config without EOS keeps the model defaults");
     fs::remove(generation_path);
-    Check(std::get<LlamaConfig>(CommonModelConfig::load_from_json(path)).num_key_value_heads == 5, "Llama config round trip");
+    Check(std::get<LlamaConfig>(LoadModelConfig(path)).num_key_value_heads == 5, "Llama config round trip");
     for (const char* key : {"type", "rope_type"}) {
         fields["rope_scaling"] = {{key, "linear"}, {"factor", 2.0}};
         std::ofstream(path) << fields;
-        ExpectError("Llama only supports default RoPE scaling", [&] { (void)CommonModelConfig::load_from_json(path); });
+        ExpectError("Llama only supports default RoPE scaling", [&] { (void)LoadModelConfig(path); });
         fields["rope_scaling"] = {{key, "default"}};
         std::ofstream(path) << fields;
-        Check(std::get<LlamaConfig>(CommonModelConfig::load_from_json(path)).rope_theta == llama.rope_theta, "explicit default RoPE");
+        Check(std::get<LlamaConfig>(LoadModelConfig(path)).rope_theta == llama.rope_theta, "explicit default RoPE");
     }
     fields["rope_scaling"] = nullptr;
     std::ofstream(path) << fields;
-    Check(std::get<LlamaConfig>(CommonModelConfig::load_from_json(path)).rope_theta == llama.rope_theta, "null RoPE scaling");
+    Check(std::get<LlamaConfig>(LoadModelConfig(path)).rope_theta == llama.rope_theta, "null RoPE scaling");
     fields["model_type"] = "unknown";
     std::ofstream(path) << fields;
-    ExpectError("Unsupported model: unknown", [&] { (void)CommonModelConfig::load_from_json(path); });
+    ExpectError("Unsupported model: unknown", [&] { (void)LoadModelConfig(path); });
     ExpectError("Unsupported model: unknown", [&] { (void)LoadModel(path, Device::kCPU); });
 }
 
@@ -222,7 +219,13 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     constexpr int block_size = 4;
     const auto page_bytes = 2 * config.layers * block_size * config.num_key_value_heads * config.head_dim * sizeof(float);
     const auto page_allocation = AlignBlockSize(kLoadDevice, page_bytes);
-    BlockManager blocks(4 * page_allocation, block_size, config.layers, 8, Dtype::kFloat32, kLoadDevice);
+    InferenceConfig inference;
+    inference.device = kLoadDevice;
+    inference.scheduler_config.max_batch_size = 1;
+    inference.cache_config.block_size = block_size;
+    const BlockManagerConfig block_manager_config(inference, common, 4 * page_allocation);
+    Check(block_manager_config.kv_width == 8, "GQA KV width uses the model's KV heads and explicit head dimension");
+    BlockManager blocks(block_manager_config);
     const auto full_pages = blocks.block_addresses(blocks.allocate_block(2).value(), 0);
     const auto split_pages = blocks.block_addresses(blocks.allocate_block(2).value(), 0);
     const std::int32_t ids[] = {1, 7, 2, 5, 3};
@@ -244,13 +247,9 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
             Check(std::abs(actual[col] - expected[col]) <= 2e-5f, "Llama loaded prefill/decode differs from full forward");
     }
 
-    InferenceConfig inference;
-    inference.worker_config.device = kLoadDevice;
-    inference.scheduler_config.max_batch_size = 1;
-    inference.scheduler_config.block_manager_config.block_size = block_size;
     // 以 2.5 个 GQA 页为目标，给两次设备内存采样之间的波动留出余量。
-    inference.scheduler_config.block_manager_config.kv_cache_ratio = 2.5 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
-    const auto model_config = CommonModelConfig::load_from_json(directory / "config.json");
+    inference.cache_config.kv_cache_ratio = 2.5 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
+    const auto model_config = LoadModelConfig(directory / "config.json");
     Engine engine(inference, model_config);
     const auto id = engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
     const auto first = engine.step();
@@ -279,7 +278,8 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
         const auto req_id = eos_engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
         const auto step = eos_engine.step();
         Check(step.size() == 1 && step[0].req_id == req_id && step[0].status == RequestStatus::kSuccess &&
-                  !step[0].token_id && !eos_engine.has_unfinished_requests(), "prefill EOS stops before the first decode");
+                  !step[0].token_id && !eos_engine.has_unfinished_requests(),
+              "prefill EOS stops before the first decode");
     }
 }
 
@@ -348,7 +348,8 @@ void CheckOfflineBatch(const fs::path& config_path) {
     const auto waiting_cancel = engine.cancel(skipped_id);
     Check(active_cancel && active_cancel->status == RequestStatus::kCancelled && active_cancel->req_id == active_id &&
               waiting_cancel && waiting_cancel->status == RequestStatus::kCancelled && waiting_cancel->req_id == skipped_id &&
-              !engine.cancel(active_id), "cancel reports each request only once");
+              !engine.cancel(active_id),
+          "cancel reports each request only once");
     const auto survivor = engine.step();
     Check(survivor.size() == 1 && survivor[0].req_id == survivor_id && survivor[0].token_id == expected_a[0] &&
               !engine.has_unfinished_requests(),
@@ -357,7 +358,8 @@ void CheckOfflineBatch(const fs::path& config_path) {
     for (const auto& prompt : std::vector<std::vector<std::int32_t>>{{}, {-1}, {258}, std::vector<std::int32_t>(7, 0)}) {
         const auto rejected = engine.submit(prompt, 1);
         Check(rejected.status == RequestStatus::kError && !rejected.req_id && !rejected.error_message.empty() &&
-                  !engine.has_unfinished_requests(), "invalid prompt returns a reason without entering the queue");
+                  !engine.has_unfinished_requests(),
+              "invalid prompt returns a reason without entering the queue");
     }
 }
 
@@ -373,16 +375,15 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     std::ofstream(config_path) << "model_spec:\n  base_model:\n    model_dir: " << directory.filename().string()
                                << "\nsetting:\n  device: " << (kLoadDevice == Device::kCUDA ? "cuda" : "cpu")
                                << "\n  scheduler:\n    max_batch_size: 2\n    max_batched_tokens: 6"
-                               << "\n    block_manager: {block_size: 4, kv_cache_ratio: " << test_ratio << "}"
-                               << "\n  generation: {max_new_token: 1}\n";
+                               << "\n    block_manager: {block_size: 4, kv_cache_ratio: " << test_ratio << "}\n";
     CheckOfflineBatch(config_path);
     InferenceConfig tiny_budget;
-    tiny_budget.worker_config.device = kLoadDevice;
-    tiny_budget.scheduler_config.block_manager_config.block_size = 4;
+    tiny_budget.device = kLoadDevice;
+    tiny_budget.cache_config.block_size = 4;
     tiny_budget.scheduler_config.max_batch_size = 1;
-    tiny_budget.scheduler_config.block_manager_config.kv_cache_ratio = std::numeric_limits<double>::min();
+    tiny_budget.cache_config.kv_cache_ratio = std::numeric_limits<double>::min();
     const auto config_path_json = directory / "config.json";
-    const auto config = CommonModelConfig::load_from_json(config_path_json);
+    const auto config = LoadModelConfig(config_path_json);
     ExpectError("KV cache budget must cover at least one block", [&] { Engine engine(tiny_budget, config); });
 
     std::set<fs::path> files;
@@ -426,7 +427,7 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     invalid_fields["heads"] = 1.5;
     const auto invalid_config = directory / "invalid-model.json";
     std::ofstream(invalid_config) << invalid_fields;
-    ExpectError("Invalid model dimension: heads", [&] { (void)CommonModelConfig::load_from_json(invalid_config); });
+    ExpectError("Invalid model dimension: heads", [&] { (void)LoadModelConfig(invalid_config); });
 
     // 独立读取 safetensors 文件头；修改映射而不移动数据，验证按名称和偏移加载。
     std::ifstream in(weight_file, std::ios::binary);
@@ -490,12 +491,11 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     ExpectError("Unsupported tokenizer: unknown", [&] { (void)LoadTokenizer(standalone); });
 }
 
-void CheckWorkerExecute(Worker& worker, CausalLM& reference) {
-    const auto& config = worker.model_config();
-    constexpr std::size_t block_size = 4;
-    const auto block_bytes = 2 * block_size * config.layers * config.channels * dtype_size(Dtype::kFloat32);
-    BlockManager blocks(3 * AlignBlockSize(kLoadDevice, block_bytes), block_size, config.layers, config.channels,
-                        Dtype::kFloat32, kLoadDevice);
+void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConfig& inference_config) {
+    const auto config = GetCommonModelConfig(reference.config());
+    const auto block_bytes = 2 * inference_config.cache_config.block_size * config.layers * config.channels * sizeof(float);
+    const BlockManagerConfig block_manager_config(inference_config, config, 3 * AlignBlockSize(kLoadDevice, block_bytes));
+    BlockManager blocks(block_manager_config);
     const std::int32_t a_ids[] = {2, 3, 5};
     const std::int32_t b_ids[] = {7, 11, 13, 17, 19};
     const ModelInputItem a(Tensor(a_ids, {3}, Dtype::kInt32, kLoadDevice), 0,
@@ -506,6 +506,7 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference) {
     const auto batch = worker.execute(ModelInput({a, b}));
     Check(batch.batches.size() == 2 && batch.batches[0].req_id == 42 && batch.batches[1].req_id == 17,
           "Worker must preserve request IDs and input order");
+    Check(batch.batches[0].logits.size(0) == config.vocab_size, "Worker uses the checkpoint vocabulary");
     Check(!batch.batches[0].sample_token && batch.batches[1].sample_token.has_value(),
           "only the second request asked for a token");
 
@@ -550,19 +551,20 @@ void TestModelRoundTrip(const fs::path& path) {
     const BPETokenizer tokenizer("dca\n", 258);
     model.save(path);
     tokenizer.save(path);
-    WorkerConfig worker_config;
-    worker_config.max_batch_size = 2;
-    worker_config.device = kLoadDevice;
-    worker_config.set_model_config(CommonModelConfig::load_from_json(path / "config.json"));
-    Worker worker(worker_config);
-    Check(worker.model_config().vocab_size == config.vocab_size, "Worker uses the checkpoint vocabulary");
+    InferenceConfig inference_config;
+    inference_config.scheduler_config.max_batch_size = 2;
+    inference_config.device = kLoadDevice;
+    inference_config.max_seq_len = config.context_length + 1;
+    inference_config.cache_config.block_size = 4;
+    const auto model_config = LoadModelConfig(path / "config.json");
+    Worker worker(inference_config, model_config);
     // 块池尚未建立，试跑两条达到模型上下文上限的序列。
-    const auto peak = worker.profile_run(config.context_length + 1, 4);
+    const auto peak = worker.profile_run();
     Check(peak >= 2u * config.context_length * config.vocab_size * sizeof(float),
           "Worker prefill profile includes the logits allocation");
     auto restored = LoadModel(path, kLoadDevice);
     auto restored_tokenizer = LoadTokenizer(path);
-    CheckWorkerExecute(worker, dynamic_cast<CausalLM&>(*restored));
+    CheckWorkerExecute(worker, dynamic_cast<CausalLM&>(*restored), inference_config);
     CheckModuleTraversal(*restored);
     const auto loaded = GetCommonModelConfig(restored->config());
     Check(loaded.vocab_size == config.vocab_size &&
@@ -586,11 +588,14 @@ void TestModelRoundTrip(const fs::path& path) {
           "Checkpoint token IDs");
     const Tensor prompt(ids.data(), {static_cast<int>(ids.size())}, Dtype::kInt32);
     const auto prefill = [&](CausalLM& lm, Device device) {
-        constexpr std::size_t block_size = 4;
+        auto prefill_config = inference_config;
+        prefill_config.device = device;
+        const auto block_size = prefill_config.cache_config.block_size;
         const auto page_count = (prompt.numel() - 1) / block_size + 1;
-        const auto page_bytes = 2 * block_size * config.layers * config.channels * dtype_size(Dtype::kFloat32);
-        BlockManager blocks(page_count * AlignBlockSize(device, page_bytes), block_size, config.layers,
-                            config.channels, Dtype::kFloat32, device);
+        const auto page_bytes = 2 * block_size * config.layers * config.channels * sizeof(float);
+        const BlockManagerConfig block_manager_config(prefill_config, GetCommonModelConfig(lm.config()),
+                                                      page_count * AlignBlockSize(device, page_bytes));
+        BlockManager blocks(block_manager_config);
         const auto pages = blocks.allocate_block(page_count);
         Check(pages.has_value(), "allocate checkpoint prefill pages");
         return lm.forward(ModelInput({{prompt.to(device), 0, blocks.block_addresses(*pages, 0), false}}));
