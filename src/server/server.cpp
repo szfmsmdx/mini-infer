@@ -148,6 +148,7 @@ void Server::stop() {
 }
 
 void Server::generate(const httplib::Request& request, httplib::Response& response) {
+    // 校验请求参数。未指定 max_new_token 时使用服务端默认值。
     const auto body = Json::parse(request.body, nullptr, false);
     if (body.is_discarded()) return SendError(response, 400, "Invalid JSON");
     if (!body.is_object() || !body.contains("prompt") || !body["prompt"].is_string()) {
@@ -162,6 +163,7 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
         max_new_token = limit.get<std::size_t>();
     }
 
+    // HTTP 线程先对 prompt 分词，再把 token ID 交给推理线程。
     std::vector<std::int32_t> token_ids;
     try {
         token_ids = tokenizer_->encode(body["prompt"].get_ref<const std::string&>());
@@ -170,6 +172,7 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
     }
     if (token_ids.empty()) return SendError(response, 400, "Prompt is empty");
 
+    // submit 入队后立即返回，后续由 SSE 回调从 stream 读取本请求的推理结果。
     std::shared_ptr<Response> stream;
     try {
         stream = engine_->submit(std::move(token_ids), max_new_token);
@@ -183,10 +186,12 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
     const auto client = ClientAddress(request);
     response.set_chunked_content_provider(
         "text/event-stream",
+        // httplib 反复调用此回调。等待超时只检查连接，不限制推理时长。
         [this, stream, client, results = std::vector<RequestResult>{}, text = std::string{}, generated = std::size_t{0}](
             std::size_t, httplib::DataSink& sink) mutable {
             if (!stream->wait_for(results, std::chrono::milliseconds(100))) return sink.is_writable();
 
+            // 一次可能取到多轮结果，按生成顺序合并解码。
             std::vector<std::int32_t> tokens;
             for (const auto& result : results) {
                 if (result.token_id) tokens.push_back(*result.token_id);
@@ -194,6 +199,7 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
             generated += tokens.size();
             if (!tokens.empty()) text += tokenizer_->decode(tokens);
 
+            // 流中暂存末尾不完整的 UTF-8 字节，收到终态时发完剩余文本。
             const auto& last = results.back();
             const auto length = last.is_finished() ? text.size() : Utf8PrefixSize(text);
             if (length != 0) {
@@ -202,6 +208,7 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
             }
             if (!last.is_finished()) return true;
 
+            // 终态可能携带最后一个 token，发完文本后再发送 done 或 error。
             std::string summary = "SSE | " + client + " POST /generate";
             if (last.req_id) summary += " req_id=" + std::to_string(*last.req_id);
             summary += " tokens=" + std::to_string(generated);
@@ -216,6 +223,7 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
             sink.done();
             return true;
         },
+        // success 表示 HTTP 流是否正常发完。连接中断时通知引擎取消请求。
         [this, stream, client](bool success) {
             if (!success) {
                 engine_->cancel(stream);

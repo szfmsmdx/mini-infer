@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -48,18 +49,49 @@ RequestResult Scheduler::add_request(std::vector<std::int32_t> prompt, std::size
     return {request.req_id(), request.status_, std::nullopt, {}};
 }
 
+RequestResult Scheduler::cancel_request(Request& request) {
+    request.status_ = RequestStatus::kCancelled;
+    cache_manager_->release(request);
+    return {request.req_id(), request.status_, std::nullopt, {}};
+}
+
 std::optional<RequestResult> Scheduler::cancel(RequestId req_id) {
     for (auto* queue : {&running_queue_, &waiting_queue_}) {
         const auto it = std::find_if(queue->begin(), queue->end(),
                                      [req_id](const Request& req) { return req.req_id() == req_id; });
         if (it == queue->end()) continue;
-        it->status_ = RequestStatus::kCancelled;
-        RequestResult result{req_id, it->status_, std::nullopt, {}};
-        cache_manager_->release(*it);
+        auto result = cancel_request(*it);
         queue->erase(it);
         return result;
     }
     return std::nullopt;
+}
+
+std::vector<RequestResult> Scheduler::cancel(const std::vector<RequestId>& req_ids) {
+    std::vector<RequestResult> results;
+    if (req_ids.empty()) return results;
+    if (req_ids.size() == 1) {
+        if (auto result = cancel(req_ids.front())) results.push_back(std::move(*result));
+        return results;
+    }
+
+    const std::unordered_set<RequestId> ids(req_ids.begin(), req_ids.end());
+    results.reserve(ids.size());
+    for (auto* queue : {&running_queue_, &waiting_queue_}) {
+        // 保留原有调度顺序，扫描结束后一次截掉队尾，避免反复从 deque 中间删除。
+        auto write = queue->begin();
+        for (auto it = queue->begin(); it != queue->end(); ++it) {
+            if (ids.count(it->req_id())) {
+                results.push_back(cancel_request(*it));
+                continue;
+            }
+            if (write != it) *write = std::move(*it);
+            ++write;
+        }
+        queue->erase(write, queue->end());
+        if (results.size() == ids.size()) break;
+    }
+    return results;
 }
 
 bool Scheduler::has_unfinished_requests() const {

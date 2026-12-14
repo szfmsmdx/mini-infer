@@ -15,6 +15,7 @@ namespace {
 using Json = nlohmann::json;
 using TokenId = Tokenizer::TokenId;
 
+// 先扩展到 64 位再左移，左右 token ID 分别占高、低 32 位，作为有序对的查询键。
 std::uint64_t PairKey(TokenId left, TokenId right) {
     return (static_cast<std::uint64_t>(left) << 32) | static_cast<std::uint32_t>(right);
 }
@@ -128,6 +129,7 @@ GPT2Tokenizer::GPT2Tokenizer(const Json& config, const Json& tokenizer) {
         vocab.size() + added.size() > static_cast<std::size_t>(std::numeric_limits<TokenId>::max())) {
         throw std::invalid_argument("Invalid GPT2 vocabulary or merges");
     }
+    // 普通和额外 token 共用 vocabulary_。先按原 ID 存入额外 token 的原文，added_tokens_ 只记 ID。
     vocabulary_.resize(vocab.size());
     for (const auto& token : added) {
         if (token.value("single_word", false) || token.value("lstrip", false) || token.value("rstrip", false)) {
@@ -140,11 +142,12 @@ GPT2Tokenizer::GPT2Tokenizer(const Json& config, const Json& tokenizer) {
         vocabulary_[id] = content;
         added_tokens_.push_back(id);
     }
-    // 先匹配同一位置最长的特殊 token，保留它的原始 ID 和原文。
+    // 同一位置能匹配多个额外 token 时，优先选最长的。
     std::sort(added_tokens_.begin(), added_tokens_.end(), [&](TokenId a, TokenId b) {
         return vocabulary_[a].size() > vocabulary_[b].size();
     });
 
+    // 将普通词条还原成原始字节串；单字节词条还要反向填入 byte_ids_，作为 BPE 的起点。
     const auto decoder = ByteDecoder();
     byte_ids_.fill(-1);
     for (auto it = vocab.begin(); it != vocab.end(); ++it) {
@@ -198,7 +201,7 @@ int GPT2Tokenizer::vocab_size() const {
 std::vector<Tokenizer::TokenId> GPT2Tokenizer::encode(std::string_view text) const {
     std::vector<TokenId> ids;
     ids.reserve(text.size());
-    // 片段内用下标连接相邻符号。每次合并只更新两侧的候选，同优先级时先合并左边。
+    // 片段内用下标串成双向链表，合并时只改相邻链接，堆中记录的下标不变。
     struct Symbol {
         TokenId id;
         std::size_t prev;
@@ -207,6 +210,7 @@ std::vector<Tokenizer::TokenId> GPT2Tokenizer::encode(std::string_view text) con
     using Candidate = std::pair<std::size_t, std::size_t>; // rank, left
     std::vector<Symbol> symbols;
     std::vector<Candidate> candidates;
+    // 最小堆按 (rank, 左侧下标) 选下一对，优先级相同时先合并左边。
     const auto offer = [&](std::size_t left) {
         const auto right = symbols[left].next;
         if (right == symbols.size()) return;
@@ -224,6 +228,7 @@ std::vector<Tokenizer::TokenId> GPT2Tokenizer::encode(std::string_view text) con
             symbols.push_back({id, i == 0 ? piece.size() : i - 1, i + 1});
         }
         for (std::size_t i = 0; i + 1 < symbols.size(); ++i) offer(i);
+        // 合并后只补入两侧的新候选，旧候选留到出堆时再检查是否仍然有效。
         while (!candidates.empty()) {
             std::pop_heap(candidates.begin(), candidates.end(), std::greater<Candidate>{});
             const auto [rank, left] = candidates.back();
@@ -256,6 +261,7 @@ std::vector<Tokenizer::TokenId> GPT2Tokenizer::encode(std::string_view text) con
             part.remove_prefix(size);
         }
     };
+    // 额外 token 直接输出原 ID，只有它们之间的普通文本才做预分词和 BPE 合并。
     std::size_t start = 0;
     for (std::size_t pos = 0; pos < text.size();) {
         const auto it = std::find_if(added_tokens_.begin(), added_tokens_.end(), [&](TokenId id) {

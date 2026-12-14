@@ -104,11 +104,19 @@ void CheckAsyncEngine(const fs::path& config_path) {
     Check(stopped.back().status == RequestStatus::kCancelled && stopped.back().req_id == batch.front().req_id,
           "Cancel an admitted request");
     const auto active = engine.submit({2}, 4095);
+    const auto second = engine.submit({1}, 4095);
     Check(active->wait_for(batch, 5s) && batch.front().req_id, "Expected an accepted request");
+    const auto active_id = batch.front().req_id;
+    Check(second->wait_for(batch, 5s) && batch.front().req_id, "Expected a second accepted request");
+    const auto second_id = batch.front().req_id;
     engine.stop();
     Check(!engine.is_running(), "Stopped engine must report unavailable");
-    Check(ReadAll(active).back().status == RequestStatus::kCancelled, "Shutdown must wake pending readers");
-    Check(!active->wait_for(batch, 0ms) && batch.empty(), "Duplicate terminal result");
+    const auto first_stop = ReadAll(active).back();
+    const auto second_stop = ReadAll(second).back();
+    Check(first_stop.status == RequestStatus::kCancelled && first_stop.req_id == active_id &&
+              second_stop.status == RequestStatus::kCancelled && second_stop.req_id == second_id,
+          "Shutdown must route each cancellation to its own reader");
+    Check(!active->wait_for(batch, 0ms) && !second->wait_for(batch, 0ms) && batch.empty(), "Duplicate terminal result");
     bool refused = false;
     try {
         engine.submit({1}, 1);

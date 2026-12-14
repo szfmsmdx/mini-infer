@@ -66,6 +66,10 @@ std::optional<RequestResult> Engine::cancel(RequestId req_id) {
     return scheduler_->cancel(req_id);
 }
 
+std::vector<RequestResult> Engine::cancel(const std::vector<RequestId>& req_ids) {
+    return scheduler_->cancel(req_ids);
+}
+
 bool Engine::has_unfinished_requests() const {
     return scheduler_->has_unfinished_requests();
 }

@@ -25,6 +25,8 @@ public:
     RequestResult submit(std::vector<std::int32_t> prompt, std::size_t max_new_token);
     // 在轮次之间取消；请求不在队列时返回 nullopt。
     std::optional<RequestResult> cancel(RequestId req_id);
+    // 只返回实际取消的请求，每个 ID 至多一次。按 req_id 匹配结果，不依赖输入顺序。
+    std::vector<RequestResult> cancel(const std::vector<RequestId>& req_ids);
     bool has_unfinished_requests() const;
 
     // 返回本轮有进展的请求。即使没有生成 token，也返回抢占、完成或失败的状态。

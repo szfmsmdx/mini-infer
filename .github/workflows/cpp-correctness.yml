@@ -90,7 +90,7 @@ jobs:
       - name: Instrument CPU build with GCC
         run: |
           cmake -S . -B build/cov -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON \
-            -DCMAKE_CXX_FLAGS=--coverage -DCMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit=ON \
+            -DCMAKE_CXX_FLAGS="--coverage -fprofile-update=atomic" -DCMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit=ON \
             -DCMAKE_DISABLE_FIND_PACKAGE_Python3=ON
           cmake --build build/cov --target all train_gpt chat_gpt --parallel 2
       - name: Collect coverage from native C++ unit tests

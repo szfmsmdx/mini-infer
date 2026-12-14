@@ -7,6 +7,7 @@
 - `submit(prompt, max_new_token)` 返回 `RequestResult`。接收成功时带有请求 ID 和 `kWaiting`，拒绝时返回无 ID 的 `kError` 和原因。
 - `has_unfinished_requests()` 检查等待和运行队列。`step()` 返回本轮的 `std::vector<RequestResult>`，每条结果最多携带一个新增 token。
 - `cancel(req_id)` 释放该请求的 KV，移出队列并返回 `kCancelled`。找不到请求时返回 `std::nullopt`。
+- `cancel(req_ids)` 接收一组请求 ID，只返回实际取消的请求。重复 ID 只返回一次，已离队的 ID 跳过。按 `req_id` 匹配结果，不依赖输入顺序。
 
 ## 组件与接口
 
@@ -20,6 +21,7 @@ classDiagram
         +submit(prompt, max_new_token) RequestResult
         +step() RequestResults
         +cancel(req_id)
+        +cancel(req_ids) RequestResults
     }
     class Worker {
         +execute(input) ModelOutput

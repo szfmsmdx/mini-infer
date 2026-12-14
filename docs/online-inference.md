@@ -139,7 +139,7 @@ GPT-2 分词器读取同目录下的 `tokenizer_config.json` 和 `tokenizer.json
 | `Engine::step()` | 推理线程 | 返回 `std::vector<RequestResult>`，只包含本轮有进展的请求。按 ID 分发，不能依赖批次下标 |
 | `Response::wait_for(results, timeout)` | Server | 通过交换容器取走全部未读的 `RequestResult`。超时返回 `false`，读到终态后停止等待 |
 | `AsyncEngine::cancel(response)` | Server | 标记该请求需要取消并唤醒推理线程。允许在取得 ID 前调用 |
-| `Engine::cancel(req_id)` | 推理线程 | 取消等待或运行中的请求，归还 KV。请求已离队时返回 `nullopt` |
+| `Engine::cancel(req_ids)` | 推理线程 | 批量取消等待或运行中的请求，归还 KV。只返回实际取消的请求，按 ID 分发结果 |
 | `AsyncEngine::stop()` | Server | 停止接收新请求并唤醒推理线程，析构时等待线程退出 |
 
 ### 推理循环
@@ -151,7 +151,7 @@ GPT-2 分词器读取同目录下的 `tokenizer_config.json` 和 `tokenizer.json
   ↓
 取出这一轮的取消和提交请求，释放队列锁
   ├─ 已断连且尚未提交 → 跳过提交，结束对应 Response
-  ├─ 已断连且已有 ID  → Engine.cancel(req_id) → 回传取消结果
+  ├─ 已断连且已有 ID  → 汇总 ID → Engine.cancel(req_ids) → 按 ID 回传取消结果
   └─ 新请求           → Engine.submit(...) → 登记映射或回传错误
   ↓
 有未完成请求时调用一次 Engine.step()
@@ -161,7 +161,7 @@ GPT-2 分词器读取同目录下的 `tokenizer_config.json` 和 `tokenizer.json
 移除已结束请求的映射，进入下一轮
 ```
 
-前向期间新到的操作留到下一轮处理。取消与提交并发时，推理线程在提交前检查取消标记，已经提交的请求按 ID 取消。若请求先完成，迟到的取消不再产生第二个结束通知。
+前向期间新到的操作留到下一轮处理。推理线程在提交前检查取消标记，已提交的请求则按 ID 批量取消。多个请求同时取消时，Scheduler 对运行队列和等待队列各扫描至多一次，保留其余请求的相对顺序。若请求先完成，迟到的取消不再产生第二个结束通知。
 
 推理线程写入终态后即可移除映射。Server 仍持有 `Response` 的引用，可以读完剩余结果。最后一个引用释放时销毁缓冲区，慢连接不会延长 KV 块的占用时间。
 
