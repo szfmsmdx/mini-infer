@@ -8,10 +8,12 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 
 CPP = {".h", ".hpp", ".cuh", ".c", ".cc", ".cpp", ".cxx", ".cu"}
+HEADERS = {".h", ".hpp"}
 PRODUCT = {"src", "include", "examples"}
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 CUDA_MACRO = re.compile(r"\b(?:ENABLE_CUDA|__CUDACC__|__CUDA_ARCH__)\b")
@@ -60,7 +62,7 @@ def cuda_lines(source):
     return guarded
 
 
-def changes(base):
+def changes(base, *, check_cuda=True):
     base = git("merge-base", base, "HEAD").strip()
     entries = iter(git("diff", "--name-status", "--find-renames", "-z", base, "HEAD").split("\0")[:-1])
     changed, cuda = {}, {}
@@ -84,7 +86,7 @@ def changes(base):
         if not after:
             continue
         changed[new] = after
-        if path.parts[0] in PRODUCT and path.suffix not in {".cu", ".cuh"}:
+        if check_cuda and path.parts[0] in PRODUCT and path.suffix not in {".cu", ".cuh"}:
             guarded = cuda_lines(git("show", new_blob))
             affected = {number for number in guarded if any(start <= number <= end for start, end in after)}
             if affected:
@@ -92,19 +94,30 @@ def changes(base):
     return changed, cuda
 
 
-def lint_sources(units, host):
+def lint_inputs(units, host):
+    """Select changed files and the C++ commands Clang may borrow for headers."""
     root = Path.cwd()
-    headers = any(Path(name).suffix in {".h", ".hpp"} for name in host)
-    sources = {}
+    compiled, header_units = set(), []
     for unit in units:
         source = (Path(unit["directory"]) / unit["file"]).resolve()
         if not source.is_relative_to(root):
             continue
         relative = source.relative_to(root)
-        # FetchContent libraries appear in the compilation database as their own targets.
-        if "_deps" not in relative.parts[:-1] and (headers or relative.as_posix() in host):
-            sources[source] = None
-    return list(sources)
+        if "_deps" in relative.parts:
+            continue
+        compiled.add(source)
+        # Otherwise e.g. exp.h can borrow yaml-cpp's exp.cpp flags and lose our include paths.
+        if relative.parts[0] in {"src", "examples", "tests"} and source.suffix in {".cpp", ".cc", ".cxx"}:
+            header_units.append(unit)
+
+    sources = []
+    for name in host:
+        source = (root / name).resolve()
+        if not source.is_relative_to(root) or "_deps" in source.relative_to(root).parts:
+            continue
+        if source.suffix in HEADERS or source in compiled:
+            sources.append(name)
+    return sources, header_units
 
 
 def lint(changed, build, jobs):
@@ -115,18 +128,24 @@ def lint(changed, build, jobs):
     host = {name: ranges for name, ranges in changed.items() if Path(name).suffix not in {".cu", ".cuh"}}
     if not host:
         return
-    filters = [{"name": "/" + name, "lines": ranges} for name, ranges in host.items()]
-    # A changed header still checks every project translation unit; report only diff diagnostics.
-    units = json.loads((build / "compile_commands.json").read_text())
-    sources = lint_sources(units, host)
-    command = ["clang-tidy-18", "-p", str(build), "--quiet", "--line-filter=" + json.dumps(filters)]
+    units = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
+    sources, header_units = lint_inputs(units, host)
 
-    def run_tidy(source):
-        return subprocess.run([*command, str(source)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    def run_tidy(name):
+        source = Path.cwd() / name
+        database = header_db if source.suffix in HEADERS else build
+        # Match both Git and native paths, without repeating the entire diff on every command line.
+        filters = [{"name": "/" + name, "lines": host[name]}]
+        if os.sep != "/":
+            filters.append({"name": os.sep + str(Path(name)), "lines": host[name]})
+        command = ["clang-tidy-18", "-p", str(database), "--quiet", "--line-filter=" + json.dumps(filters), str(source)]
+        return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
-    print(f"clang-tidy: {len(sources)} translation units, up to {jobs} parallel jobs", flush=True)
+    print(f"clang-tidy: checking {len(sources)} files, up to {jobs} parallel jobs", flush=True)
     first_failure = None
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
+    with tempfile.TemporaryDirectory() as header_db, ThreadPoolExecutor(max_workers=jobs) as pool:
+        if any(Path(name).suffix in HEADERS for name in sources):
+            (Path(header_db) / "compile_commands.json").write_text(json.dumps(header_units), encoding="utf-8")
         for result in pool.map(run_tidy, sources):
             sys.stdout.buffer.write(result.stdout)
             sys.stdout.flush()
@@ -195,7 +214,7 @@ def main():
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
-    changed, cuda = changes(args.base)
+    changed, cuda = changes(args.base, check_cuda=args.command == "coverage")
     if args.command == "lint":
         lint(changed, args.input, args.jobs)
         return
