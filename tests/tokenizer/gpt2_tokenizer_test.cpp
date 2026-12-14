@@ -42,6 +42,7 @@ void CheckGPT2(const fs::path& directory) {
     Check(tokenizer.encode("中") == Ids{14, 15, 16} && tokenizer.decode({14, 15, 16}) == "中", "UTF-8 bytes");
     const GPT2Tokenizer prefixed(Json{{"add_prefix_space", true}}, data);
     Check(prefixed.encode("a") == Ids{10} && prefixed.encode(" a") == Ids{10}, "Apply prefix space exactly once");
+    Check(prefixed.encode("a12b") == Ids{10, 11, 2}, "ByteLevel alone prefixes the input before splitting it");
     Check(tokenizer.encode("a<|im_start|><|im_end|>b") == Ids{1, 0, 21, 2}, "Recognize adjacent special tokens");
 
     data["pre_tokenizer"] = Json::parse(R"({"type":"Sequence","pretokenizers":[
@@ -53,6 +54,13 @@ void CheckGPT2(const fs::path& directory) {
     const Ids expected{0, 1, 5, 6, 7, 21};
     Check(restored->encode(prompt) == expected && restored->decode(expected) == prompt, "SmolLM special tokens and digits");
     Check(restored->encode("").empty() && restored->decode({}).empty(), "Empty input");
+
+    auto with_prefix = data;
+    with_prefix["pre_tokenizer"]["pretokenizers"][1]["add_prefix_space"] = true;
+    const GPT2Tokenizer prefixed_digits(config, with_prefix);
+    Check(prefixed_digits.encode("a1b") == Ids{10, 4, 6, 4, 2}, "Prefix each segment produced by Digits");
+    Check(prefixed_digits.encode("12 a") == Ids{4, 6, 4, 7, 10}, "Prefix adjacent digits separately without doubling an existing space");
+
     bool rejected = false;
     try {
         restored->encode("z");

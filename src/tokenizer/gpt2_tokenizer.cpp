@@ -55,8 +55,8 @@ Kind Classify(utf8proc_int32_t c) {
     return Kind::kOther;
 }
 
-// 按 ByteLevel 的 GPT-2 规则切分。SmolLM2 还在 ByteLevel 之前单独切开每个数字。
-std::size_t PieceLength(std::string_view text, bool split_digits) {
+// 按 ByteLevel 的 GPT-2 规则切分当前片段。
+std::size_t PieceLength(std::string_view text) {
     if (text.front() == '\'') {
         for (std::string_view suffix : {"'s", "'t", "'re", "'ve", "'m", "'ll", "'d"}) {
             if (text.substr(0, suffix.size()) == suffix) return suffix.size();
@@ -66,11 +66,10 @@ std::size_t PieceLength(std::string_view text, bool split_digits) {
     std::size_t pos = 0;
     const auto first = ReadChar(text, pos);
     auto kind = Classify(first);
-    if (split_digits && kind == Kind::kNumber) return pos;
     if (first == ' ' && pos < text.size()) {
         auto next = pos;
         const auto following = Classify(ReadChar(text, next));
-        if (following != Kind::kSpace && !(split_digits && following == Kind::kNumber)) {
+        if (following != Kind::kSpace) {
             kind = following;
             pos = next;
         }
@@ -82,7 +81,7 @@ std::size_t PieceLength(std::string_view text, bool split_digits) {
         auto next = pos;
         const auto following = Classify(ReadChar(text, next));
         if (following != kind) {
-            if (kind == Kind::kSpace && previous && !(split_digits && following == Kind::kNumber)) return previous;
+            if (kind == Kind::kSpace && previous) return previous;
             break;
         }
         previous = pos;
@@ -248,7 +247,7 @@ std::vector<Tokenizer::TokenId> GPT2Tokenizer::encode(std::string_view text) con
         for (std::size_t i = 0; i < symbols.size(); i = symbols[i].next) ids.push_back(symbols[i].id);
     };
 
-    const auto encode_text = [&](std::string_view part) {
+    const auto encode_byte_level = [&](std::string_view part) {
         std::string prefixed;
         if (add_prefix_space_ && !part.empty() && part.front() != ' ') {
             prefixed = " ";
@@ -256,11 +255,26 @@ std::vector<Tokenizer::TokenId> GPT2Tokenizer::encode(std::string_view text) con
             part = prefixed;
         }
         while (!part.empty()) {
-            const auto size = PieceLength(part, split_digits_);
+            const auto size = PieceLength(part);
             encode_piece(part.substr(0, size));
             part.remove_prefix(size);
         }
     };
+    const auto encode_text = [&](std::string_view part) {
+        if (!split_digits_) return encode_byte_level(part);
+
+        // Digits 先切出每个数字，ByteLevel 再对每个数字和相邻的非数字片段分别处理前导空格。
+        std::size_t start = 0;
+        for (std::size_t pos = 0; pos < part.size();) {
+            const auto digit = pos;
+            if (Classify(ReadChar(part, pos)) != Kind::kNumber) continue;
+            if (start < digit) encode_byte_level(part.substr(start, digit - start));
+            encode_byte_level(part.substr(digit, pos - digit));
+            start = pos;
+        }
+        if (start < part.size()) encode_byte_level(part.substr(start));
+    };
+
     // 额外 token 直接输出原 ID，只有它们之间的普通文本才做预分词和 BPE 合并。
     std::size_t start = 0;
     for (std::size_t pos = 0; pos < text.size();) {
