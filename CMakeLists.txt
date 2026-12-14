@@ -30,6 +30,7 @@ else()
 endif()
 
 include(FetchContent)
+find_package(Threads REQUIRED)
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
@@ -58,6 +59,13 @@ FetchContent_Declare(picosha2
     URL_HASH SHA256=6cf473a00c98298d3ddee0aed853e3c799791f49dbc01c996ea46cb248e85802
 )
 FetchContent_MakeAvailable(picosha2)
+
+set(UTF8PROC_INSTALL OFF CACHE BOOL "Install utf8proc")
+FetchContent_Declare(utf8proc
+    URL https://codeload.github.com/JuliaStrings/utf8proc/tar.gz/a1b99daa2a3393884220264c927a48ba1251a9c6
+    URL_HASH SHA256=43f09c9d0a2d3fcbb4eba77729dd603b0ac470ccace59a2961f82a8b6323445f
+)
+FetchContent_MakeAvailable(utf8proc)
 
 set(SAFETENSORS_CPP_BUILD_EXAMPLES OFF CACHE BOOL "")
 set(SAFETENSORS_CPP_BUILD_C_API OFF CACHE BOOL "")
@@ -122,6 +130,7 @@ add_library(mini_infer STATIC
     src/nn/modules/rmsnorm.cpp
     src/nn/modules/weight_init.cpp
 
+    src/inference/async_engine.cpp
     src/inference/block_manager.cpp
     src/inference/cache_manager.cpp
     src/inference/engine.cpp
@@ -148,14 +157,15 @@ add_library(mini_infer STATIC
 
     src/tokenizer/bpe_tokenizer.cpp
     src/tokenizer/byte_tokenizer.cpp
+    src/tokenizer/gpt2_tokenizer.cpp
     src/tokenizer/tokenizer.cpp
 
     src/utils/logger.cpp
 )
 
 target_link_libraries(mini_infer
-    PUBLIC yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
-    PRIVATE picosha2 safetensors_cpp
+    PUBLIC yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json Threads::Threads
+    PRIVATE picosha2 safetensors_cpp utf8proc
 )
 target_include_directories(mini_infer
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -199,6 +209,11 @@ if(MSVC)
 endif()
 
 include(CTest)
+option(BUILD_SERVER "Build the HTTP inference server" ${BUILD_TESTING})
+if(BUILD_SERVER)
+    add_subdirectory(src/server)
+endif()
+
 option(BUILD_BENCHMARKS "Build performance benchmarks" OFF)
 option(BUILD_CUDA_BENCHMARKS "Build CUDA performance benchmarks" OFF)
 if(BUILD_CUDA_BENCHMARKS AND NOT ENABLE_CUDA)

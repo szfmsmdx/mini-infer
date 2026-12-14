@@ -1,0 +1,19 @@
+server:
+  host: 127.0.0.1
+  port: 8080
+
+model_spec:
+  base_model:
+    model_dir: "../build/models/SmolLM2-135M-Instruct"
+
+setting:
+  device: cuda
+  max_seq_len: 512
+  scheduler:
+    max_batch_size: 4
+    max_batched_tokens: 512
+    block_manager:
+      block_size: 16
+      kv_cache_ratio: 0.05
+  generation:
+    max_new_token: 64

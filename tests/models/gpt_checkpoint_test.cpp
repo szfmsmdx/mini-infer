@@ -363,6 +363,34 @@ void CheckOfflineBatch(const fs::path& config_path) {
     }
 }
 
+void CheckEngineTokenBudget(const ModelConfig& model_config, double kv_cache_ratio) {
+    InferenceConfig inference_config;
+    inference_config.device = kLoadDevice;
+    inference_config.cache_config.block_size = 4;
+    inference_config.cache_config.kv_cache_ratio = kv_cache_ratio;
+    inference_config.scheduler_config.max_batch_size = 2;
+    const auto context = static_cast<std::size_t>(GetCommonModelConfig(model_config).context_length);
+
+    // 分别让配置和模型决定有效上限。抢占后丢失全部前缀时也要能重算整条序列。
+    for (const auto max_seq_len : {context - 1, context + 1}) {
+        const auto limit = std::min(max_seq_len, context);
+        inference_config.max_seq_len = max_seq_len;
+        inference_config.scheduler_config.max_batched_tokens = limit - 1;
+        ExpectError("max_batched_tokens must be at least max_seq_len", [&] { Engine engine(inference_config, model_config); });
+
+        inference_config.scheduler_config.max_batched_tokens = limit;
+        Engine engine(inference_config, model_config);
+        const auto rejected = engine.submit(std::vector<std::int32_t>(limit + 1, 1), 1);
+        Check(rejected.status == RequestStatus::kError && !rejected.req_id, "Prompt exceeds the effective context");
+        const auto accepted = engine.submit(std::vector<std::int32_t>(limit, 1), 1);
+        const auto results = engine.step();
+        Check(accepted.req_id && results.size() == 1 && results.front().req_id == accepted.req_id &&
+                  results.front().status == RequestStatus::kSuccess && !results.front().token_id &&
+                  !engine.has_unfinished_requests(),
+              "A full-context prefill must fit the exact budget and leave no room for generation");
+    }
+}
+
 void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPETokenizer& tokenizer) {
     model.save(directory);
     Check(!fs::exists(directory / "tokenizer_config.json"), "Saving a model must not create a tokenizer");
@@ -384,6 +412,7 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     tiny_budget.cache_config.kv_cache_ratio = std::numeric_limits<double>::min();
     const auto config_path_json = directory / "config.json";
     const auto config = LoadModelConfig(config_path_json);
+    CheckEngineTokenBudget(config, test_ratio);
     ExpectError("KV cache budget must cover at least one block", [&] { Engine engine(tiny_budget, config); });
 
     std::set<fs::path> files;

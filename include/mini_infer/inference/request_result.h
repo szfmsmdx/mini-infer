@@ -21,6 +21,10 @@ struct RequestResult {
     std::optional<std::int32_t> token_id; // 本轮回流的 token；EOS 不回流。
     std::string error_message;
 
+    bool is_finished() const noexcept {
+        return status == RequestStatus::kSuccess || status == RequestStatus::kError || status == RequestStatus::kCancelled;
+    }
+
     static RequestResult error(std::string reason, std::optional<RequestId> id = std::nullopt);
 };
 

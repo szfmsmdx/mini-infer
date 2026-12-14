@@ -4,6 +4,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "inference/block_manager.h"
@@ -352,6 +353,37 @@ void CheckSchedulerCancel() {
     CheckPoolReusable(scheduler, 2);
 }
 
+void CheckSchedulerBatchCancel() {
+    Scheduler scheduler(SchedulerConfig{3}, MakeBlockManagerConfig(3));
+    std::vector<RequestResult> results;
+    const auto a = scheduler.add_request({11}, 2).req_id.value();
+    const auto b = scheduler.add_request({21}, 2).req_id.value();
+    const auto c = scheduler.add_request({31}, 2).req_id.value();
+    const auto first = scheduler.schedule(results);
+    scheduler.update_from_output(first, ModelOutput{{{a, {}, 12}, {b, {}, 22}, {c, {}, 32}}}, results);
+    const auto d = scheduler.add_request({41}, 1).req_id.value();
+    const auto e = scheduler.add_request({51}, 1).req_id.value();
+    const auto f = scheduler.add_request({61}, 1).req_id.value();
+
+    Check(scheduler.cancel(std::vector<RequestId>{}).empty(), "empty cancellation must be a no-op");
+    const std::vector<RequestId> ids{e, b, a, e};
+    std::unordered_set<RequestId> expected{a, b, e};
+    for (const auto& result : scheduler.cancel(ids)) {
+        Check(result.status == RequestStatus::kCancelled && !result.token_id && expected.erase(result.req_id.value()) == 1,
+              "each cancelled request must report exactly one terminal result");
+    }
+    Check(expected.empty() && scheduler.cancel(ids).empty(), "cancel both queues and ignore requests already removed");
+
+    // C 继续 decode，D 和 F 按原顺序使用 A、B 归还的两个块。
+    const auto next = scheduler.schedule(results);
+    const auto& batch = next.batches();
+    Check(batch.size() == 3 && batch[0].req_id() == c && batch[0].is_decode() &&
+              batch[1].req_id() == d && batch[2].req_id() == f,
+          "C continues decoding while D and F reuse the released KV blocks in order");
+    scheduler.update_from_output(next, ModelOutput{{{c, {}, 33}, {d, {}, 42}, {f, {}, 62}}}, results);
+    CheckPoolReusable(scheduler, 3);
+}
+
 void CheckSchedulerReservesFirstDecodeSlot() {
     Scheduler scheduler(SchedulerConfig{2}, MakeBlockManagerConfig(2));
     std::vector<RequestResult> results;
@@ -478,6 +510,7 @@ int main() {
         CheckSchedulerUpdateFromOutput();
         CheckSchedulerEos();
         CheckSchedulerCancel();
+        CheckSchedulerBatchCancel();
         CheckSchedulerReservesFirstDecodeSlot();
         CheckSchedulerPreemptsAndReplays();
         CheckSchedulerPreemptsCurrentTail();

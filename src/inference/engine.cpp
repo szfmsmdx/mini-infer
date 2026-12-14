@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -9,6 +11,7 @@
 #include "inference/block_manager.h"
 #include "inference/scheduler.h"
 #include "inference/worker.h"
+#include "utils/logger.h"
 
 namespace mtensor {
 
@@ -33,7 +36,16 @@ Engine::Engine(const InferenceConfig& inference_config, const ModelConfig& model
 
     vocab_size_ = common_model_config.vocab_size;
 
+    const auto& scheduler_config = inference_config.scheduler_config;
+    const auto token_budget = scheduler_config.max_batched_tokens == std::numeric_limits<std::size_t>::max()
+                                  ? "unlimited"
+                                  : std::to_string(scheduler_config.max_batched_tokens);
+    logger.progress("Engine | max_seq_len=" + std::to_string(max_seq_len_) +
+                    " max_batch_size=" + std::to_string(scheduler_config.max_batch_size) +
+                    " max_batched_tokens=" + token_budget);
+    logger.progress("Worker | Loading weights from " + common_model_config.model_dir.u8string());
     worker_ = std::make_unique<Worker>(inference_config, model_config);
+    logger.progress("Worker | Weights loaded, profiling prefill memory");
     const auto budget_bytes = worker_->compute_kv_cache_budget();
     const BlockManagerConfig block_manager_config(inference_config, common_model_config, budget_bytes);
     scheduler_ = std::make_unique<Scheduler>(inference_config.scheduler_config, block_manager_config);
@@ -52,6 +64,10 @@ RequestResult Engine::submit(std::vector<std::int32_t> prompt, std::size_t max_n
 
 std::optional<RequestResult> Engine::cancel(RequestId req_id) {
     return scheduler_->cancel(req_id);
+}
+
+std::vector<RequestResult> Engine::cancel(const std::vector<RequestId>& req_ids) {
+    return scheduler_->cancel(req_ids);
 }
 
 bool Engine::has_unfinished_requests() const {
