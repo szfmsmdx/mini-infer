@@ -13,7 +13,7 @@ import quality
 
 
 class LintPolicy(unittest.TestCase):
-    def test_lint_sources_include_project_users_of_headers_but_not_fetchcontent(self):
+    def test_changed_header_does_not_expand_to_all_translation_units(self):
         root = Path.cwd()
         units = [
             {"directory": str(root), "file": "src/a.cpp"},
@@ -22,22 +22,46 @@ class LintPolicy(unittest.TestCase):
             {"directory": str(root), "file": "build/generated/local.cpp"},
             {"directory": str(root), "file": "build/lint/_deps/lib-src/a.cpp"},
             {"directory": str(root.parent), "file": "outside.cpp"},
+            {"directory": str(root), "file": "src/helper.c"},
         ]
-        self.assertEqual(quality.lint_sources(units, {"include/api.h": [[2, 3]]}), [
-            root / "src/a.cpp", root / "tests/a_test.cpp", root / "build/generated/local.cpp",
+        header = "include/mini_infer/core/tensor/tensor.h"
+        sources, commands = quality.lint_inputs(units, {header: [[2, 3]]})
+        self.assertEqual(sources, [header])
+        self.assertEqual(commands, units[:3])
+        changed = {name: [[1, 1]] for name in (
+            header, "include/api.hpp", "src/a.cpp", "src/not_in_cpu_build.cpp",
+            "build/lint/_deps/lib-src/a.cpp", "build/lint/_deps/lib-src/a.h", "../outside.cpp",
+        )}
+        self.assertEqual(quality.lint_inputs(units, changed)[0], [header, "include/api.hpp", "src/a.cpp"])
+
+    def test_cuda_only_changes_need_format_but_no_cpu_database(self):
+        with patch.object(quality.subprocess, "run") as run:
+            quality.lint({"src/kernel.cu": [[1, 3]], "src/helper.cuh": [[7, 7]]}, Path("unused"), jobs=1)
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["clang-format-18", "--dry-run", "--Werror", "--lines=1:3", "--", "src/kernel.cu"],
+            ["clang-format-18", "--dry-run", "--Werror", "--lines=7:7", "--", "src/helper.cuh"],
         ])
-        self.assertEqual(quality.lint_sources(units, {"src/a.cpp": [[2, 3]]}), [root / "src/a.cpp"])
 
     def test_parallel_lint_preserves_line_filter_and_reports_failed_unit(self):
-        changed = {"include/api.h": [[2, 3]]}
+        changed = {"include/api.h": [[2, 3]], "src/second.cpp": [[5, 5]]}
         rendezvous = Barrier(2, timeout=10)
 
         def run(args, **kwargs):
             if args[0] == "clang-format-18":
                 return subprocess.CompletedProcess(args, 0)
             self.assertEqual(args[0], "clang-tidy-18")
-            self.assertEqual(json.loads(args[-2].split("=", 1)[1]),
-                             [{"name": "/include/api.h", "lines": [[2, 3]]}])
+            name = Path(args[-1]).relative_to(Path.cwd()).as_posix()
+            database = Path(args[2]) / "compile_commands.json"
+            commands = json.loads(database.read_text(encoding="utf-8"))
+            expected_files = ["src/first.cpp", "src/second.cpp"]
+            if name == "src/second.cpp":
+                expected_files.append("build/lint/_deps/lib-src/api.cpp")
+            self.assertEqual([entry["file"] for entry in commands], expected_files)
+            filters = json.loads(args[-2].split("=", 1)[1])
+            expected = {"/" + name: changed[name]}
+            if os.name == "nt":
+                expected["\\" + name.replace("/", "\\")] = changed[name]
+            self.assertEqual({item["name"]: item["lines"] for item in filters}, expected)
             rendezvous.wait()  # Neither invocation can finish before the other one starts.
             name = Path(args[-1]).name
             return subprocess.CompletedProcess(args, int(name == "second.cpp"), stdout=f"{name}\n".encode())
@@ -46,13 +70,13 @@ class LintPolicy(unittest.TestCase):
             build = Path(directory)
             (build / "compile_commands.json").write_text(json.dumps([
                 {"directory": str(Path.cwd()), "file": name}
-                for name in ("src/first.cpp", "src/second.cpp")
+                for name in ("src/first.cpp", "src/second.cpp", "build/lint/_deps/lib-src/api.cpp")
             ]), encoding="utf-8")
             with patch.object(quality.subprocess, "run", side_effect=run), redirect_stdout(output):
                 with self.assertRaises(subprocess.CalledProcessError) as failed:
                     quality.lint(changed, build, jobs=2)
             self.assertEqual(Path(failed.exception.cmd[-1]).name, "second.cpp")
-            self.assertTrue(output.buffer.getvalue().endswith(b"first.cpp\nsecond.cpp\n"))
+            self.assertTrue(output.buffer.getvalue().endswith(b"api.h\nsecond.cpp\n"))
 
 
 class CoveragePolicy(unittest.TestCase):
@@ -158,6 +182,7 @@ class GitChanges(unittest.TestCase):
         changed, cuda = quality.changes("HEAD~1")
         self.assertEqual(changed, {"src/runtime.cpp": [[3, 3]]})
         self.assertEqual(cuda, {"src/runtime.cpp": {3}})
+        self.assertEqual(quality.changes("HEAD~1", check_cuda=False), (changed, {}))
         self.assertEqual(quality.assess({"src/runtime.cpp": {6: True}}, changed, cuda),
                          (1, 1, 0, 1, ["src/runtime.cpp"], True))
         mixed.write_text(mixed.read_text().replace("new_gpu();\n", ""))

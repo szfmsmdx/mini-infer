@@ -17,6 +17,8 @@ env:
   HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
+  # Lint and coverage use the PR head; Release tests use the merge candidate.
+  # All three can start together. Only the approval request must wait.
   lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -38,11 +40,8 @@ jobs:
           -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit=ON
       - name: Check changed C++ lines and CUDA formatting
         run: python3 ci/quality.py lint "$BASE" build/lint
-      - name: Compile library, examples and C++ test sources
-        run: cmake --build build/lint --target all train_gpt chat_gpt --parallel 2
 
   correctness:
-    needs: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -59,7 +58,7 @@ jobs:
       - run: >-
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
           -DCMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit=ON -DPython3_EXECUTABLE="$(command -v python)"
-      - run: cmake --build build/ci --parallel 2
+      - run: cmake --build build/ci --parallel "$(nproc)"
       - name: Run all CPU tests and reject skipped cases
         run: |
           ctest --test-dir build/ci --no-tests=error --output-on-failure --parallel 2 --output-junit results.xml
@@ -75,7 +74,6 @@ jobs:
           if-no-files-found: ignore
 
   coverage:
-    needs: correctness
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -87,12 +85,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: pipx install gcovr==8.3
-      - name: Instrument CPU build with GCC
+      - name: Build instrumented CPU library, examples and native tests with GCC
         run: |
           cmake -S . -B build/cov -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON \
             -DCMAKE_CXX_FLAGS="--coverage -fprofile-update=atomic" -DCMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit=ON \
             -DCMAKE_DISABLE_FIND_PACKAGE_Python3=ON
-          cmake --build build/cov --target all train_gpt chat_gpt --parallel 2
+          cmake --build build/cov --target all train_gpt chat_gpt --parallel "$(nproc)"
       - name: Collect coverage from native C++ unit tests
         run: |
           ctest --test-dir build/cov --no-tests=error --output-on-failure -E '^precision_cpu_test$'
@@ -109,7 +107,7 @@ jobs:
           if-no-files-found: error
 
   coverage-waiver:
-    needs: coverage
+    needs: [lint, correctness, coverage]
     if: github.event_name == 'pull_request' && needs.coverage.outputs.waiver == 'true'
     environment: coverage-exception
     runs-on: ubuntu-24.04
