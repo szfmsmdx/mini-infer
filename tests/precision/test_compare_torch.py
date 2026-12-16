@@ -7,9 +7,10 @@ import unittest
 import torch
 
 from compare_torch import (
-    BINARY, TOLERANCES, UNARY, compare, compare_dual, decode, math_reference,
+    BINARY, TOLERANCES, UNARY, compare_record, decode, math_reference,
     reference, validate_inventory, cohort_ranges, accept_cohorts,
 )
+from precision_gate import evaluate
 
 
 class ComparatorTest(unittest.TestCase):
@@ -26,34 +27,75 @@ class ComparatorTest(unittest.TestCase):
                            "offset": 0, "bits": [v & mask for v in bits.tolist()]}
         return record
 
-    def test_dual_acceptance_is_per_element(self):
+    def test_type_a_preserves_bits_and_checks_each_gradient(self):
         for dtype in TOLERANCES:
-            kw = {"dtype": getattr(torch, dtype)}
-            actual = torch.tensor([1., 2., 9., float("inf"), float("nan"), 0.], **kw)
-            mathematical = torch.tensor([1., 3., 4., 10., 10., .4], **kw)
-            expected = torch.tensor([2., 2., 5., float("inf"), float("nan"), 0.], **kw)
-            result = compare_dual(actual, mathematical, expected, dtype)
-            self.assertEqual(result["math_pass"], 1)
-            self.assertEqual(result["torch_only_pass"], 4)
-            self.assertEqual(result["failed_indices"], [2])
-            self.assertEqual(result["count"], result["math_pass"] +
-                             result["torch_only_pass"] + result["failed"])
+            x = torch.tensor([0., 1.], dtype=getattr(torch, dtype))
+            for op, stage in (("neg", "backward"), ("sum", "backward"), ("add", "grad_a")):
+                result = evaluate(op, stage, x, torch.tensor([-0., 1.], dtype=x.dtype), x, dtype)
+                self.assertEqual(result["type"], "A")
+                self.assertEqual(result["failed_indices"], [0])
 
-    def test_dual_rejects_invalid_special_values_and_metadata(self):
-        actual = torch.tensor([float("inf"), float("nan")])
-        mathematical = torch.tensor([-float("inf"), 0.])
-        expected = mathematical.clone()
-        self.assertEqual(compare_dual(actual, mathematical, expected, "float32")
-                         ["failed_indices"], [0, 1])
-        with self.assertRaises(ValueError):
-            compare_dual(torch.zeros(2), torch.zeros(1), torch.zeros(2), "float32")
-        with self.assertRaises(ValueError):
-            compare_dual(torch.zeros(1), torch.zeros(1), torch.zeros(1).half(), "float32")
+    def test_type_b_rejects_one_ulp_even_if_torch_agrees(self):
+        for dtype in TOLERANCES:
+            ref = torch.tensor([1.], dtype=getattr(torch, dtype))
+            actual = ref + torch.finfo(ref.dtype).eps
+            for op, stage in (("add", "forward"), ("mul", "grad_b")):
+                result = evaluate(op, stage, actual, ref, actual, dtype)
+                self.assertEqual(result["type"], "B")
+                self.assertFalse(result["accepted"])
+
+    def test_bf16_neg_flips_nan_sign_without_changing_payload(self):
+        record = self.record("neg/special", [math.nan], dtype="bfloat16")
+        record["a"]["bits"] = [0x7fc1]
+        actual = math_reference(record)
+        self.assertEqual(actual.view(torch.int16).item() & 0xffff, 0xffc1)
+
+    def test_type_c_torch_budget_is_pointwise_and_not_an_or(self):
+        ref = torch.ones(4)
+        baseline = torch.tensor([1.25, 1.25, 1., math.inf])
+        actual = torch.tensor([1.5, 1.51, 1.01, 2.])
+        result = evaluate("sqrt", "forward", actual, ref, baseline, "float32")
+        self.assertEqual(result["failed_indices"], [1, 2, 3])
+
+    def test_type_d_requires_both_metrics(self):
+        ref = torch.ones(1024)
+        # One outlier, then a systematic error with a small maximum.
+        for spread, expected in ((False, "max_abs_error"), (True, "relative_rms")):
+            actual = ref.clone()
+            if spread:
+                baseline = ref.clone()
+                baseline[0] += .125
+                actual += .015625
+            else:
+                actual[0] += .03125
+                baseline = ref + .0078125
+            result = evaluate("matmul", "forward", actual, ref.double(), baseline, "float32")
+            self.assertFalse(result["accepted"])
+            self.assertEqual(result["failed_metrics"], [expected])
+
+    def test_type_d_zero_tensor_and_nonfinite_results(self):
+        zero = torch.zeros(8)
+        result = evaluate("rms_norm", "grad_weight", zero, zero.double(), zero, "float32")
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["relative_rms"], 0.)
+        invalid = torch.full_like(zero, math.inf)
+        for op in ("matmul", "sigmoid", "add", "neg"):
+            result = evaluate(op, "forward", invalid, zero, invalid, "float32")
+            self.assertFalse(result["accepted"])
+            self.assertEqual(result["nonfinite_failed"], 8)
+
+    def test_gate_rejects_unknown_stages_and_bad_metadata(self):
+        x = torch.ones(2)
+        with self.assertRaises(KeyError):
+            evaluate("sum", "other", x, x, x, "float32")
+        for actual, target, baseline in ((x, x[:1], x), (x, x, x.half()), (x.half(), x, x)):
+            with self.assertRaises(ValueError):
+                evaluate("sum", "forward", actual, target, baseline, "float32")
 
     def test_analytic_formulas_and_both_binary_gradients(self):
         s = 1 / (1 + math.exp(-4.))
         ds = math.exp(-4.) / (1 + math.exp(-4.)) ** 2
-        unary = {"exp": (math.exp(4.), 3 * math.exp(4.)), "sigmoid": (s, 3 * ds),
+        unary = {"log": (math.log(4.), .75), "exp": (math.exp(4.), 3 * math.exp(4.)), "sigmoid": (s, 3 * ds),
                  "silu": (4 * s, 3 * (s + 4 * ds)), "sqrt": (2., .75),
                  "rsqrt": (.5, -.1875), "neg": (-4., -3.)}
         binary = {"add": (6., 3., 3.), "sub": (2., 3., -3.),
@@ -72,15 +114,20 @@ class ComparatorTest(unittest.TestCase):
         record = self.record("sigmoid/backward", [12.], g=[65504.], dtype="float16")
         mathematical = math_reference(record)
         self.assertEqual(mathematical.item(), torch.tensor(.40246554030972825).half().item())
-        zero = torch.zeros_like(mathematical)
-        result = compare_dual(zero, mathematical, reference(record), "float16")
-        self.assertEqual(result["torch_only_pass"], 1)
-        self.assertEqual(result["failed"], 0)
-        record = self.record("sigmoid/backward", [8.], g=[1.], dtype="bfloat16")
-        mathematical = math_reference(record)
-        result = compare_dual(mathematical, mathematical, reference(record), "bfloat16")
-        self.assertEqual(result["math_pass"], 1)
-        self.assertGreater(result["torch_comparison"]["failed"], 0)
+        result = evaluate("sigmoid", "backward", mathematical, mathematical,
+                          reference(record), "float16")
+        self.assertTrue(result["accepted"])
+
+    def test_exp_backward_uses_saved_output_not_unrounded_exponential(self):
+        record = self.record("exp/backward", [12.], g=[.1], dtype="float16")
+        self.assertTrue(math.isfinite(math_reference(record).item()))
+        saved = self.record("exp/forward", [math.inf], dtype="float16")["a"]
+        record["actual"] = saved
+        record["cohorts"] = {"basic": 513, "boundary": 1, "random": 4097}
+        for tensor in (record["a"], record["g"], saved):
+            tensor["shape"] = [4611]
+            tensor["bits"] *= 4611
+        self.assertTrue(compare_record(record, saved)["accepted"])
 
     def test_math_special_values_and_expected_output_overflow(self):
         x = [0., -0., float("inf"), -float("inf"), float("nan")]
@@ -133,24 +180,17 @@ class ComparatorTest(unittest.TestCase):
         for dtype in TOLERANCES:
             a = torch.tensor([1., 2., float("inf"), float("nan")], dtype=getattr(torch, dtype))
             b = torch.tensor([2., 2., -float("inf"), 1.], dtype=a.dtype)
-            result = compare(a, b, dtype)
+            result = evaluate("sigmoid", "forward", a, b, b, dtype)
             self.assertEqual(result["failed_indices"], [0, 2, 3])
-            self.assertEqual(result["finite_failed"], 1)
             self.assertEqual(result["nonfinite_failed"], 2)
 
     def test_matching_nan_inf_and_small_zero_difference(self):
         a = torch.tensor([float("nan"), float("inf"), -float("inf"), 0., -0.])
         b = torch.tensor([float("nan"), float("inf"), -float("inf"), 1e-10, 0.])
-        result = compare(a, b, "float32")
-        self.assertEqual(result["failed"], 0)
+        result = evaluate("sigmoid", "forward", a, b, b, "float32")
+        self.assertTrue(result["accepted"])
         self.assertEqual(result["zero_mismatch"], 1)
         self.assertEqual(result["zero_sign_mismatch"], 1)
-
-    def test_shape_and_dtype_mismatch(self):
-        with self.assertRaises(ValueError):
-            compare(torch.zeros(2), torch.zeros(1), "float32")
-        with self.assertRaises(ValueError):
-            compare(torch.zeros(1), torch.zeros(1).half(), "float32")
 
     def test_real_autograd_uses_supplied_upstream(self):
         a = {"shape": [2], "stride": [2], "offset": 0, "bits": [0, 0]}
@@ -180,44 +220,24 @@ class ComparatorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_inventory(changed, "cpu")
 
-    def test_random_threshold_is_20_not_21(self):
-        # Exercise real dual comparisons, not just fabricated failure counts.
+    def test_one_error_fails_any_cohort(self):
         for dtype in TOLERANCES:
             record = self.record("silu/backward", [1.] * 5330, dtype=dtype)
             record["cohorts"] = {"basic": 513, "boundary": 720, "random": 4097}
-            expected = torch.ones(5330, dtype=getattr(torch, dtype))
-            for failed in (0, 20, 21):
-                actual = expected.clone()
-                actual[1233:1233 + failed] = 2
-                result = compare_dual(actual, expected, expected, dtype)
-                verdict = accept_cohorts(record, result)
-                random = verdict["cohorts"]["random"]
-                self.assertEqual(verdict["accepted"], failed <= 20)
-                self.assertEqual(random["allowed_failures"], 20)
-                self.assertEqual(random["failed"], failed)
-                self.assertEqual(random["failed_indices"], list(range(1233, 1233 + failed)))
-                self.assertEqual(result["failed"], failed)  # Never erase tolerated failures.
-                self.assertAlmostEqual(random["pass_rate"], (4097 - failed) / 4097)
-                self.assertEqual(verdict["cohorts"]["basic"]["count"], 513)
-                self.assertEqual(verdict["cohorts"]["boundary"]["count"], 720)
-
-    def test_strict_cohorts_cannot_borrow_random_budget(self):
-        record = self.record("silu/backward", [1.] * 5330)
-        record["cohorts"] = {"basic": 513, "boundary": 720, "random": 4097}
-        expected = torch.ones(5330)
-        for index, cohort in ((0, "basic"), (512, "basic"),
-                              (513, "boundary"), (1232, "boundary")):
-            actual = expected.clone()
-            actual[index] = 2
-            result = accept_cohorts(record, compare_dual(actual, expected, expected, "float32"))
-            self.assertFalse(result["accepted"])
-            self.assertEqual(result["cohorts"][cohort]["allowed_failures"], 0)
-            self.assertTrue(result["cohorts"]["random"]["accepted"])
+            ref = torch.ones(5330, dtype=getattr(torch, dtype))
+            for index, cohort in ((0, "basic"), (512, "basic"), (513, "boundary"),
+                                  (1232, "boundary"), (1233, "random"), (5329, "random")):
+                actual = ref.clone()
+                actual[index] = 2
+                verdict = evaluate("silu", "backward", actual, ref, ref, dtype)
+                self.assertFalse(verdict["accepted"])
+                group = accept_cohorts(record, verdict)[cohort]
+                self.assertFalse(group["accepted"])
+                self.assertEqual(group["failed_indices"], [index])
         special = self.record("exp/special", [0., 1., 2., 3., 4.])
         special["cohorts"] = {"special": 5}
-        result = accept_cohorts(special, compare_dual(torch.ones(5), torch.zeros(5),
-                                                     torch.zeros(5), "float32"))
-        self.assertFalse(result["accepted"])
+        verdict = evaluate("exp", "special", torch.ones(5), torch.zeros(5), torch.zeros(5), "float32")
+        self.assertFalse(accept_cohorts(special, verdict)["special"]["accepted"])
 
     def test_cohort_metadata_must_cover_all_samples(self):
         record = self.record("silu/forward", [1.] * 5330)

@@ -88,7 +88,7 @@ void CheckUnary(Device device, const Precision& precision, const std::string& op
     const double largest = std::ldexp(2. - epsilon, precision.max_exponent);
     std::vector<double> samples = {-90, -20, -17, -12, -1, -0.001, 0, 0.001,
                                   1, 8, 12, 17, 20, 89, 90};
-    if (op == "sqrt" || op == "rsqrt") samples = {1e-6, 0.001, 0.1, 1, 2, 11, 17, 300, 60000};
+    if (op == "sqrt" || op == "rsqrt" || op == "log") samples = {1e-6, 0.001, 0.1, 1, 2, 11, 17, 300, 60000};
     // 补充 exp 在三种 dtype 上的上溢/下溢和舍入边界附近输入。
     if (op == "exp") {
         for (double v : {-104., -103., -93., -92., -17.34, -17.32,
@@ -97,7 +97,7 @@ void CheckUnary(Device device, const Precision& precision, const std::string& op
     std::mt19937 rng(20261120);
     while (samples.size() < 513) {
         const double u = static_cast<double>(rng() % 100001) / 100000;
-        samples.push_back(op == "sqrt" || op == "rsqrt" ? std::pow(10., -4 + 8*u) : -20 + 40*u);
+        samples.push_back(op == "sqrt" || op == "rsqrt" || op == "log" ? std::pow(10., -4 + 8 * u) : -20 + 40 * u);
     }
     std::vector<double> gradients;
     for (std::size_t i = 0; i < samples.size(); ++i)
@@ -105,7 +105,7 @@ void CheckUnary(Device device, const Precision& precision, const std::string& op
     const std::vector<double> gradient_edges = {
         tiny, -tiny, normal, -normal, 0.5, -0.5, 3., -3., largest, -largest};
     std::vector<double> input_edges;
-    if (op == "sqrt" || op == "rsqrt" || op == "neg") {
+    if (op == "sqrt" || op == "rsqrt" || op == "log" || op == "neg") {
         input_edges = {tiny, 2*tiny, normal-tiny, normal, normal+tiny,
                        1-epsilon/2, 1., 1+epsilon, largest/2, largest};
         // 每一个二进制数量级都实际取样，不仅依赖随机覆盖。
@@ -145,7 +145,7 @@ void CheckUnary(Device device, const Precision& precision, const std::string& op
                                precision.fraction_bits + 1);
         const double magnitude = std::min(largest, std::ldexp(1. + (rng()%65536)/65536., e));
         gradients.push_back(rng()%2 ? magnitude : -magnitude);
-        if (op == "sqrt" || op == "rsqrt" || op == "neg") {
+        if (op == "sqrt" || op == "rsqrt" || op == "log" || op == "neg") {
             const int xe = precision.min_exponent - precision.fraction_bits +
                            rng() % (precision.max_exponent - precision.min_exponent +
                                     precision.fraction_bits + 1);
@@ -171,6 +171,8 @@ void CheckUnary(Device device, const Precision& precision, const std::string& op
     else if (op == "sigmoid") y = sigmoid(x);
     else if (op == "silu") y = silu(x);
     else if (op == "sqrt") y = sqrt(x);
+    else if (op == "log")
+        y = log(x);
     else if (op == "neg") y = -x;
     else y = rsqrt(x);
     Tensor grad_storage(std::vector<int>{count, 2}, precision.dtype, device);
@@ -299,6 +301,7 @@ void CheckSpecialValues(Device device, const Precision& precision) {
     Export<T>(exp(x), x, nullptr, precision, "exp/special");
     Export<T>(sigmoid(x), x, nullptr, precision, "sigmoid/special");
     Export<T>(silu(x), x, nullptr, precision, "silu/special");
+    Export<T>(log(x), x, nullptr, precision, "log/special");
     Export<T>(sqrt(x), x, nullptr, precision, "sqrt/special");
     Export<T>(rsqrt(x), x, nullptr, precision, "rsqrt/special");
     Export<T>(-x, x, nullptr, precision, "neg/special");
@@ -328,7 +331,7 @@ void CheckSpecialValues(Device device, const Precision& precision) {
 template <typename T>
 void Run(Device device, Precision precision) {
     CheckSpecialValues<T>(device, precision);
-    for (const std::string op : {"exp", "sigmoid", "silu", "sqrt", "rsqrt", "neg"})
+    for (const std::string op : {"exp", "log", "sigmoid", "silu", "sqrt", "rsqrt", "neg"})
         CheckUnary<T>(device, precision, op);
     for (const std::string op : {"add", "sub", "mul", "div"})
         CheckBinary<T>(device, precision, op);

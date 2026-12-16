@@ -149,6 +149,12 @@ if(NOT Python3_EXECUTABLE)
 endif()
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
+    add_executable(reduction_precision precision/reduction_precision.cpp)
+    target_link_libraries(reduction_precision PRIVATE mini_infer nlohmann_json::nlohmann_json)
+    add_test(NAME reduction_precision_cpu_test
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/precision/compare_reductions.py"
+        --executable $<TARGET_FILE:reduction_precision> --device cpu
+        --report-dir "${CMAKE_CURRENT_BINARY_DIR}/reductions-cpu")
     add_executable(paged_ops_precision precision/paged_ops_precision.cpp)
     target_link_libraries(paged_ops_precision PRIVATE mini_infer nlohmann_json::nlohmann_json)
     target_include_directories(paged_ops_precision PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -181,6 +187,11 @@ set_tests_properties(precision_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
 
 if(ENABLE_CUDA)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME reduction_precision_cuda_test
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/precision/compare_reductions.py"
+            --executable $<TARGET_FILE:reduction_precision> --device cuda
+            --report-dir "${CMAKE_CURRENT_BINARY_DIR}/reductions-cuda")
+        set_tests_properties(reduction_precision_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME paged_ops_precision_cuda_test
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/precision/compare_paged_ops.py"
             --executable $<TARGET_FILE:paged_ops_precision> --device cuda

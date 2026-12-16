@@ -14,7 +14,7 @@
 | `autograd/` | CPU/CUDA 自动微分 |
 | `optim/` | SGD、Adam 和训练回归 |
 | `utils/` | 日志 |
-| `precision/` | 逐元素精度样本生成、PyTorch 对照脚本和测试依赖 |
+| `precision/` | 算子精度样本、共享判定规则、PyTorch 对照脚本和测试依赖 |
 | `benchmarks/` | 与 ggml 的性能对比 |
 
 三个 benchmark 源文件共用 `tests/benchmarks/bench_common.h` 中的计时、均值、中位数、预热和交替采样函数，各程序通过自己的执行回调确定计时范围。
@@ -47,6 +47,7 @@ ctest --test-dir build/tests -C Release -R '^(online_inference|gpt_checkpoint|gp
 | `attention_cpu_test` / `attention_cuda_test` | FP64 前向参考、Q/K/V 梯度的中心差分、非连续输入和上游梯度、因果遮罩及输入版本检查 |
 | `incremental_cpu_test` / `incremental_cuda_test` | 增量前向与完整序列对照、混合 prefill/decode、跨块和前缀共享、分页梯度对照及 GPT 的 Q/K/V 权重梯度 |
 | `kv_cache_cpu_test` | 块分配与前缀复用、按请求 ID 提交结果、首次 decode 预留、队尾抢占与自抢占、恢复时重用 KV、超出池容量报错 |
+| `reduction_precision_cpu_test` / `reduction_precision_cuda_test` | 三种浮点 dtype，普通和转置矩阵乘、全量和末维 sum/mean、两个轴的 softmax，含反向 |
 | `paged_ops_precision_cpu_test` / `paged_ops_precision_cuda_test` | `packed_rope` 的输出与输入梯度、`paged_causal_attention` 的输出与 Q/K/V 梯度，均与 PyTorch FP64 参考比较 |
 | `module_test` | 直接子模块、共享模块遍历去重、子树起始登记名和深度、参数顺序和打印；拒绝非法名、重名和空子模块后保留原登记 |
 | `gpt_checkpoint_test` / `gpt_checkpoint_cuda_test` | GPT 和 Llama 配置与权重恢复、前向 logits、Worker 采样、离线 Engine 混合组批与取消、单轮 token 预算和有效上下文边界 |
@@ -56,7 +57,7 @@ ctest --test-dir build/tests -C Release -R '^(online_inference|gpt_checkpoint|gp
 | `log_cpu_test` / `log_cuda_test` | log 的 8 种输入 dtype、转置视图、负值和零的行为、三种浮点 dtype 的非连续输入反向与版本检查 |
 | `activation_cpu_test` / `activation_cuda_test` | sigmoid 和 SiLU 的浮点前向、梯度和转置输入；sigmoid 极端梯度的 FP32 中间计算、不同 stride 的输入与上游梯度、零维标量；SiLU 负尾部、计算分支边界、特殊值、no-grad 和输入版本检查；5 种整数输入提升及 sigmoid 输出版本检查；Softmax 的 8 种 dtype、大 logits、转置输入、归约维度、梯度及 FP16 长行 |
 | `rmsnorm_cpu_test` / `rmsnorm_cuda_test` | Module 前向、输入/权重梯度、梯度累加、no-grad、错误形状和原地修改检测 |
-| `rmsnorm_precision_cpu_test` / `rmsnorm_precision_cuda_test` | 三种浮点 dtype、10 个固定案例的前向与两个梯度，数学参考或 Torch 对齐，固定案例必须全部通过 |
+| `rmsnorm_precision_cpu_test` / `rmsnorm_precision_cuda_test` | 三种浮点 dtype、10 个固定案例的前向与两个梯度，按 Type D 分别验收，固定案例必须全部通过 |
 | `rmsnorm_reference_test` | 手算案例与一至三维、单特征输入的中心差分，验证独立解析梯度 |
 | `linear_cpu_test` / `linear_cuda_test` | 二维 FP32 输入，有无 bias 的前向与反向；逐元素检查原始参数梯度及 bias 的 batch 求和；检查构造时拒绝错误的权重或偏置形状 |
 | `weight_init_test` | 固定 seed 下 Kaiming 均匀的 fan_in 边界及 Kaiming 正态的 fan_out 标准差 |
@@ -117,21 +118,18 @@ SGD 的构造形式为 `SGD(parameters, learning_rate, momentum=0)`，Adam 为 `
 
 ## 数值精度检查
 
-`precision_cpu_test` / `precision_cuda_test` 先核对 shape、dtype、device，再逐元素比较数学参考和 PyTorch，满足任一容差即可通过。布局、广播、整数语义、版本检查和自动微分由对应的结构测试覆盖。
+CPU 和 CUDA 调用同一个 `precision/precision_gate.py`。`ENABLE_CUDA` 只控制 CUDA 构建和用例注册。先检查 shape、dtype、device；布局、广播、整数语义和版本检查仍由 C++ 单测覆盖。
 
-`paged_ops_precision_cpu_test` / `paged_ops_precision_cuda_test` 使用同一组 FP32 输入。RoPE 用例包含不同的起始位置，分页 Attention 用例包含变长输入和跨块历史 KV。PyTorch FP64 参考独立计算两者的前向和反向，验收容差为 `atol=2e-6`、`rtol=2e-5`。样本和 `report.json` 保存到 `<构建目录>/tests/paged-ops-cpu/` 和 `paged-ops-cuda/`。
+| Type | 分类依据 | 判定 |
+|---|---|---|
+| A | 无舍入的数据复制、选择或位操作，如 neg、sum 反向 | 逐位一致；极值选择由 C++ 按值和 NaN 语义检查 |
+| B | 单次正确舍入的基础算术，如 add、sub、mul | 有限值与目标 dtype 的正确舍入值相等，0 ULP |
+| C | 不含归约的局部公式，如 div、exp、SiLU、RoPE | 每个元素的绝对误差都达标 |
+| D | 累加、统计量或点积，如 matmul、softmax、RMSNorm、Attention | 每个输出的最大绝对误差、相对 RMS 都达标 |
 
-```sh
-ctest --test-dir build/tests -C Release -R '^(kv_cache_cpu_test|incremental_(cpu|cuda)_test|paged_ops_precision_(cpu|cuda)_test)$' --output-on-failure
-```
+按输出分别选型。例如 `exp` 前向是 C，反向是 B：用实际保存的低精度输出乘上游梯度，不能拿未舍入的指数值代替。新增算子时，在 `TYPES` 登记前向和各梯度，导出相同输入和上游梯度，调用 `evaluate(op, stage, actual, mathematical, baseline, dtype)`。新阶段未登记直接报错。确需改变默认容差时，在 `OVERRIDES` 按算子、dtype、阶段记录并说明依据。
 
-```text
-precision/precision_test.cpp：生成样本 → 运行 mini-infer 前向、反向
-                      ↓ 原始 dtype 编码、shape、stride、偏移、上游梯度
-precision/compare_torch.py：重建相同输入 → 计算 FP64 数学参考 + 实际运行 PyTorch
-                      ↓
-               逐元素验收 → 数学通过 / 仅 Torch 通过 / 两者均失败
-```
+- [算子侧的分类示例](../src/ops/README.md#新算子如何划分精度类型)
 
 ### 安装测试依赖
 
@@ -153,60 +151,34 @@ Linux / Colab 可用 `python3 -m venv build/torch-env` 创建环境，其中 Pyt
 
 CMake 优先使用 `build/torch-env`，也可通过 `-DPython3_EXECUTABLE=<python路径>` 指定。PyTorch 对照需要该环境能导入 `torch`。缺少 Python 时不会注册依赖解释器的对照脚本；逐元素精度测试保留 C++ 入口并返回跳过码。CUDA 测试能否运行还取决于可用设备和驱动。
 
-单跑 CPU 精度对照：
+运行算子精度对照和比较器自测（CUDA 构建把 `cpu` 换成 `cuda`，另查是否有跳过的用例）：
 
-```powershell
-ctest --test-dir build/tests -C Release -R '^precision_cpu_test$' --output-on-failure
+```sh
+ctest --test-dir build/tests -C Release --no-tests=error -R '^(precision_cpu_test|(reduction|paged_ops|rmsnorm)_precision_cpu_test|torch_comparator_test|rmsnorm_reference_test)$' --output-on-failure
 ```
-
-CUDA 构建下使用 `-R '^precision_cuda_test$'`。CTest 负责导出样本并执行 PyTorch 对照。
 
 ### 样本与判定规则
 
-- 覆盖 FP32、FP16、BF16 的 exp、sigmoid、SiLU、sqrt、rsqrt、neg、add、sub、mul、div，检查前向和所有输入梯度。
-- 样本包括每组最初的 513 个回归样本、确定性边界组合、每组 4,097 个固定种子随机样本。随机种子分别为 20261120（一元）和 20261121（二元）。共 102 组、884,818 次逐元素比较。
-- 极端样本覆盖次正规数、正规数边界、最大有限值、正负号组合、相消、半 ULP 舍入边界、exp 溢出/下溢边界、SiLU 导数过零点，以及独立变化的极大、极小和零上游梯度。保留 `(a,b,g)=(60000,2,3)` 和 FP32/BF16 的 `(1e30,1e-10,1e-30)` 等反例。
-- 输入先转换到被测 dtype，再导出原始位编码。PyTorch 恢复同样的 dtype、shape、stride、存储偏移及上游梯度，运行完整输入组，不把失败元素抽成小 Tensor 重算。CPU 对 CPU，CUDA 对 CUDA；不启用 autocast 或 compile。
-- 一元、二元输入及上游梯度包含非连续视图；二元两侧使用不同 stride 和非零偏移。NaN、±Inf、±0 另测前向；二元特殊值共有 49 种输入组合。
+`precision_cpu_test` / `precision_cuda_test` 覆盖三种浮点 dtype 的 exp、log、sigmoid、SiLU、sqrt、rsqrt、neg、add、sub、mul、div。C++ 导出位编码，Python 重建 shape、stride、偏移和上游梯度。每组包含 513 个基础样本、确定性边界样本和 4,097 个固定种子随机样本。特殊值另测前向。**各组都不允许失败**，不按总体通过率放行。
 
-每个元素的验收流程：
+以相同量化输入计算 FP64 参考。A/B/C 对照目标 dtype 的值，D 保留 FP64 参考。非预期 NaN、Inf 或无穷符号错误直接失败。A 的位检查还区分正负零；D 的常规样本要求结果和参考均有限。
 
-```text
-先检查输出 shape、dtype、device，错误直接失败
-    ↓
-与舍入到目标 dtype 的数学参考比较
-    ├─ 达标 → math_pass
-    └─ 未达标 → 与同 dtype、同设备的 PyTorch 比较
-                    ├─ 对齐 → torch_only_pass
-                    └─ 不对齐 → failed
-```
+C、D 的每项误差都使用 `E_ours ≤ max(基础上限, 2 × E_torch)`。两份误差相对于同一个数学参考计算。Torch 在同设备、同 dtype 上运行；非有限的 Torch 误差不扩大上限。
 
-数学参考在 CPU 用 FP64 解析公式计算，最后舍入到目标 dtype。sigmoid 梯度用 `t/(1+t)^2`，其中 `t=exp(-abs(x))`，避免前向饱和后 `1-y` 丢失梯度。
+- C：逐元素基础上限为 `atol + rtol × abs(ref)`。
+- D：最大绝对误差的基础上限为 `atol + rtol × max(abs(ref))`。相对 RMS 为 `RMS(actual - ref) / (RMS(ref) + 1e-8)`，基础上限为 `rtol`。
 
-两种参考使用相同的 dtype 容差。有限值按 `abs(actual-reference) <= atol + rtol*abs(reference)` 判断。同位置 NaN、同号 Inf 视为一致。零/非零和零符号差异用于诊断。两种参考均未通过的元素记为 `failed`，CTest 根据分组阈值决定结果。
-
-每个算子、dtype、前向及各输入梯度分别验收，各组不能互相抵消：
-
-| 样本组 | 数量 | 验收要求 |
-| --- | ---: | --- |
-| basic（基础） | 513 | 全部通过 |
-| boundary（边界） | 按算子和 dtype 变化；SiLU 为 720 | 全部通过，不计入随机通过率 |
-| random（随机） | 4,097 | 通过率至少 99.5%，最多失败 20 个 |
-| special（NaN/Inf/零等特殊值） | 一元 5、二元 49 | 全部通过 |
-
-C++ 导出每组的 `cohorts` 数量，Python 检查分组覆盖完整样本且前后向一致。输入仍作为完整 Tensor 运行参考计算，只按下标分组统计，不改变样本顺序或向量化路径。随机组允许失败数用整数 `4097 // 200 = 20` 计算：20 个失败通过，21 个失败不通过；基础或边界组失败 1 个就不通过。结构性错误（shape/dtype/device）仍直接失败。
-
-| dtype | rtol | atol |
-| --- | ---: | ---: |
+| dtype | 默认 rtol | 默认 atol |
+|---|---:|---:|
 | FP32 | 1.3e-6 | 1e-5 |
 | FP16 | 1e-3 | 1e-5 |
 | BF16 | 1.6e-2 | 1e-5 |
 
-前向和反向均采用 PyTorch 的 dtype 默认容差。[torch.testing.assert_close](https://docs.pytorch.org/docs/stable/testing.html#torch.testing.assert_close)
+分页套件额外保留 FP64 稠密参考的逐元素回归：`atol=2e-6`，`rtol=2e-5`，低精度另加目标 dtype 的 `eps/2` 到 rtol。分页 GPT 集成用例只对照 FP64；分块 RoPE 和分页 Attention 另有同设备 Torch 基线。
 
-`torch_comparator_test` 的 15 项自测覆盖按元素合并两种判定、两边都错、匹配与不匹配的 NaN/Inf、元数据错误、全部算子的前向/解析梯度、极端输入的参考公式、目标 dtype 舍入、位编码/布局、真实上游梯度以及缺失/重复分组；另覆盖三种 dtype 的随机组 20/21 个失败边界、严格组不能借用随机额度、分组元数据缺失或数量错误。
+在构建目录的 `tests/` 下查看 `torch-<device>`、`reductions-<device>`、`rmsnorm-<device>`、`paged-ops-<device>` 中的 `report.json`。先看 `accepted`，再按阶段检查失败下标或超限指标。逐元素报告还给出失败样本和分组信息。
 
-### 本机实测结果
+### 历史结果（旧判定规则）
 
 2026-11-20，Windows CPU、Python 3.13.15、PyTorch 2.11.0+cpu，双参考规则下：
 
@@ -221,11 +193,6 @@ C++ 导出每组的 `cohorts` 数量，Python 检查分组覆盖完整样本且�
 
 2026-11-29 本机后续 CPU 和 CUDA 回归使用 Python 3.11.5、PyTorch 2.8.0+cu126，每个设备 884,818 次比较均为零失败。`torch_comparator_test` 的 15 项自测也通过。
 
-报告保存在 `<构建目录>/tests/torch-cpu/`（CUDA 为 `torch-cuda/`）：
-
-- `samples.jsonl`：完整输入、上游梯度和 mini-infer 结果的位编码，以及 `cohorts` 分组数量。
-- `report.json`：验收规则、环境版本、三类计数、两种参考诊断、全部失败下标和每组前 6 个失败样本。每个 cohort 记录下标起点、数量、通过率、允许失败数及 `accepted`；失败样本标注所属 cohort。`failed` 始终保留实际未对齐元素数，即使在随机额度内也不清零；`failed_groups` 统计未通过验收的算子/dtype/阶段组数，顶层 `accepted` 决定 CTest 返回码。
-
 ## RMSNorm 测试
 
 ```powershell
@@ -237,9 +204,9 @@ ctest --test-dir build/tests -C Release -R '^rmsnorm' --output-on-failure
 | `rmsnorm_cpu_test`、`rmsnorm_cuda_test` | 手算的前向和梯度、层接口、累加、形状和原地修改 |
 | `rmsnorm_precision_cpu_test`、`rmsnorm_precision_cuda_test` | 导出位编码，对照 FP64 解析公式和 `torch.nn.functional.rms_norm` 的实际梯度 |
 
-10 个固定案例覆盖不同维数和 stride、单特征、零值、eps、大小输入及特征维长度 257。每种 dtype 都比较输出、输入梯度和权重梯度，所有元素必须通过。
+10 个固定案例覆盖不同维数和 stride、单特征、零值、eps、大小输入及特征维长度 257。每种 dtype 都比较输出、输入梯度和权重梯度，每个输出的两项 Type D 指标必须同时通过。
 
-FP16/BF16 改用 FP32 中间量后，CPU 和 CUDA 各 5,166 次比较均通过。报告位于 `<构建目录>/tests/rmsnorm-cpu/` 和 `rmsnorm-cuda/`。[失败样本与修复](../note/code/算子精度问题.md#8-补测-rmsnorm基础算子全过组合仍可能出错)
+旧规则下，FP16/BF16 改用 FP32 中间量后，CPU 和 CUDA 各 5,166 次比较均通过。报告位于 `<构建目录>/tests/rmsnorm-cpu/` 和 `rmsnorm-cuda/`。[失败样本与修复](../note/code/算子精度问题.md#8-补测-rmsnorm基础算子全过组合仍可能出错)
 
 ## 布局、迁移和梯度
 
