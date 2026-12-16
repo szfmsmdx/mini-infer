@@ -14,7 +14,31 @@
 namespace mtensor {
 namespace {
 
-// 每个线程处理一行，平方和及归一化中间量保持 float。
+// RMSNorm 的最后一次乘法。前向用归一化结果乘权重，反向用修正后的输入梯度乘 inv_rms。
+// 写回 FP16/BF16 时，若待转换的 FP32 操作数超出目标类型的正规数范围，就保留 FP32 做乘法。
+// 半精度乘积过小或达到幅值上限时，也用原始操作数在 FP32 中重算。
+template <typename T, typename Scale>
+__device__ T ScaleNormalized(float value, Scale scale) {
+    if constexpr (std::is_same_v<T, float>) {
+        return value * scale;
+    } else {
+        constexpr float min_normal = std::is_same_v<T, __half> ? 0x1p-14f : 0x1p-126f;
+        constexpr float max_finite = std::is_same_v<T, __half> ? 65504.0f : 0x1.fep127f;
+        if constexpr (std::is_same_v<Scale, float>) {
+            if (fabsf(scale) < min_normal || fabsf(scale) > max_finite) return static_cast<T>(value * scale);
+        }
+        if (fabsf(value) < min_normal || fabsf(value) > max_finite) {
+            return static_cast<T>(value * static_cast<float>(scale));
+        }
+        const T result = __hmul(static_cast<T>(value), static_cast<T>(scale));
+        if (__hge(__habs(result), T(max_finite)) || __hlt(__habs(result), T(min_normal))) {
+            return static_cast<T>(value * static_cast<float>(scale));
+        }
+        return result;
+    }
+}
+
+// 每个线程处理一行。第一遍用 FP32 累加平方和并计算 inv_rms，第二遍逐元素归一化并乘权重。
 template <typename T>
 __global__ void RMSNormKernel(
     const T* x, const T* weight, T* output,
@@ -40,8 +64,7 @@ __global__ void RMSNormKernel(
 
     for (int j = 0; j < features; ++j) {
         const float x_value = static_cast<float>(x_row[j * x_layout.stride[x_layout.dim - 1]]);
-        const float weight_value = static_cast<float>(weight[j * weight_stride]);
-        output_row[j] = static_cast<T>((x_value * inv_rms) * weight_value);
+        output_row[j] = ScaleNormalized<T>(x_value * inv_rms, weight[j * weight_stride]);
     }
 }
 
@@ -72,7 +95,8 @@ void RMSNormCUDA(const Tensor& x, const Tensor& weight, float eps, Tensor& outpu
 
 namespace {
 
-// 每个线程处理一行，计算输入梯度并保存 FP32 的 inv_rms。
+// 每个线程处理一行。用 FP32 计算 grad * weight 及其投影差，避免两个大数相减前就发生半精度溢出。
+// 保存每行的 inv_rms，供权重梯度复用。
 template <typename T>
 __global__ void RMSNormInputBackwardKernel(
     const T* x, const T* weight, const T* grad, T* dx, float* row_inv_rms,
@@ -110,8 +134,8 @@ __global__ void RMSNormInputBackwardKernel(
         const float weight_value = static_cast<float>(weight[j * weight_stride]);
         const float x_hat = x_value * inv_rms;
         const float weighted_grad = grad_value * weight_value;
-        const float dx_value = (weighted_grad - x_hat * mean_grad_weight_x_hat) * inv_rms;
-        dx_row[j] = static_cast<T>(dx_value);
+        const float corrected = weighted_grad - x_hat * mean_grad_weight_x_hat;
+        dx_row[j] = ScaleNormalized<T>(corrected, inv_rms);
     }
 }
 

@@ -8,6 +8,7 @@
 #include "ops/activation/kernels.h"
 #include "mini_infer/core/tensor/tensor.h"
 #include "backend/cpu/cpu_iteration.h"
+#include "backend/cpu/half_math.h"
 #include "mini_infer/ops/elementwise.h"
 
 namespace mtensor {
@@ -23,9 +24,9 @@ void SigmoidTypedCPU(const Tensor& x, Tensor& out) {
         [&](std::size_t offset) {
             Input value(0);
             std::memcpy(&value, src + offset * sizeof(Input), sizeof(Input));
-            const float v = static_cast<float>(value);
+            const float v = cpu::Load(value);
             const float t = std::exp(-std::abs(v));
-            const Output result(v >= 0.0f ? 1.0f / (1.0f + t) : t / (1.0f + t));
+            const Output result = cpu::Store<Output>(v >= 0.0f ? 1.0f / (1.0f + t) : t / (1.0f + t));
             std::memcpy(dst, &result, sizeof(Output));
             dst += sizeof(Output);
         });
@@ -41,17 +42,19 @@ void SiluTypedCPU(const Tensor& x, Tensor& out) {
         [&](std::size_t offset) {
             Input value(0);
             std::memcpy(&value, src + offset * sizeof(Input), sizeof(Input));
-            const float v = static_cast<float>(value);
-            float y;
+            const float v = cpu::Load(value);
+            Output result(0);
             if (v < -80.0f) {
                 // 负尾部用 double，避免 exp(x) 在乘 x 前下溢。
                 const double t = std::exp(static_cast<double>(v));
-                y = static_cast<float>(v * t / (1.0 + t));
+                result = cpu::Store<Output>(static_cast<float>(v * t / (1.0 + t)));
             } else {
                 const float t = std::exp(-std::abs(v));
-                y = v >= 0.0f ? v / (1.0f + t) : (v * t) / (1.0f + t);
+                if constexpr (std::is_same_v<Output, Float16>)
+                    result = cpu::ScaleHalf((v >= 0.0f ? 1.0f : t) / (1.0f + t), value);
+                else
+                    result = cpu::Store<Output>(v >= 0.0f ? v / (1.0f + t) : (v * t) / (1.0f + t));
             }
-            const Output result(y);
             std::memcpy(dst, &result, sizeof(Output));
             dst += sizeof(Output);
         });
@@ -67,10 +70,13 @@ void SigmoidBackwardTypedCPU(const Tensor& x, const Tensor& output_grad, Tensor&
             T value(0), upstream(0);
             std::memcpy(&value, input + xi * sizeof(T), sizeof(T));
             std::memcpy(&upstream, grad + gi * sizeof(T), sizeof(T));
-            const float t = std::exp(-std::abs(static_cast<float>(value)));
+            const float t = std::exp(-std::abs(cpu::Load(value)));
             const float denominator = 1.0f + t;
-            // 中间保持 FP32，先乘上游梯度，最后才写回原 dtype。
-            const T result((static_cast<float>(upstream) * t) / (denominator * denominator));
+            T result(0);
+            if constexpr (std::is_same_v<T, Float16>)
+                result = cpu::ScaleHalf(t / (denominator * denominator), upstream);
+            else
+                result = cpu::Store<T>((cpu::Load(upstream) * t) / (denominator * denominator));
             std::memcpy(output, &result, sizeof(T));
             output += sizeof(T);
         });
@@ -86,20 +92,25 @@ void SiluBackwardTypedCPU(const Tensor& x, const Tensor& output_grad, Tensor& dx
             T value(0), upstream(0);
             std::memcpy(&value, input + xi * sizeof(T), sizeof(T));
             std::memcpy(&upstream, grad + gi * sizeof(T), sizeof(T));
-            const float x_value = static_cast<float>(value);
-            const float g = static_cast<float>(upstream);
+            const float x_value = cpu::Load(value);
             T result(0);
-            if constexpr (std::is_same_v<T, float>) {
-                // 导数在 x ≈ -1.27846 处过零；保留相消后的差值，乘完上游梯度再舍入。
+            if (std::is_same_v<T, float> || x_value < -80.0f) {
+                // 保护导数过零时的相消和 BF16 负尾部乘大梯度前的下溢。
                 const double v = x_value;
                 const double t = std::exp(-std::abs(v));
                 const double denom = (1.0 + t) * (1.0 + t);
                 const double derivative = v >= 0.0 ? (1.0 + t + v * t) / denom
                                                    : t * ((1.0 + v) + t) / denom;
-                result = static_cast<float>(g * derivative);
+                result = cpu::Store<T>(static_cast<float>(cpu::Load(upstream) * derivative));
             } else {
-                const float s = 1.0f / (1.0f + std::exp(-x_value));
-                result = T((g * s) * (1.0f + x_value * (1.0f - s)));
+                const float t = std::exp(-std::abs(x_value));
+                const float denom = (1.0f + t) * (1.0f + t);
+                const float derivative = x_value >= 0.0f ? (1.0f + t + x_value * t) / denom
+                                                         : t * ((1.0f + x_value) + t) / denom;
+                if constexpr (std::is_same_v<T, Float16>)
+                    result = cpu::ScaleHalf(derivative, upstream);
+                else
+                    result = cpu::Store<T>(cpu::Load(upstream) * derivative);
             }
             std::memcpy(output, &result, sizeof(T));
             output += sizeof(T);

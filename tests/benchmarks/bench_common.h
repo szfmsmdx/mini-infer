@@ -3,7 +3,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <iomanip>
 #include <numeric>
+#include <sstream>
+#include <string>
+
+#include "workload.h"
 
 namespace benchmark {
 
@@ -47,6 +52,25 @@ void MeasureAlternating(RunMini run_mini, RunGgml run_ggml,
             mini[i] = TimeMs(run_mini);
         }
     }
+}
+
+inline std::string WorkloadHeader(char sep) {
+    return std::string("flops") + sep + "bytes" + sep + "flop_per_byte" + sep +
+           "mini_tflops" + sep + "ggml_tflops" + sep + "mini_gb_per_s" + sep + "ggml_gb_per_s";
+}
+
+// 与已有的 Matmul GFLOP/s 一样按均值计算。没有计时结果时保留工作量，吞吐列留空。
+inline std::string WorkloadFields(const Workload& work, char sep, double mini_ms = 0, double ggml_ms = 0) {
+    std::ostringstream out;
+    out << std::setprecision(9) << work.flops << sep << work.bytes << sep << work.FlopsPerByte() << sep;
+    if (mini_ms > 0) out << work.Tflops(mini_ms);
+    out << sep;
+    if (ggml_ms > 0) out << work.Tflops(ggml_ms);
+    out << sep;
+    if (mini_ms > 0) out << work.GbPerSecond(mini_ms);
+    out << sep;
+    if (ggml_ms > 0) out << work.GbPerSecond(ggml_ms);
+    return out.str();
 }
 
 }  // namespace benchmark

@@ -29,6 +29,7 @@
 
 namespace {
 using namespace mtensor;
+using benchmark::Op;
 using Context = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
 using Buffer = std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
 constexpr float kEps = 1e-5f;
@@ -37,11 +38,6 @@ constexpr Device kDevice = Device::kCUDA;
 #else
 constexpr Device kDevice = Device::kCPU;
 #endif
-
-enum class Op {
-    Add, Sub, Mul, Div, Neg, Sqrt, Rsqrt, Exp, Sigmoid, Silu,
-    SumAll, SumLast, MeanAll, MeanLast, Matmul, Linear, RMSNorm
-};
 
 struct Operator {
     Op op;
@@ -214,6 +210,7 @@ double CheckOutput(const Tensor& actual, const GgmlCall& reference) {
 
 void RunCase(ggml_backend_t backend, const Operator& op, int rows, const Options& options) {
     const int cols = options.cols;
+    const auto workload = benchmark::EstimateWorkload(op.op, rows, cols, sizeof(float));
     const std::size_t count = static_cast<std::size_t>(rows) * cols;
     const bool binary = op.op == Op::Add || op.op == Op::Sub || op.op == Op::Mul || op.op == Op::Div;
     const bool matrix = op.op == Op::Matmul || op.op == Op::Linear;
@@ -266,7 +263,8 @@ void RunCase(ggml_backend_t backend, const Operator& op, int rows, const Options
         for (int i = 0; i < ggml_graph_n_nodes(reference.graph); ++i) {
             if (!ggml_backend_supports_op(backend, ggml_graph_node(reference.graph, i))) {
                 std::cout << op.name << ',' << rows << ',' << cols
-                          << ",float32,,,,,,,unsupported_ggml" << std::endl;
+                          << ",float32,,,,,,,unsupported_ggml,"
+                          << benchmark::WorkloadFields(workload, ',') << std::endl;
                 return;
             }
         }
@@ -296,10 +294,13 @@ void RunCase(ggml_backend_t backend, const Operator& op, int rows, const Options
         SynchronizeMini();
         max_error = std::max(max_error, CheckOutput(actual, reference));
     }
+    const double mini_mean = benchmark::Mean(mini);
+    const double ggml_mean = benchmark::Mean(ggml);
     std::cout << op.name << ',' << rows << ',' << cols << ",float32,"
-              << benchmark::Mean(mini) << ',' << benchmark::Mean(ggml) << ','
+              << mini_mean << ',' << ggml_mean << ','
               << benchmark::Median(mini) << ',' << benchmark::Median(ggml) << ','
-              << benchmark::Mean(mini) / benchmark::Mean(ggml) << ',' << max_error << ",pass" << std::endl;
+              << mini_mean / ggml_mean << ',' << max_error << ",pass,"
+              << benchmark::WorkloadFields(workload, ',', mini_mean, ggml_mean) << std::endl;
 }
 
 }  // namespace
@@ -326,6 +327,7 @@ int main(int argc, char** argv) {
                   << "# backend=" << ggml_backend_dev_description(ggml_backend_get_device(backend.get())) << '\n'
                   << "# scope=full_forward_call inputs_prepared_outside_timing dtype=float32\n"
                   << "# includes=output_and_temporary_allocation,ggml_graph_build,compute,sync,cleanup\n"
+                  << "# workload=logical_ops fma=2 neg_sqrt_rsqrt_exp=1_each bytes=inputs_weights_outputs_once rates=per_mean_time\n"
                   << "# ggml_revision=" << BENCH_GGML_REVISION << '\n'
                   << "# mini_revision=" << BENCH_MINI_REVISION << " config=" << BENCH_BUILD_CONFIG << '\n'
 #ifdef _MSC_VER
@@ -336,7 +338,8 @@ int main(int argc, char** argv) {
                   << "# warmups=" << options.warmups << " samples=" << options.samples
                   << " alternating_order=true seed=42\n"
                   << "op,rows,cols,dtype,mini_mean_ms,ggml_mean_ms,mini_median_ms,ggml_median_ms,"
-                     "mini_over_ggml,max_abs_error,status" << std::endl;
+                     "mini_over_ggml,max_abs_error,status,"
+                  << benchmark::WorkloadHeader(',') << std::endl;
         const std::vector<int> rows = options.rows ? std::vector<int>{options.rows} : std::vector<int>{1, 32, 128};
         for (const auto& op : kOperators) {
             if (options.op != "all" && options.op != op.name) continue;

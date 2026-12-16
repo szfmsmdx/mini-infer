@@ -627,6 +627,38 @@ void TestHalfDiv() {
     CheckHalfDivNaN(Dtype::kBFloat16);
 }
 
+template <typename T>
+void TestHalfVectors(Dtype dtype) {
+    // 偏移一个元素，覆盖非对齐读、32/8 元素向量和不足一个向量的尾部。
+    constexpr int count = 37;
+    const T odd = T::from_bits(T(1).bits + 1);
+    const T half_ulp((static_cast<float>(odd) - 1.0f) * 0.5f);
+    const auto infinity = T(std::numeric_limits<float>::infinity()).bits;
+    const T x[] = {T(1), odd, T(3), T(-0.0f), T::from_bits(1), T::from_bits(infinity - 1),
+                   T::from_bits(infinity + 5), T(4), T(5)};
+    const T y[] = {half_ulp, half_ulp, T(-7), T(2), T(0.5f), T(2), T(1), T(0), T(3)};
+    std::vector<T> left(count + 1, T(0)), right(count + 1, T(0));
+    std::vector<std::uint16_t> sum, diff, product, quotient, root;
+    for (int i = 0; i < count; ++i) {
+        left[i + 1] = x[i % 9];
+        right[i + 1] = y[i % 9];
+        const float a = static_cast<float>(left[i + 1]);
+        const float b = static_cast<float>(right[i + 1]);
+        sum.push_back(T(a + b).bits);
+        diff.push_back(T(a - b).bits);
+        product.push_back(T(a * b).bits);
+        quotient.push_back(T(a / b).bits);
+        root.push_back(T(std::sqrt(a)).bits);
+    }
+    const auto a = Tensor(left.data(), {count + 1}, dtype).narrow(0, 1, count);
+    const auto b = Tensor(right.data(), {count + 1}, dtype).narrow(0, 1, count);
+    CheckValues(a + b, sum);
+    CheckValues(a - b, diff);
+    CheckValues(a * b, product);
+    CheckValues(a / b, quotient);
+    CheckValues(mtensor::sqrt(a), root);
+}
+
 void TestNeg() {
     float input[] = {1.0f, -2.0f, 0.0f};
     Tensor a(input, {3}, Dtype::kFloat32);
@@ -811,6 +843,8 @@ int main() {
         TestHalfSub();
         TestHalfMul();
         TestHalfDiv();
+        TestHalfVectors<mtensor::Float16>(Dtype::kFloat16);
+        TestHalfVectors<mtensor::BFloat16>(Dtype::kBFloat16);
         TestNeg();
         TestOutReuse();
         TestErrors();

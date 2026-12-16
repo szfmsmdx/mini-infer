@@ -83,12 +83,13 @@ void RunCase(ggml_backend_t backend, int m, int k, int n) {
     benchmark::MeasureAlternating(run_mini, run_ggml, mini, ggml);
     const double mini_mean = benchmark::Mean(mini);
     const double ggml_mean = benchmark::Mean(ggml);
-    const double flops = 2.0 * m * k * n;
+    const auto workload = benchmark::MatmulWorkload(m, k, n, sizeof(float));
     std::cout << m << '\t' << k << '\t' << n << '\t'
               << mini_mean << '\t' << ggml_mean << '\t'
               << benchmark::Median(mini) << '\t' << benchmark::Median(ggml) << '\t'
-              << flops / (mini_mean * 1e6) << '\t' << flops / (ggml_mean * 1e6) << '\t'
-              << mini_mean / ggml_mean << std::endl;
+              << workload.flops / (mini_mean * 1e6) << '\t' << workload.flops / (ggml_mean * 1e6) << '\t'
+              << mini_mean / ggml_mean << '\t'
+              << benchmark::WorkloadFields(workload, '\t', mini_mean, ggml_mean) << std::endl;
 }
 }  // namespace
 
@@ -107,9 +108,10 @@ int main(int argc, char** argv) {
         if (!backend) throw std::runtime_error("ggml CUDA backend initialization failed");
         std::cout << std::fixed << std::setprecision(4)
                   << device.name << " (SM" << device.major << device.minor << "), FP32, weight.T, "
-                  << kWarmups << " warmups, " << kSamples << " timed runs per backend\n"
+                  << kWarmups << " warmups, " << kSamples << " timed runs per backend, rates use mean time and logical I/O bytes\n"
                   << "M\tK\tN\tmini mean ms\tggml mean ms\tmini median ms\tggml median ms\t"
-                     "mini GFLOP/s\tggml GFLOP/s\tmini/ggml" << std::endl;
+                     "mini GFLOP/s\tggml GFLOP/s\tmini/ggml\t"
+                  << benchmark::WorkloadHeader('\t') << std::endl;
         if (model_cases) {
             for (int m : {1, 2, 4, 8, 32, 128, 512}) RunCase(backend.get(), m, 4096, 4096);
             for (int m : {1, 32, 512}) {

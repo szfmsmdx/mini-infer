@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
 #include <iostream>
@@ -48,6 +49,64 @@ void CheckHalf(Dtype dtype) {
     if (result.dtype() != dtype || Decode(result.data_ptr()) != 0.0625f) {
         throw std::runtime_error("half matmul FP32 accumulation");
     }
+}
+
+void CheckHalfTiles(Dtype dtype) {
+    // M、K、N 都有尾块。两个输入从非对齐位置开始，A 还要转置。
+    constexpr int m = 17, k = 33, n = 19;
+    std::vector<float> a(k * (m + 1)), b(k * (n + 1));
+    for (int p = 0; p < k; ++p) {
+        for (int i = 0; i < m; ++i) a[p * (m + 1) + i + 1] = (p + 2 * i) % 5 - 2;
+        for (int j = 0; j < n; ++j) b[p * (n + 1) + j + 1] = (3 * p + j) % 7 - 3;
+    }
+    const auto lhs = Tensor(a.data(), {k, m + 1}, Dtype::kFloat32, kDevice).to(dtype).narrow(1, 1, m).transpose(0, 1);
+    const auto rhs = Tensor(b.data(), {k, n + 1}, Dtype::kFloat32, kDevice).to(dtype).narrow(1, 1, n);
+    Tensor storage = full({m + 2, n}, 42.0f, dtype, kDevice);
+    Tensor out = storage.narrow(0, 1, m);
+    matmul_out(lhs, rhs, out);
+    const Tensor host = storage.to(Device::kCPU).to(Dtype::kFloat32);
+    const auto* values = static_cast<const float*>(host.data_ptr());
+    for (int j = 0; j < n; ++j) {
+        if (values[j] != 42 || values[(m + 1) * n + j] != 42) {
+            throw std::runtime_error("matmul_out wrote outside the output view");
+        }
+        for (int i = 0; i < m; ++i) {
+            float expected = 0;
+            for (int p = 0; p < k; ++p) {
+                expected += a[p * (m + 1) + i + 1] * b[p * (n + 1) + j + 1];
+            }
+            if (values[(i + 1) * n + j] != expected) throw std::runtime_error("strided half matmul");
+        }
+    }
+}
+
+void CheckHalfLongK(Dtype dtype) {
+    // 首个 K 块累加到 4096，随后 255 个块各加 1，尾项抵消 4096。
+    // 若每 16 项就舍入到 FP16/BF16，后续的 1 都会丢失。
+    constexpr int k = 4097, n = 17;
+    std::vector<float> row(k, 0.0625f);
+    std::fill_n(row.begin(), 16, 256.0f);
+    row.back() = -4096.0f;
+    const auto a = Tensor(row.data(), {1, k}, Dtype::kFloat32, kDevice).to(dtype).broadcast({2, k});
+    const auto b = full({n, k}, 1.0f, dtype, kDevice).transpose(0, 1);
+    const Tensor host = a.matmul(b).to(Device::kCPU).to(Dtype::kFloat32);
+    const auto* values = static_cast<const float*>(host.data_ptr());
+    for (int i = 0; i < 2 * n; ++i) {
+        if (values[i] != 255) throw std::runtime_error("long half dot product lost FP32 accumulation or K tail");
+    }
+}
+
+void CheckTinyBF16CPU() {
+    // 回退按整个矩阵决定。检查次正规结果时，两个输入都必须是正规数。
+    const auto check = [](std::uint16_t a, std::uint16_t b, std::uint16_t expected, const char* message) {
+        const Tensor x(&a, {1, 1}, Dtype::kBFloat16);
+        const Tensor y(&b, {1, 1}, Dtype::kBFloat16);
+        for (const auto& out : {x.matmul(y), y.matmul(x)}) {
+            if (*static_cast<const std::uint16_t*>(out.data_ptr()) != expected) throw std::runtime_error(message);
+        }
+    };
+    check(0x0001u, 0x7f00u, EncodeBFloat16(0.015625f), "BF16 matmul flushed a subnormal input");
+    check(0x0080u, 0x3f00u, 0x0040u, "BF16 matmul flushed a subnormal result");
 }
 
 void CheckFloat() {
@@ -192,6 +251,11 @@ int main() {
         CheckOutReuse();
         CheckHalf<EncodeFloat16, DecodeFloat16>(Dtype::kFloat16);
         CheckHalf<EncodeBFloat16, DecodeBFloat16>(Dtype::kBFloat16);
+        CheckHalfTiles(Dtype::kFloat16);
+        CheckHalfTiles(Dtype::kBFloat16);
+        CheckHalfLongK(Dtype::kFloat16);
+        CheckHalfLongK(Dtype::kBFloat16);
+        if (kDevice == Device::kCPU) CheckTinyBF16CPU();
         CheckInteger<std::int8_t>(Dtype::kInt8);
         CheckInteger<std::uint8_t>(Dtype::kUInt8);
         CheckInteger<std::int16_t>(Dtype::kInt16);

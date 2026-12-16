@@ -1,3 +1,4 @@
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -16,14 +17,24 @@
 namespace mtensor {
 namespace {
 
+// 令 t = exp(-|x|)，使指数项始终不超过 1。正半轴计算 1 / (1 + t)，负半轴计算 t / (1 + t)。
 template <typename In, typename Out>
 __global__ void SigmoidKernel(const In* x, Out* out, std::size_t count, CUDALayout x_layout) {
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const auto xi = GetNumelIndex(i, x_layout);
-    const float v = static_cast<float>(x[xi]);
-    const float t = expf(-fabsf(v));
-    out[i] = static_cast<Out>(v >= 0.0f ? 1.0f / (1.0f + t) : t / (1.0f + t));
+    if constexpr (std::is_same_v<Out, float>) {
+        const float v = static_cast<float>(x[xi]);
+        const float t = expf(-fabsf(v));
+        out[i] = v >= 0.0f ? 1.0f / (1.0f + t) : t / (1.0f + t);
+    } else {
+        const In v = x[xi];
+        const In t = hexp(__hneg(__habs(v)));
+        const bool negative = __hlt(v, In(0));
+        const In q = __hdiv(negative ? t : In(1), __hadd(In(1), t));
+        // 负半轴满足 s = t - t * s。用初值 q 代入右侧，FMA 只在算完 t - t * q 后舍入一次。
+        out[i] = negative ? __hfma(__hneg(q), t, t) : q;
+    }
 }
 
 template <typename In, typename Out>
@@ -31,11 +42,21 @@ void LaunchSigmoid(const Tensor& x, Tensor& out) {
     LaunchUnary<In, Out, SigmoidKernel<In, Out>>(x, out);
 }
 
+// 半精度 SiLU 直接计算 x / (1 + exp(-x))，避免先把 sigmoid(x) 舍入再乘 x。
+// x 过小时 exp(-x) 可能溢出，改用 exp(x) 计算负半轴的等价式。
 template <typename In, typename Out>
 __global__ void SiluKernel(const In* x, Out* out, std::size_t count, CUDALayout x_layout) {
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const auto xi = GetNumelIndex(i, x_layout);
+    if constexpr (!std::is_same_v<Out, float>) {
+        constexpr float lower = std::is_same_v<In, __half> ? -11.0f : -80.0f;
+        const In v = x[xi];
+        if (__hge(v, In(lower))) {
+            out[i] = __hdiv(v, __hadd(In(1), hexp(__hneg(v))));
+            return;
+        }
+    }
     const float v = static_cast<float>(x[xi]);
     float y;
     if (v < -80.0f) {
@@ -54,6 +75,22 @@ void LaunchSilu(const Tensor& x, Tensor& out) {
     LaunchUnary<In, Out, SiluKernel<In, Out>>(x, out);
 }
 
+// Sigmoid 和 SiLU 反向共用的缩放步骤。用 FP32 导数乘上游梯度，数值范围允许时用半精度乘法。
+template <typename T>
+__device__ T ScaleGradient(T grad, float derivative) {
+    // 极小导数先舍入可能归零，而与大上游梯度相乘后仍可表示。
+    constexpr float min_normal = std::is_same_v<T, __half> ? 0x1p-14f : FLT_MIN;
+    constexpr float largest = std::is_same_v<T, __half> ? 65504.0f : 0x1.fep127f;
+    if (fabsf(derivative) < min_normal)
+        return static_cast<T>(static_cast<float>(grad) * derivative);
+    const T result = __hmul(grad, static_cast<T>(derivative));
+    // 接近上限时，提前舍入导数可能改变最终结果是否溢出。
+    if (__hge(__habs(result), T(largest)))
+        return static_cast<T>(static_cast<float>(grad) * derivative);
+    return result;
+}
+
+// 从输入重算导数 t / (1 + t)²，避免半精度前向结果已舍入到 0 或 1 时丢失梯度。
 template <typename T>
 __global__ void SigmoidBackwardKernel(const T* x, const T* grad, T* dx,
                                       std::size_t count, CUDALayout x_layout, CUDALayout grad_layout) {
@@ -62,10 +99,13 @@ __global__ void SigmoidBackwardKernel(const T* x, const T* grad, T* dx,
     const auto xi = GetNumelIndex(i, x_layout);
     const auto gi = GetNumelIndex(i, grad_layout);
     const float value = static_cast<float>(x[xi]);
-    const float upstream = static_cast<float>(grad[gi]);
     const float t = expf(-fabsf(value));
     const float denominator = 1.0f + t;
-    dx[i] = static_cast<T>((upstream * t) / (denominator * denominator));
+    if constexpr (std::is_same_v<T, float>) {
+        dx[i] = (grad[gi] * t) / (denominator * denominator);
+    } else {
+        dx[i] = ScaleGradient(grad[gi], t / (denominator * denominator));
+    }
 }
 
 template <typename T>
@@ -73,6 +113,7 @@ void LaunchSigmoidBackward(const Tensor& x, const Tensor& output_grad, Tensor& d
     LaunchBackward<T, SigmoidBackwardKernel<T>>(x, output_grad, dx);
 }
 
+// 半精度输入通常用 FP32 计算 SiLU 导数。FP32 输入或 x < -80 时，用 double 算完导数并乘上游梯度。
 template <typename T>
 __global__ void SiluBackwardKernel(const T* x, const T* grad, T* dx,
                                       std::size_t count, CUDALayout x_layout, CUDALayout grad_layout) {
@@ -81,18 +122,25 @@ __global__ void SiluBackwardKernel(const T* x, const T* grad, T* dx,
     const auto xi = GetNumelIndex(i, x_layout);
     const auto gi = GetNumelIndex(i, grad_layout);
     const float value = static_cast<float>(x[xi]);
-    const float upstream = static_cast<float>(grad[gi]);
-    if constexpr (std::is_same_v<T, float>) {
-        const double v = value;
-        const double t = ::exp(-::fabs(v));
-        const double denom = (1.0 + t) * (1.0 + t);
-        const double derivative = v >= 0.0 ? (1.0 + t + v * t) / denom
-                                           : t * ((1.0 + v) + t) / denom;
-        dx[i] = static_cast<float>(upstream * derivative);
-    } else {
-        const float s = 1.0f / (1.0f + expf(-value));
-        dx[i] = static_cast<T>((upstream * s) * (1.0f + value * (1.0f - s)));
+    if constexpr (!std::is_same_v<T, float>) {
+        if (value >= -80.0f) {
+            // 导数过零处的相消保留 FP32。
+            const float t = expf(-fabsf(value));
+            const float denom = (1.0f + t) * (1.0f + t);
+            const float derivative = value >= 0.0f ? (1.0f + t + value * t) / denom
+                                                   : t * ((1.0f + value) + t) / denom;
+            dx[i] = ScaleGradient(grad[gi], derivative);
+            return;
+        }
     }
+    // 负尾部的指数在 FP32 中也可能下溢，乘大梯度后却仍然可表示。
+    const double v = value;
+    const double t = ::exp(-::fabs(v));
+    const double denom = (1.0 + t) * (1.0 + t);
+    const double derivative = v >= 0.0 ? (1.0 + t + v * t) / denom
+                                       : t * ((1.0 + v) + t) / denom;
+    const float upstream = static_cast<float>(grad[gi]);
+    dx[i] = static_cast<T>(static_cast<float>(upstream * derivative));
 }
 
 template <typename T>
