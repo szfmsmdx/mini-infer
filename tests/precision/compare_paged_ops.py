@@ -1,4 +1,4 @@
-"""Compare paged operators and GPT inference with dense PyTorch FP64 references."""
+"""Check paged operators against dense FP64 formulas and same-device PyTorch."""
 
 import argparse
 import json
@@ -8,38 +8,58 @@ import subprocess
 import torch
 import torch.nn.functional as F
 
+from precision_gate import PAGED_TOLERANCE, evaluate
 
-def matrix(values, channels):
-    return torch.tensor(values, dtype=torch.float64).reshape(-1, channels)
+
+CASES = {
+    "packed_rope": ("packed_rope", "float32"),
+    "split_rope": ("packed_rope", "float32"),
+    "packed_rope_bf16": ("packed_rope", "bfloat16"),
+    "split_rope_bf16": ("packed_rope", "bfloat16"),
+    "paged_attention": ("paged_causal_attention", "float32"),
+    "paged_gqa": ("paged_causal_attention", "float32"),
+    "paged_gqa_fp16": ("paged_causal_attention", "float16"),
+    "paged_gqa_bf16": ("paged_causal_attention", "bfloat16"),
+    "paged_gpt": ("paged_gpt", "float32"),
+}
+
+
+def matrix(values, channels, dtype=torch.float64, device="cpu"):
+    return torch.tensor(values, dtype=dtype, device=device).reshape(-1, channels)
 
 
 def rotate_heads(x, heads, position, interleaved=True):
     rows, channels = x.shape
     head_width = channels // heads
-    frequencies = 10000 ** (-torch.arange(0, head_width, 2, dtype=x.dtype) / head_width)
-    angles = torch.arange(position, position + rows, dtype=x.dtype)[:, None, None] * frequencies
-    values = x.reshape(rows, heads, head_width)
+    # Keep positions and trigonometry in at least FP32 for the BF16 reference.
+    work = x.float() if x.dtype == torch.bfloat16 else x
+    frequencies = 10000 ** (-torch.arange(0, head_width, 2, dtype=work.dtype, device=x.device) / head_width)
+    angles = torch.arange(position, position + rows, dtype=work.dtype, device=x.device)[:, None, None] * frequencies
+    values = work.reshape(rows, heads, head_width)
     even, odd = (values[..., ::2], values[..., 1::2]) if interleaved else values.chunk(2, dim=-1)
     rotated = (even * angles.cos() - odd * angles.sin(), even * angles.sin() + odd * angles.cos())
-    return (torch.stack(rotated, dim=-1) if interleaved else torch.cat(rotated, dim=-1)).reshape(rows, channels)
+    output = torch.stack(rotated, dim=-1) if interleaved else torch.cat(rotated, dim=-1)
+    return output.reshape(rows, channels).to(x.dtype)
 
 
-def rope_reference(case, heads, channels):
-    x = matrix(case["input"], channels).requires_grad_(True)
+def rope_reference(case, heads, channels, dtype=torch.float64, device="cpu"):
+    x = matrix(case["input"], channels, dtype, device).requires_grad_(True)
     offsets = case["offsets"]
     output = torch.cat([rotate_heads(x[start:end], heads, position, case["interleaved"])
                         for start, end, position in zip(offsets[:-1], offsets[1:], case["positions"], strict=True)])
-    output.backward(matrix(case["upstream"], channels))
+    output.backward(matrix(case["upstream"], channels, dtype, device))
     return {"output": output.detach(), "dx": x.grad}
 
 
-def attention_reference(case):
+def attention_reference(case, dtype=torch.float64, device="cpu"):
     heads, kv_heads, head_width = case["heads"], case["kv_heads"], case["head_dim"]
     channels, kv_dim = heads * head_width, kv_heads * head_width
-    q = matrix(case["q"], channels).requires_grad_(True)
-    k, v = (matrix(case[name], kv_dim).requires_grad_(True) for name in ("k", "v"))
-    prefix_k = matrix(case["prefix_k"], kv_dim)
-    prefix_v = matrix(case["prefix_v"], kv_dim)
+    q = matrix(case["q"], channels, dtype, device).requires_grad_(True)
+    k, v = (matrix(case[name], kv_dim, dtype, device).requires_grad_(True) for name in ("k", "v"))
+    # The history comes from FP32 pages, not from the current low-precision batch.
+    cache_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+    prefix_k = matrix(case["prefix_k"], kv_dim, cache_dtype, device)
+    prefix_v = matrix(case["prefix_v"], kv_dim, cache_dtype, device)
     pieces = []
     offsets = case["offsets"]
     for i, (start, end) in enumerate(zip(offsets[:-1], offsets[1:], strict=True)):
@@ -51,12 +71,18 @@ def attention_reference(case):
         queries = q[start:end].reshape(-1, heads, head_width).transpose(0, 1)
         keys = keys.reshape(-1, kv_heads, head_width).repeat_interleave(heads // kv_heads, dim=1).transpose(0, 1)
         values = values.reshape(-1, kv_heads, head_width).repeat_interleave(heads // kv_heads, dim=1).transpose(0, 1)
-        scores = queries @ keys.transpose(-2, -1) / head_width ** 0.5
-        visible = torch.arange(keys.shape[1]) <= torch.arange(history, history + end - start)[:, None]
-        weights = scores.masked_fill(~visible, -torch.inf).softmax(-1)
-        pieces.append((weights @ values).transpose(0, 1).reshape(-1, channels))
+        visible = torch.arange(keys.shape[1], device=device) <= torch.arange(
+            history, history + end - start, device=device)[:, None]
+        if dtype == torch.float64:
+            scores = queries @ keys.transpose(-2, -1) / head_width ** 0.5
+            weights = scores.masked_fill(~visible, -torch.inf).softmax(-1)
+            result = weights @ values
+        else:
+            # SDPA needs matching dtypes. Only the sequence with history was promoted by cat.
+            result = F.scaled_dot_product_attention(queries.to(keys.dtype), keys, values, attn_mask=visible)
+        pieces.append(result.transpose(0, 1).reshape(-1, channels).to(dtype))
     output = torch.cat(pieces)
-    output.backward(matrix(case["upstream"], channels))
+    output.backward(matrix(case["upstream"], channels, dtype, device))
     return {"output": output.detach(), "dq": q.grad, "dk": k.grad, "dv": v.grad}
 
 
@@ -99,6 +125,10 @@ def main():
     samples = args.report_dir / "samples.json"
     report_path = args.report_dir / "report.json"
     report_path.unlink(missing_ok=True)
+    samples.unlink(missing_ok=True)
+    if args.device == "cuda" and not torch.cuda.is_available():
+        print("SKIP: PyTorch CUDA device unavailable")
+        return 77
     process = subprocess.run([str(args.executable.resolve()), str(samples.resolve()), args.device])
     if process.returncode:
         return process.returncode
@@ -106,27 +136,47 @@ def main():
     if data["device"] != args.device:
         raise ValueError(f"expected {args.device} samples, got {data['device']}")
 
-    atol, rtol = 2e-6, 2e-5
+    rtol, atol = PAGED_TOLERANCE
     report = {"device": args.device, "torch": torch.__version__, "atol": atol, "rtol": rtol, "checks": {}}
-    for name in ("packed_rope", "split_rope", "paged_attention", "paged_gqa", "paged_gqa_fp16", "paged_gqa_bf16", "paged_gpt"):
+    for name, (op, dtype_name) in CASES.items():
         case = data[name]
-        if name == "paged_gpt":
-            expected = gpt_reference(case, data["heads"], data["channels"])
-        elif name in ("packed_rope", "split_rope"):
+        if case["dtype"] != dtype_name:
+            raise ValueError(f"{name}: expected {dtype_name}, got {case['dtype']}")
+        dtype = getattr(torch, dtype_name)
+        if op == "packed_rope":
+            if case["interleaved"] != name.startswith("packed_"):
+                raise ValueError(f"{name}: unexpected RoPE layout")
             expected = rope_reference(case, data["heads"], data["channels"])
-        else:
+            baseline = rope_reference(case, data["heads"], data["channels"], dtype, args.device)
+        elif op == "paged_causal_attention":
             expected = attention_reference(case)
-        case_rtol = rtol
-        if case.get("dtype") in ("float16", "bfloat16"):
-            case_rtol += torch.finfo(getattr(torch, case["dtype"])).eps / 2
+            baseline = attention_reference(case, dtype, args.device)
+        else:
+            expected = gpt_reference(case, data["heads"], data["channels"])
+            baseline = None
+        case_rtol = rtol if dtype == torch.float32 else rtol + torch.finfo(dtype).eps / 2
         for stage, target in expected.items():
-            actual = matrix(case[stage], target.shape[-1])
-            torch.testing.assert_close(actual, target, atol=atol, rtol=case_rtol, msg=f"{name}.{stage}")
-            maximum = (actual - target).abs().max().item()
-            report["checks"][f"{name}.{stage}"] = {"max_abs_error": maximum, "values": actual.numel(), "rtol": case_rtol}
-            print(f"{name}.{stage}: max_abs_error={maximum:.3g}")
-    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    return 0
+            exported = matrix(case[stage], target.shape[-1])
+            if exported.shape != target.shape:
+                raise ValueError(f"{name}.{stage}: output shape mismatch")
+            gate_stage = "kv" if op == "paged_gpt" and stage != "logits" else stage
+            torch_result = baseline[stage].detach().cpu() if baseline is not None else None
+            gate = evaluate(op, gate_stage, exported.to(dtype), target, torch_result, dtype_name)
+
+            # Preserve the original pointwise regression against the unrounded FP64 target.
+            close = torch.isclose(exported, target, atol=atol, rtol=case_rtol)
+            failed = (~close).flatten().nonzero().flatten().tolist()
+            maximum = (exported - target).abs().max().item()
+            accepted = gate["accepted"] and not failed
+            report["checks"][f"{name}.{stage}"] = {
+                "dtype": dtype_name, "values": exported.numel(), "max_abs_error": maximum,
+                "rtol": case_rtol, "pointwise_failed_indices": failed, "gate": gate, "accepted": accepted,
+            }
+            print(f"{name}.{stage}: {'PASS' if accepted else 'FAIL'} "
+                  f"max_abs_error={maximum:.3g} pointwise_failed={len(failed)} gate={gate['accepted']}")
+    report["accepted"] = all(check["accepted"] for check in report["checks"].values())
+    report_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return 0 if report["accepted"] else 1
 
 
 if __name__ == "__main__":

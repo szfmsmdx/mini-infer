@@ -1,3 +1,4 @@
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -265,6 +266,42 @@ void LaunchRsqrtBackward(const Tensor& x, const Tensor& output_grad, Tensor& dx)
     LaunchBackward<T, RsqrtBackwardKernel<T>>(x, output_grad, dx);
 }
 
+template <typename T>
+__global__ void DivBackwardKernel(const T* a, const T* b, const T* grad, T* da, T* db,
+                                  std::size_t count, CUDALayout a_layout, CUDALayout b_layout,
+                                  CUDALayout grad_layout) {
+    const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const float x = static_cast<float>(a[GetNumelIndex(i, a_layout)]);
+    const float y = static_cast<float>(b[GetNumelIndex(i, b_layout)]);
+    const float g = static_cast<float>(grad[GetNumelIndex(i, grad_layout)]);
+    da[i] = static_cast<T>(g / y);
+    const float numerator = -g * x;
+    const float denominator = y * y;
+    // FP16 的乘积用 FP32 足够。BF16/FP32 仅在乘积超出正规范围时重算。
+    if constexpr (!std::is_same_v<T, __half>) {
+        const bool tiny_product = fabsf(numerator) < FLT_MIN && g != 0 && x != 0;
+        if (!isfinite(denominator) || denominator < FLT_MIN || !isfinite(numerator) || tiny_product) {
+            const double value = (-static_cast<double>(g) * x) / (static_cast<double>(y) * y);
+            db[i] = static_cast<T>(static_cast<float>(value));
+            return;
+        }
+    }
+    db[i] = static_cast<T>(numerator / denominator);
+}
+
+template <typename T>
+void LaunchDivBackward(const Tensor& a, const Tensor& b, const Tensor& grad, Tensor& da, Tensor& db) {
+    constexpr unsigned threads = 256;
+    const auto count = a.numel();
+    const auto blocks = static_cast<unsigned>((count - 1) / threads + 1);
+    DivBackwardKernel<<<blocks, threads>>>(
+        static_cast<const T*>(a.data_ptr()), static_cast<const T*>(b.data_ptr()),
+        static_cast<const T*>(grad.data_ptr()), static_cast<T*>(da.data_ptr()),
+        static_cast<T*>(db.data_ptr()), count, PackLayout(a), PackLayout(b), PackLayout(grad));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace
 
 void RsqrtBackwardCUDA(const Tensor& x, const Tensor& output_grad, Tensor& dx) {
@@ -289,8 +326,25 @@ void MulBackwardCUDA(const Tensor& a, const Tensor& b, const Tensor& grad,
 
 void DivBackwardCUDA(const Tensor& a, const Tensor& b, const Tensor& grad,
                      Tensor& da, Tensor& db) {
-    div_out(grad, b, da);
-    mul_out(neg(grad), (a / b) / b, db);
+    if (grad.empty() || grad.shape() != a.shape() || grad.dtype() != a.dtype() || grad.device() != a.device()) {
+        throw std::invalid_argument("div backward: gradient must match the output");
+    }
+    da.update_version();
+    db.update_version();
+    if (a.numel() == 0) return;
+    switch (a.dtype()) {
+    case Dtype::kFloat32:
+        LaunchDivBackward<float>(a, b, grad, da, db);
+        break;
+    case Dtype::kFloat16:
+        LaunchDivBackward<__half>(a, b, grad, da, db);
+        break;
+    case Dtype::kBFloat16:
+        LaunchDivBackward<__nv_bfloat16>(a, b, grad, da, db);
+        break;
+    default:
+        throw std::invalid_argument("div backward: unsupported dtype");
+    }
 }
 
 void NegBackwardCUDA(const Tensor& grad, Tensor& dx) {

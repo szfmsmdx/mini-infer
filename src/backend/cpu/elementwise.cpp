@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "ops/elementwise/kernels.h"
+#include "backend/common/dtype_dispatch.h"
 #include "backend/cpu/cpu_iteration.h"
 #include "mini_infer/ops/elementwise.h"
 
@@ -561,8 +562,40 @@ void MulBackwardCPU(const Tensor& a, const Tensor& b, const Tensor& grad,
 
 void DivBackwardCPU(const Tensor& a, const Tensor& b, const Tensor& grad,
                     Tensor& da, Tensor& db) {
-    div_out(grad, b, da);
-    mul_out(neg(grad), (a / b) / b, db);
+    if (grad.empty() || grad.shape() != a.shape() || grad.dtype() != a.dtype() || grad.device() != a.device()) {
+        throw std::invalid_argument("div backward: gradient must match the output");
+    }
+    da.update_version();
+    db.update_version();
+    DispatchFloatingDtypes(a.dtype(), [&](auto tag) {
+        using T = typename decltype(tag)::type;
+        const auto* lhs = static_cast<const T*>(a.data_ptr());
+        const auto* rhs = static_cast<const T*>(b.data_ptr());
+        const auto* upstream = static_cast<const T*>(grad.data_ptr());
+        auto* dx = static_cast<T*>(da.data_ptr());
+        auto* dy = static_cast<T*>(db.data_ptr());
+        std::size_t i = 0;
+        ForEachOffset(a.shape(), a.stride(), b.stride(), grad.stride(),
+                      [&](std::size_t ai, std::size_t bi, std::size_t gi) {
+                          const float x = static_cast<float>(lhs[ai]);
+                          const float y = static_cast<float>(rhs[bi]);
+                          const float g = static_cast<float>(upstream[gi]);
+                          const auto index = i++;
+                          dx[index] = T(g / y);
+                          const float numerator = -g * x;
+                          const float denominator = y * y;
+                          // FP16 的两个有限非零数相乘一定落在 FP32 正规范围内。
+                          // BF16/FP32 的乘积若溢出或下溢，必须从原始操作数重算。
+                          if constexpr (!std::is_same_v<T, Float16>) {
+                              if (!std::isnormal(denominator) || (!std::isnormal(numerator) && g != 0 && x != 0)) {
+                                  const double value = (-static_cast<double>(g) * x) / (static_cast<double>(y) * y);
+                                  dy[index] = T(static_cast<float>(value));
+                                  return;
+                              }
+                          }
+                          dy[index] = T(numerator / denominator);
+                      });
+    });
 }
 
 void NegBackwardCPU(const Tensor& grad, Tensor& dx) {

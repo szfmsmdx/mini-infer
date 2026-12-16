@@ -42,15 +42,21 @@ std::vector<float> Values(const Tensor& tensor) {
     return {data, data + host.numel()};
 }
 
-json PackedRoPE(Device device, bool interleaved = true) {
-    Tensor x = Matrix(5, 7, device);
+json PackedRoPE(Device device, bool interleaved, Dtype dtype = Dtype::kFloat32) {
+    Tensor x = Matrix(5, 7, device).to(dtype);
     x.requires_grad_(true);
     const std::vector<int> offsets{0, 2, 5};
     const std::vector<int> positions{5, 0};
-    const Tensor upstream = Matrix(5, 9, device);
+    const Tensor upstream = Matrix(5, 9, device).to(dtype);
     const Tensor output = packed_rope(x, kHeads, offsets, positions, 10000.0f, interleaved);
     RunBackward(output, upstream);
-    return {{"interleaved", interleaved}, {"offsets", offsets}, {"positions", positions}, {"input", Values(x)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dx", Values(x.grad())}};
+    const Tensor dx = x.grad();
+    if (output.dtype() != dtype || dx.dtype() != dtype ||
+        output.device() != device || dx.device() != device ||
+        output.shape() != x.shape() || dx.shape() != x.shape()) {
+        throw std::runtime_error("packed RoPE output or gradient metadata mismatch");
+    }
+    return {{"dtype", dtype_name(dtype)}, {"interleaved", interleaved}, {"offsets", offsets}, {"positions", positions}, {"input", Values(x)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dx", Values(dx)}};
 }
 
 json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dtype dtype = Dtype::kFloat32) {
@@ -81,8 +87,14 @@ json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dty
     const Tensor upstream = Matrix(rows, 9, device, q_dim).to(dtype);
     const Tensor output = paged_causal_attention(q, k, v, heads, input, 0);
     RunBackward(output, upstream);
-    if (output.dtype() != dtype || q.grad().dtype() != dtype || k.grad().dtype() != dtype || v.grad().dtype() != dtype) {
-        throw std::runtime_error("paged attention must preserve the input dtype");
+    if (output.dtype() != dtype || output.device() != device || output.shape() != q.shape()) {
+        throw std::runtime_error("paged attention output metadata mismatch");
+    }
+    for (const auto* tensor : {&q, &k, &v}) {
+        const Tensor grad = tensor->grad();
+        if (grad.dtype() != dtype || grad.device() != device || grad.shape() != tensor->shape()) {
+            throw std::runtime_error("paged attention gradient metadata mismatch");
+        }
     }
     return {{"dtype", dtype_name(dtype)}, {"heads", heads}, {"kv_heads", kv_heads}, {"head_dim", head_dim}, {"offsets", input.cu_seqlens_q()}, {"prefix_k", Values(prefix_k)}, {"prefix_v", Values(prefix_v)}, {"q", Values(q)}, {"k", Values(k)}, {"v", Values(v)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dq", Values(q.grad())}, {"dk", Values(k.grad())}, {"dv", Values(v.grad())}};
 }
@@ -108,12 +120,16 @@ json PagedGPT(Device device) {
     int start = 0;
     for (int count : {4, 1, 1}) {
         const ModelInput input({{tokens.narrow(0, start, count), static_cast<std::size_t>(start), pages, start != 0}});
-        const auto rows = Values(model.forward(input));
+        const Tensor output = model.forward(input);
+        if (output.dtype() != config.dtype || output.device() != device || output.shape() != std::vector<int>{count, config.vocab_size}) {
+            throw std::runtime_error("paged GPT logits metadata mismatch");
+        }
+        const auto rows = Values(output);
         logits.insert(logits.end(), rows.begin(), rows.end());
         start += count;
     }
 
-    json result{{"ids", ids}, {"layers", config.layers}, {"logits", logits}};
+    json result{{"dtype", dtype_name(config.dtype)}, {"ids", ids}, {"layers", config.layers}, {"logits", logits}};
     for (const auto& [name, weight] : model.named_parameters()) {
         result["weights"][name] = {{"shape", weight.shape().to_vector()}, {"values", Values(weight)}};
     }
@@ -155,9 +171,16 @@ int main(int argc, char* argv[]) {
 
         std::ofstream output{std::filesystem::path(argv[1])};
         output.exceptions(std::ios::failbit | std::ios::badbit);
-        json result{{"device", device_name}, {"heads", kHeads}, {"channels", kChannels}, {"packed_rope", PackedRoPE(device)}, {"split_rope", PackedRoPE(device, false)}, {"paged_attention", PagedAttention(device, kHeads, kHeads, 2)}, {"paged_gqa", PagedAttention(device, 9, 3, 1)}, {"paged_gpt", PagedGPT(device)}};
+        json result{{"device", device_name}, {"heads", kHeads}, {"channels", kChannels}};
+        result["packed_rope"] = PackedRoPE(device, true);
+        result["split_rope"] = PackedRoPE(device, false);
+        result["packed_rope_bf16"] = PackedRoPE(device, true, Dtype::kBFloat16);
+        result["split_rope_bf16"] = PackedRoPE(device, false, Dtype::kBFloat16);
+        result["paged_attention"] = PagedAttention(device, kHeads, kHeads, 2);
+        result["paged_gqa"] = PagedAttention(device, 9, 3, 1);
         result["paged_gqa_fp16"] = PagedAttention(device, 9, 3, 2, Dtype::kFloat16);
         result["paged_gqa_bf16"] = PagedAttention(device, 9, 3, 2, Dtype::kBFloat16);
+        result["paged_gpt"] = PagedGPT(device);
         output << result << '\n';
         output.close();
     } catch (const std::exception& error) {

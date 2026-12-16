@@ -1,4 +1,4 @@
-"""Accept each element if it matches the mathematical reference or PyTorch."""
+"""Evaluate elementwise operators using the shared CPU/CUDA precision contracts."""
 
 import argparse
 from datetime import datetime, timezone
@@ -12,16 +12,10 @@ import sys
 
 import torch
 
+from precision_gate import TOLERANCES, TORCH_FACTOR, evaluate
 
-TOLERANCES = {
-    "float32": (1.3e-6, 1e-5),
-    "float16": (1e-3, 1e-5),
-    "bfloat16": (1.6e-2, 1e-5),
-}
-UNARY = ("exp", "sigmoid", "silu", "sqrt", "rsqrt", "neg")
+UNARY = ("exp", "log", "sigmoid", "silu", "sqrt", "rsqrt", "neg")
 BINARY = ("add", "sub", "mul", "div")
-# 0.5% = 1/200. Use integer arithmetic at the acceptance boundary.
-RANDOM_FAILURE_DENOMINATOR = 200
 
 
 def decode(record, dtype, device="cpu"):
@@ -66,8 +60,13 @@ def math_reference(record):
     keep these intermediate calculations within FP64 range. No autograd is used.
     """
     op, stage = record["name"].split("/")
-    a = decode(record["a"], record["dtype"]).double()
     backward = stage in ("backward", "grad_a", "grad_b")
+    if op == "neg":
+        # Arithmetic negation can canonicalize BF16 NaNs. Flip only the sign bit.
+        x = decode(record["g" if backward else "a"], record["dtype"])
+        raw = torch.int16 if x.element_size() == 2 else torch.int32
+        return (x.view(raw) ^ torch.iinfo(raw).min).view(x.dtype)
+    a = decode(record["a"], record["dtype"]).double()
     if backward:
         g = decode(record["g"], record["dtype"]).double()
     if op in BINARY:
@@ -92,68 +91,44 @@ def math_reference(record):
             result = g * ds if op == "sigmoid" else g * (s + a * ds)
         else:
             result = s if op == "sigmoid" else a * s
+    elif op == "log":
+        result = g / a if backward else a.log()
     elif op == "sqrt":
         result = g / (2 * a.sqrt()) if backward else a.sqrt()
     elif op == "rsqrt":
         result = (-0.5 * g) / (a * a.sqrt()) if backward else 1 / a.sqrt()
-    elif op == "neg":
-        result = -g if backward else -a
     else:
         raise ValueError(f"missing mathematical reference for {op}")
     return result.to(getattr(torch, record["dtype"]))
 
 
-def compare(actual, expected, dtype):
-    if actual.shape != expected.shape or actual.dtype != expected.dtype:
-        raise ValueError("output shape/dtype differs from reference")
-    rtol, atol = TOLERANCES[dtype]
-    a, b = actual.double().flatten(), expected.double().flatten()
-    # Compute error in double; comparing two FP16 values must not itself overflow.
-    close = torch.isclose(a, b, rtol=rtol, atol=atol, equal_nan=True)
-    try:
-        torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol,
-                                   equal_nan=True, check_device=False)
-        assertion_passed = True
-    except AssertionError:
-        assertion_passed = False
-    if assertion_passed != bool(close.all()):
-        raise RuntimeError("diagnostic mask disagrees with torch.testing.assert_close")
-    finite = torch.isfinite(a) & torch.isfinite(b)
-    failed = (~close).nonzero().flatten().tolist()
-    return {
-        "count": a.numel(),
-        "failed": len(failed),
-        "finite_failed": int((~close & finite).sum()),
-        "nonfinite_failed": int((~close & ~finite).sum()),
-        # These are diagnostics, not additional pass/fail thresholds.
-        "zero_mismatch": int((finite & ((a == 0) != (b == 0))).sum()),
-        "zero_sign_mismatch": int(((a == 0) & (b == 0) &
-                                   (torch.signbit(a) != torch.signbit(b))).sum()),
-        "both_nan": int((torch.isnan(a) & torch.isnan(b)).sum()),
-        "same_inf": int((torch.isinf(a) & (a == b)).sum()),
-        "max_finite_abs_error": float((a[finite] - b[finite]).abs().max())
-        if finite.any() else None,
-        "failed_indices": failed,
-    }
-
-
-def compare_dual(actual, mathematical, expected, dtype):
-    math_result = compare(actual, mathematical, dtype)
-    torch_result = compare(actual, expected, dtype)
-    math_failed = set(math_result["failed_indices"])
-    failed = sorted(math_failed.intersection(torch_result["failed_indices"]))
-    # Classify the final failures, not all disagreements with either reference.
-    finite = (torch.isfinite(actual.flatten()) & torch.isfinite(mathematical.flatten()) &
-              torch.isfinite(expected.flatten()))
-    finite_failed = sum(bool(finite[i]) for i in failed)
-    return {
-        "count": actual.numel(),
-        "math_pass": actual.numel() - len(math_failed),
-        "torch_only_pass": len(math_failed) - len(failed),
-        "failed": len(failed), "failed_indices": failed,
-        "finite_failed": finite_failed, "nonfinite_failed": len(failed) - finite_failed,
-        "math_comparison": math_result, "torch_comparison": torch_result,
-    }
+def compare_record(record, saved_exp=None):
+    dtype = record["dtype"]
+    op, stage = record["name"].split("/")
+    actual = decode(record["actual"], dtype)
+    expected = reference(record)
+    if op == "exp" and stage == "backward":
+        # ExpBackward consumes the saved, already rounded forward output.
+        g = decode(record["g"], dtype).double()
+        mathematical = (g * decode(saved_exp, dtype).double()).to(actual.dtype)
+    else:
+        mathematical = math_reference(record)
+    result = evaluate(op, stage, actual, mathematical, expected, dtype)
+    result["cohorts"] = accept_cohorts(record, result)
+    result.update(dtype=dtype, name=record["name"], failed=len(result["failed_indices"]))
+    result["examples"] = []
+    for i in result["failed_indices"][:6]:
+        cohort = next(name for name, c in result["cohorts"].items()
+                      if c["start"] <= i < c["start"] + c["count"])
+        example = {"index": i, "cohort": cohort,
+                   "actual": str(actual.flatten()[i].item()),
+                   "math_rounded": str(mathematical.flatten()[i].item()),
+                   "torch": str(expected.flatten()[i].item())}
+        for field in ("a", "b", "g"):
+            if field in record:
+                example[field] = str(decode(record[field], dtype).flatten()[i].item())
+        result["examples"].append(example)
+    return result
 
 
 def cohort_ranges(record):
@@ -180,21 +155,17 @@ def accept_cohorts(record, result):
     ranges = cohort_ranges(record)
     if result["count"] != len(record["a"]["bits"]):
         raise ValueError("comparison count differs from cohort inventory")
-    math_failed = set(result["math_comparison"]["failed_indices"])
     cohorts = {}
     for name, (start, end) in ranges.items():
         indices = [i for i in result["failed_indices"] if start <= i < end]
         count = end - start
-        math_pass = count - sum(start <= i < end for i in math_failed)
-        allowed = count // RANDOM_FAILURE_DENOMINATOR if name == "random" else 0
         cohorts[name] = {
-            "start": start, "count": count, "math_pass": math_pass,
-            "torch_only_pass": count - math_pass - len(indices),
+            "start": start, "count": count,
             "failed": len(indices), "failed_indices": indices,
             "pass_rate": (count - len(indices)) / count,
-            "allowed_failures": allowed, "accepted": len(indices) <= allowed,
+            "accepted": not indices,
         }
-    return {"cohorts": cohorts, "accepted": all(c["accepted"] for c in cohorts.values())}
+    return cohorts
 
 
 def validate_inventory(records, device):
@@ -245,10 +216,8 @@ def main():
         records = [json.loads(line) for line in source]
     validate_inventory(records, args.device)
     report = {
-        "acceptance": "math_or_torch_per_element",
-        "group_acceptance": "basic_boundary_special_all_pass_random_99.5_percent",
-        "random_failure_denominator": RANDOM_FAILURE_DENOMINATOR,
-        "math_reference": "FP64 analytic formulas rounded once to output dtype",
+        "acceptance": "all_cohorts_zero_failures", "torch_factor": TORCH_FACTOR,
+        "math_reference": "FP64 rounded to output dtype; exp backward uses saved output",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "torch": torch.__version__, "torch_git": torch.version.git_version,
         "python": platform.python_version(), "platform": platform.platform(),
@@ -257,29 +226,12 @@ def main():
         "cpu_flush_denormal_disabled": denormals_preserved,
         "torch_build": torch.__config__.show(),
         "threads": torch.get_num_threads(), "tolerances": TOLERANCES,
-        "equal_nan": True, "samples": str(sample_path.resolve()),
+        "samples": str(sample_path.resolve()),
         "executable": str(args.executable.resolve()), "groups": [],
     }
+    saved_exp = {r["dtype"]: r["actual"] for r in records if r["name"] == "exp/forward"}
     for record in records:
-        actual = decode(record["actual"], record["dtype"])
-        mathematical = math_reference(record)
-        expected = reference(record)
-        result = compare_dual(actual, mathematical, expected, record["dtype"])
-        result.update(accept_cohorts(record, result))
-        result.update(dtype=record["dtype"], name=record["name"])
-        result["examples"] = []
-        for i in result["failed_indices"][:6]:
-            cohort = next(name for name, c in result["cohorts"].items()
-                          if c["start"] <= i < c["start"] + c["count"])
-            example = {"index": i, "cohort": cohort,
-                       "actual": str(actual.flatten()[i].item()),
-                       "math_rounded": str(mathematical.flatten()[i].item()),
-                       "torch": str(expected.flatten()[i].item())}
-            for field in ("a", "b", "g"):
-                if field in record:
-                    example[field] = str(decode(record[field], record["dtype"])
-                                         .flatten()[i].item())
-            result["examples"].append(example)
+        result = compare_record(record, saved_exp[record["dtype"]])
         report["groups"].append(result)
         summary = " ".join(f"{name}={c['count'] - c['failed']}/{c['count']}"
                            for name, c in result["cohorts"].items())
@@ -288,14 +240,11 @@ def main():
               flush=True)
     report["comparisons"] = sum(g["count"] for g in report["groups"])
     report["failed"] = sum(g["failed"] for g in report["groups"])
-    report["math_pass"] = sum(g["math_pass"] for g in report["groups"])
-    report["torch_only_pass"] = sum(g["torch_only_pass"] for g in report["groups"])
     report["failed_groups"] = sum(not g["accepted"] for g in report["groups"])
     report["accepted"] = report["failed_groups"] == 0
     report_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n",
                            encoding="utf-8")
-    print(f"TOTAL: math_pass={report['math_pass']} torch_only_pass={report['torch_only_pass']} "
-          f"failed={report['failed']} / {report['comparisons']} comparisons; "
+    print(f"TOTAL: failed={report['failed']} / {report['comparisons']} comparisons; "
           f"failed_groups={report['failed_groups']} / {len(report['groups'])}")
     print(f"Report: {report_path.resolve()}")
     return 0 if report["accepted"] else 1

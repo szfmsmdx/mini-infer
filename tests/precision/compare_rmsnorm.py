@@ -1,4 +1,4 @@
-"""Check fixed RMSNorm cases against FP64 formulas or same-device PyTorch."""
+"""Check RMSNorm outputs and gradients with the shared Type D gate."""
 
 import argparse
 import json
@@ -8,7 +8,8 @@ import sys
 
 import torch
 
-from compare_torch import TOLERANCES, compare_dual, decode
+from compare_torch import decode
+from precision_gate import TOLERANCES, TORCH_FACTOR, evaluate
 
 
 CASES = ("vector", "matrix", "tensor3d", "strided", "single_feature", "zeros",
@@ -59,7 +60,7 @@ def main():
         raise ValueError(f"missing RMSNorm cases: {sorted(expected - seen)}")
     report = {"torch": torch.__version__, "torch_git": torch.version.git_version,
               "device": args.device, "tolerances": TOLERANCES,
-              "acceptance": "math_or_torch_per_element_all_fixed_cases_required",
+              "acceptance": "all_fixed_cases", "torch_factor": TORCH_FACTOR,
               "groups": []}
     for record in records:
         dtype, eps = record["dtype"], record["eps"]
@@ -72,22 +73,16 @@ def main():
         mathematical = analytic(x.detach().cpu(), w.detach().cpu(), g.cpu(), eps)
         for stage in STAGES:
             actual = decode(record[stage], dtype)
-            math_rounded = mathematical[stage].to(getattr(torch, dtype))
-            result = compare_dual(actual, math_rounded, reference[stage], dtype)
+            result = evaluate("rms_norm", stage, actual, mathematical[stage], reference[stage], dtype)
             result.update(dtype=dtype, case=record["case"], stage=stage)
-            result["examples"] = [
-                {"index": i, "actual": str(actual.flatten()[i].item()),
-                 "math_rounded": str(math_rounded.flatten()[i].item()),
-                 "torch": str(reference[stage].flatten()[i].item())}
-                for i in result["failed_indices"][:6]]
             report["groups"].append(result)
             print(f"{dtype:8} {record['case']:15} {stage:11} "
-                  f"failed={result['failed']}/{result['count']}")
+                  f"{'PASS' if result['accepted'] else 'FAIL'}")
     report["comparisons"] = sum(g["count"] for g in report["groups"])
-    report["failed"] = sum(g["failed"] for g in report["groups"])
-    report["accepted"] = report["failed"] == 0
+    report["failed_groups"] = sum(not g["accepted"] for g in report["groups"])
+    report["accepted"] = report["failed_groups"] == 0
     output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    print(f"TOTAL: failed={report['failed']}/{report['comparisons']}; report={output}")
+    print(f"TOTAL: failed_groups={report['failed_groups']}/{len(report['groups'])}; report={output}")
     return 0 if report["accepted"] else 1
 
 
