@@ -127,6 +127,26 @@ void CheckStructure(Dtype dtype) {
     rejects([&] { module(scalar); });
 }
 
+void CheckHalfScaleRange() {
+    // 第 1 行 x_hat = 2^-26，乘权重后可表示；第 2 行 g*w 溢出 FP16，但 dx 有限。
+    const float xv[] = {0x1p-14f, 8192, 0, 0, 512, 512, 512, 512};
+    const float wv[] = {16384, 512, 512, 512};
+    const float gv[] = {0, 0, 0, 0, 0, 512, -512, 0};
+    Tensor x = Tensor(xv, {2, 4}, Dtype::kFloat32, kDevice).to(Dtype::kFloat16);
+    const Tensor w = Tensor(wv, {4}, Dtype::kFloat32, kDevice).to(Dtype::kFloat16);
+    const Tensor g = Tensor(gv, {2, 4}, Dtype::kFloat32, kDevice).to(Dtype::kFloat16);
+    x.requires_grad_(true);
+    Tensor y = rms_norm(x, w, 1e-5f);
+    y.backward(g);
+    const Tensor out = y.to(Device::kCPU);
+    const Tensor dx = x.grad().to(Device::kCPU);
+    const auto* grad = static_cast<const Float16*>(dx.data_ptr());
+    Require(static_cast<float>(*static_cast<const Float16*>(out.data_ptr())) == 0x1p-12f,
+            "RMSNorm lost a tiny normalized input before applying the weight");
+    Require(static_cast<float>(grad[5]) == 512 && static_cast<float>(grad[6]) == -512,
+            "RMSNorm narrowed the input gradient before scaling");
+}
+
 template <typename T>
 void WriteTensor(std::ostream& out, const Tensor& tensor, int offset = 0) {
     const Tensor host = tensor.contiguous().to(Device::kCPU);
@@ -240,6 +260,7 @@ int main(int argc, char** argv) {
             CheckStructure<float>(Dtype::kFloat32);
             CheckStructure<Float16>(Dtype::kFloat16);
             CheckStructure<BFloat16>(Dtype::kBFloat16);
+            CheckHalfScaleRange();
         } else if (argc == 2) {
             std::ofstream out(argv[1]);
             if (!out) throw std::runtime_error("cannot open RMSNorm sample output");

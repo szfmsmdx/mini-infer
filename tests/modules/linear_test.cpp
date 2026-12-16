@@ -19,12 +19,12 @@ constexpr Device kDevice = Device::kCPU;
 #endif
 
 void Check(const Tensor& tensor, const std::vector<int>& shape,
-           const std::vector<float>& values, const char* name) {
-    if (tensor.shape() != shape || tensor.dtype() != Dtype::kFloat32 ||
+           const std::vector<float>& values, const char* name, Dtype dtype = Dtype::kFloat32) {
+    if (tensor.shape() != shape || tensor.dtype() != dtype ||
         tensor.device() != kDevice || tensor.numel() != values.size()) {
         throw std::runtime_error(name);
     }
-    const Tensor host = tensor.contiguous().to(Device::kCPU);
+    const Tensor host = tensor.contiguous().to(Device::kCPU).to(Dtype::kFloat32);
     if (!std::equal(values.begin(), values.end(), static_cast<const float*>(host.data_ptr()))) {
         throw std::runtime_error(name);
     }
@@ -61,10 +61,8 @@ void CheckLinear(bool with_bias) {
     if (with_bias) Check(b.grad(), {2}, {7, 10}, "linear bias gradient");
 }
 
-void CheckSizedLinear(bool with_bias) {
-    constexpr int in_features = 128;
-    constexpr int out_features = 256;
-    Linear layer(in_features, out_features, with_bias, kDevice);
+void CheckSizedLinear(bool with_bias, int in_features, int out_features, Dtype dtype) {
+    Linear layer(in_features, out_features, with_bias, kDevice, dtype);
     auto parameters = layer.parameters();
     if (parameters.size() != (with_bias ? 2u : 1u) ||
         !std::all_of(parameters.begin(), parameters.end(), [](const Tensor& parameter) {
@@ -74,21 +72,22 @@ void CheckSizedLinear(bool with_bias) {
     }
     if (with_bias) {
         Check(parameters[1], {out_features}, std::vector<float>(out_features, 0.0f),
-              "Linear bias must start at zero");
+              "Linear bias must start at zero", dtype);
         parameters[1].fill_(3.0f);
     }
     parameters[0].fill_(1.0f);
 
-    const Tensor x = full({1, in_features}, 2.0f, Dtype::kFloat32, kDevice);
+    const Tensor x = full({1, in_features}, 2.0f, dtype, kDevice);
     Tensor y = layer(x);
-    Check(y, {1, out_features}, std::vector<float>(out_features, with_bias ? 259.0f : 256.0f),
-          "Linear forward must use the registered parameters");
+    const float expected = 2.0f * in_features + (with_bias ? 3.0f : 0.0f);
+    Check(y, {1, out_features}, std::vector<float>(out_features, expected),
+          "Linear forward must use the registered parameters", dtype);
     y.sum().backward();
     Check(parameters[0].grad(), {out_features, in_features},
-          std::vector<float>(out_features * in_features, 2.0f), "registered Linear weight gradient");
+          std::vector<float>(out_features * in_features, 2.0f), "registered Linear weight gradient", dtype);
     if (with_bias) {
         Check(parameters[1].grad(), {out_features}, std::vector<float>(out_features, 1.0f),
-              "registered Linear bias gradient");
+              "registered Linear bias gradient", dtype);
     }
 }
 
@@ -126,8 +125,11 @@ int main() {
 #endif
         CheckLinear(false);
         CheckLinear(true);
-        CheckSizedLinear(false);
-        CheckSizedLinear(true);
+        for (bool with_bias : {false, true}) {
+            CheckSizedLinear(with_bias, 128, 256, Dtype::kFloat32);
+            CheckSizedLinear(with_bias, 33, 17, Dtype::kFloat16);
+            CheckSizedLinear(with_bias, 33, 17, Dtype::kBFloat16);
+        }
         CheckInvalidParameters();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

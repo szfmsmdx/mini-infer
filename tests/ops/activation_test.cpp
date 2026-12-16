@@ -118,6 +118,32 @@ void CheckSiluBackwardLargeGradient(Device device) {
 }
 
 template <typename T>
+void CheckHalfActivationEdges(Device device, Dtype dtype, float largest, float rtol) {
+    // 按精度选取 SiLU 导数提前舍入后会变成 1 或 0 的输入。
+    const bool fp16 = dtype == Dtype::kFloat16;
+    const T values[] = {T(-1.384765625f), T(fp16 ? 1.2802734375f : 1.2890625f), T(fp16 ? -22.0f : -104.0f)};
+    Tensor x(values, {3}, dtype, device);
+    const auto probability = sigmoid(x).to(Device::kCPU);
+    const float actual = static_cast<float>(*static_cast<const T*>(probability.data_ptr()));
+    const double v = static_cast<float>(values[0]);
+    const float expected = static_cast<float>(T(static_cast<float>(1.0 / (1.0 + std::exp(-v)))));
+    if (!(std::abs(actual - expected) <= 1e-5 + rtol * expected))
+        throw std::runtime_error("negative sigmoid lost precision");
+
+    x.requires_grad_(true);
+    silu(x).backward(full({3}, largest, dtype, device));
+    const Tensor grad = x.grad().to(Device::kCPU);
+    const auto* dx = static_cast<const T*>(grad.data_ptr());
+    if (static_cast<float>(dx[1]) != std::numeric_limits<float>::infinity())
+        throw std::runtime_error("silu gradient overflow masked by early rounding");
+    const double tail_input = static_cast<float>(values[2]);
+    const double t = std::exp(tail_input);
+    const double tail = largest * t * (1.0 + tail_input + t) / ((1.0 + t) * (1.0 + t));
+    if (!(std::abs(static_cast<float>(dx[2]) - tail) <= 1e-5 + rtol * std::abs(tail)))
+        throw std::runtime_error("silu gradient underflow before scaling");
+}
+
+template <typename T>
 void CheckSigmoidBackwardPrecision(Device device, Dtype dtype, float largest, float rtol) {
     // 包含 BF16 的四个失败样本、正负尾部和正向饱和输入，跨过两个 CUDA block。
     constexpr int count = 513;
@@ -317,6 +343,8 @@ int main() {
     CheckSiluForward<Float16>(device, Dtype::kFloat16, 1e-3);
     CheckSiluForward<BFloat16>(device, Dtype::kBFloat16, 1.6e-2);
     CheckSiluBackwardLargeGradient(device);
+    CheckHalfActivationEdges<Float16>(device, Dtype::kFloat16, 65504.0f, 1e-3f);
+    CheckHalfActivationEdges<BFloat16>(device, Dtype::kBFloat16, 0x1.fep127f, 1.6e-2f);
     CheckSiluBackwardPrecision<float>(device, Dtype::kFloat32, std::numeric_limits<float>::max(), 1.3e-6f);
     CheckSiluBackwardPrecision<Float16>(device, Dtype::kFloat16, 65504.0f, 1e-3f);
     CheckSiluBackwardPrecision<BFloat16>(device, Dtype::kBFloat16, 3.3895313892515355e38f, 1.6e-2f);

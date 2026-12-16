@@ -209,6 +209,29 @@ void TestMeanAndBroadcast() {
     Check(static_cast<const float*>(source.data_ptr())[4] == 5, "broadcast source copy");
 }
 
+void TestHalfMeanRange() {
+    const auto scalar = [](const Tensor& x) { return *static_cast<const float*>(x.to(Dtype::kFloat32).data_ptr()); };
+    // 两项的均值仍是原值，即使和已超出输入类型范围。
+    for (const Dtype dtype : {Dtype::kFloat16, Dtype::kBFloat16}) {
+        const float largest = dtype == Dtype::kFloat16 ? 65504.0f : 0x1.fep127f;
+        const Tensor pair = full({2}, largest, dtype, Device::kCPU);
+        Check(scalar(pair.mean()) == largest, "half mean overflowed before division");
+    }
+
+    Tensor x = full({3, 2}, 65504.0f, Dtype::kFloat16, Device::kCPU);
+    x.requires_grad_(true);
+    Tensor y = x.transpose(0, 1).mean(-1, true);
+    Check(scalar(y[0]) == 65504.0f && scalar(y[1]) == 65504.0f, "strided half mean overflowed");
+    y.backward(full({2, 1}, 65504.0f, Dtype::kFloat16, Device::kCPU));
+    const float expected = static_cast<float>(Float16(65504.0f / 3));
+    const Tensor grad = x.grad().contiguous().to(Dtype::kFloat32);
+    for (std::size_t i = 0; i < grad.numel(); ++i)
+        Check(static_cast<const float*>(grad.data_ptr())[i] == expected, "half mean backward rounded the reciprocal");
+
+    const Tensor wide = full({65536}, 1, Dtype::kFloat16, Device::kCPU);
+    Check(scalar(wide.mean()) == 1, "wide half mean overflowed");
+}
+
 void TestBroadcastBackward() {
     float data[] = {1, 2, 3};
     Tensor input(data, {1, 3}, Dtype::kFloat32);
@@ -358,6 +381,7 @@ int main() {
         TestBinaryBroadcast();
         TestBroadcastDtypesAndRanks();
         TestMeanAndBroadcast();
+        TestHalfMeanRange();
         TestBroadcastBackward();
         TestBroadcastBoundaries();
         TestDimensionSum();

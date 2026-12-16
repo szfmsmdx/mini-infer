@@ -19,6 +19,25 @@ namespace mtensor {
 namespace {
 enum class Op { Add, Sub, Mul, Div, Neg };
 
+// FP16/BF16 除法先用倒数 r 估算商 q = a * r，再用余数 a - q * b 校正一次。
+// 两次 FMA 分别计算余数和校正后的商，避免先把 q * b 舍入到半精度再做减法。
+template <typename T>
+__device__ T DivideHalf(T a, T b) {
+    const T r = hrcp(b);
+    const T q = __hmul(a, r);
+    constexpr float min_normal = std::is_same_v<T, __half> ? 0x1p-14f : FLT_MIN;
+    constexpr float largest = std::is_same_v<T, __half> ? 65504.0f : 0x1.fep127f;
+    // 被除数或倒数过小、估商为零或达到幅值上限时，余数校正可能失效，改用原始输入做 FP32 除法。
+    if (__hlt(__habs(a), T(4 * min_normal)) || __hlt(__habs(r), T(min_normal)) ||
+        __heq(q, T(0)) || __hge(__habs(q), T(largest))) {
+        return static_cast<T>(static_cast<float>(a) / static_cast<float>(b));
+    }
+    const T residual = __hfma(__hneg(q), b, a);
+    return __hfma(residual, r, q);
+}
+
+// 每次计算一个元素。FP16 和 BF16 的加减乘分别调用 __half 和 __nv_bfloat16 对应的 CUDA 重载。
+// 具体指令取决于目标架构，例如 SM80 可用 BF16 的融合乘加计算 a * 1 + b。
 template <typename T, Op op>
 __device__ T Calculate(T a, T b) {
     if constexpr (std::is_integral_v<T>) {  // int 回环机制
@@ -48,15 +67,28 @@ __device__ T Calculate(T a, T b) {
             memcpy(&result, &bits, sizeof(T));
             return result;
         }
+    } else if constexpr (std::is_same_v<T, __half> || std::is_same_v<T, __nv_bfloat16>) {
+        if constexpr (op == Op::Add) return __hadd(a, b);
+        if constexpr (op == Op::Sub) return __hsub(a, b);
+        if constexpr (op == Op::Mul) return __hmul(a, b);
+        if constexpr (op == Op::Div) return DivideHalf(a, b);
+        // 取负只翻转符号位，保留 NaN 的其余位。
+        if constexpr (op == Op::Neg) {
+            if constexpr (std::is_same_v<T, __half>)
+                return __ushort_as_half(__half_as_ushort(a) ^ 0x8000u);
+            else
+                return __ushort_as_bfloat16(__bfloat16_as_ushort(a) ^ 0x8000u);
+        }
     } else {
         if constexpr (op == Op::Add) return a + b;
         if constexpr (op == Op::Sub) return a - b;
         if constexpr (op == Op::Mul) return a * b;
         if constexpr (op == Op::Div) return a / b;
-        if constexpr (op == Op::Neg) return -a;
+        if constexpr (op == Op::Neg) return __uint_as_float(__float_as_uint(a) ^ 0x80000000u);
     }
 }
 
+// 每个线程写一个连续输出元素，按各自的布局读取输入，支持广播和转置视图。
 template <typename T, Op op>
 __global__ void ElementwiseKernel(const T* a, const T* b, T* out, int numel,
                                   CUDALayout a_layout, CUDALayout b_layout) {
@@ -66,30 +98,6 @@ __global__ void ElementwiseKernel(const T* a, const T* b, T* out, int numel,
     T bv{};
     if constexpr (op != Op::Neg) bv = b[GetNumelIndex(idx, b_layout)];
     out[idx] = Calculate<T, op>(av, bv);
-}
-
-template <typename Half, Op op>
-__global__ void HalfKernel(const std::uint16_t* a, const std::uint16_t* b,
-                           std::uint16_t* out, int numel, CUDALayout a_layout, CUDALayout b_layout) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= numel) return;
-    const std::uint16_t abits = a[GetNumelIndex(idx, a_layout)];
-    if constexpr (op == Op::Neg) {
-        out[idx] = abits ^ 0x8000u;
-    } else {
-        const std::uint16_t bbits = b[GetNumelIndex(idx, b_layout)];
-        float av, bv;
-        if constexpr (std::is_same_v<Half, __half>) {
-            av = __half2float(__ushort_as_half(abits));
-            bv = __half2float(__ushort_as_half(bbits));
-        } else {
-            av = __bfloat162float(__ushort_as_bfloat16(abits));
-            bv = __bfloat162float(__ushort_as_bfloat16(bbits));
-        }
-        const float value = Calculate<float, op>(av, bv);
-        if constexpr (std::is_same_v<Half, __half>) out[idx] = __half_as_ushort(__float2half_rn(value));
-        else out[idx] = __bfloat16_as_ushort(__float2bfloat16_rn(value));
-    }
 }
 
 template <typename T, Op op>
@@ -112,20 +120,29 @@ void Launch(const void* a, const void* b, void* output, std::size_t numel, Dtype
         case Dtype::kInt16: LaunchTyped<std::int16_t, op>(a,b,output,numel,a_layout, b_layout,blocks,threads); break;
         case Dtype::kInt32: LaunchTyped<std::int32_t, op>(a,b,output,numel,a_layout, b_layout,blocks,threads); break;
         case Dtype::kInt64: LaunchTyped<std::int64_t, op>(a,b,output,numel,a_layout, b_layout,blocks,threads); break;
-        case Dtype::kFloat16: HalfKernel<__half, op><<<blocks, threads>>>(static_cast<const std::uint16_t*>(a), static_cast<const std::uint16_t*>(b), static_cast<std::uint16_t*>(output), numel, a_layout, b_layout); break;
-        case Dtype::kBFloat16: HalfKernel<__nv_bfloat16, op><<<blocks, threads>>>(static_cast<const std::uint16_t*>(a), static_cast<const std::uint16_t*>(b), static_cast<std::uint16_t*>(output), numel, a_layout, b_layout); break;
+        case Dtype::kFloat16:
+            LaunchTyped<__half, op>(a, b, output, numel, a_layout, b_layout, blocks, threads);
+            break;
+        case Dtype::kBFloat16:
+            LaunchTyped<__nv_bfloat16, op>(a, b, output, numel, a_layout, b_layout, blocks, threads);
+            break;
         default: throw std::invalid_argument("unsupported dtype");
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
+// 开方、倒数平方根、指数和对数按输出类型选择 CUDA 数学函数。
+// 半精度接口接收并返回 FP16 或 BF16，函数内部仍可能用 FP32 计算。
 template <typename Input, typename Output>
 __global__ void SqrtKernel(const Input* input, Output* output, std::size_t numel,
                            CUDALayout layout) {
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= numel) return;
-    const float x = static_cast<float>(input[GetNumelIndex(i, layout)]);
-    output[i] = static_cast<Output>(sqrtf(x));
+    const Input x = input[GetNumelIndex(i, layout)];
+    if constexpr (std::is_same_v<Output, float>)
+        output[i] = sqrtf(static_cast<float>(x));
+    else
+        output[i] = hsqrt(x);
 }
 
 template <typename Input, typename Output>
@@ -143,8 +160,10 @@ __global__ void RsqrtKernel(const In* x, Out* out, std::size_t count, CUDALayout
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const auto xi = GetNumelIndex(i, x_layout);
-    const float y = rsqrtf(static_cast<float>(x[xi]));
-    out[i] = static_cast<Out>(y);
+    if constexpr (std::is_same_v<Out, float>)
+        out[i] = rsqrtf(static_cast<float>(x[xi]));
+    else
+        out[i] = hrsqrt(x[xi]);
 }
 
 template <typename In, typename Out>
@@ -158,9 +177,12 @@ __global__ void ExpLogKernel(const In* x, Out* out, std::size_t count, CUDALayou
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const auto xi = GetNumelIndex(i, x_layout);
-    const float v = static_cast<float>(x[xi]);
-    const float y = Log ? logf(v) : expf(v);
-    out[i] = static_cast<Out>(y);
+    if constexpr (std::is_same_v<Out, float>) {
+        const float v = static_cast<float>(x[xi]);
+        out[i] = Log ? logf(v) : expf(v);
+    } else {
+        out[i] = Log ? hlog(x[xi]) : hexp(x[xi]);
+    }
 }
 
 template <typename In, typename Out, bool Log>
@@ -257,6 +279,7 @@ __global__ void RsqrtBackwardKernel(const T* x, const T* grad, T* dx,
     const auto gi = GetNumelIndex(i, grad_layout);
     const float value = static_cast<float>(x[xi]);
     const float upstream = static_cast<float>(grad[gi]);
+    // y 的误差在三次连乘中被放大；先把 y 舍入到半精度会丢失梯度精度。
     const float y = rsqrtf(value);
     dx[i] = static_cast<T>(((-0.5f * y) * upstream) * y * y);
 }
@@ -266,6 +289,7 @@ void LaunchRsqrtBackward(const Tensor& x, const Tensor& output_grad, Tensor& dx)
     LaunchBackward<T, RsqrtBackwardKernel<T>>(x, output_grad, dx);
 }
 
+// da = grad / b 复用前向除法。db = -grad * a / (b * b) 先用 FP32 计算两个乘积，避免半精度中间溢出。
 template <typename T>
 __global__ void DivBackwardKernel(const T* a, const T* b, const T* grad, T* da, T* db,
                                   std::size_t count, CUDALayout a_layout, CUDALayout b_layout,
@@ -273,9 +297,11 @@ __global__ void DivBackwardKernel(const T* a, const T* b, const T* grad, T* da, 
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const float x = static_cast<float>(a[GetNumelIndex(i, a_layout)]);
-    const float y = static_cast<float>(b[GetNumelIndex(i, b_layout)]);
-    const float g = static_cast<float>(grad[GetNumelIndex(i, grad_layout)]);
-    da[i] = static_cast<T>(g / y);
+    const T divisor = b[GetNumelIndex(i, b_layout)];
+    const T upstream = grad[GetNumelIndex(i, grad_layout)];
+    da[i] = Calculate<T, Op::Div>(upstream, divisor);
+    const float y = static_cast<float>(divisor);
+    const float g = static_cast<float>(upstream);
     const float numerator = -g * x;
     const float denominator = y * y;
     // FP16 的乘积用 FP32 足够。BF16/FP32 仅在乘积超出正规范围时重算。

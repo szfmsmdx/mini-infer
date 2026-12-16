@@ -197,6 +197,43 @@ void TestMeanAndBroadcast() {
               "broadcast repeated rows");
 }
 
+template <typename T>
+void TestHalfReductions(Dtype dtype) {
+    constexpr auto device = Device::kCUDA;
+    // 两项归约沿非末维读取；最大 FP16 的均值可表示，但和会溢出。
+    const T values[] = {T(65504), T(1), T(-5), T(65504), T(3), T(9)};
+    Tensor x(values, {2, 3}, dtype, device);
+    x.requires_grad_(true);
+    Tensor y = x.mean(0, true);
+    const Tensor host = y.to(Device::kCPU);
+    const T* means = static_cast<const T*>(host.data_ptr());
+    Check(static_cast<float>(means[0]) == static_cast<float>(values[0]) &&
+              static_cast<float>(means[1]) == 2 && static_cast<float>(means[2]) == 2,
+          "half pair mean");
+    y.backward(full({1, 3}, 3, dtype, device));
+    const Tensor grad = x.grad().contiguous().to(Device::kCPU);
+    for (int i = 0; i < 6; ++i)
+        Check(static_cast<float>(static_cast<const T*>(grad.data_ptr())[i]) == 1.5f, "half pair mean backward");
+
+    NogradNode guard;
+    const auto scalar = [](const Tensor& t) {
+        const Tensor h = t.to(Device::kCPU);
+        return static_cast<float>(*static_cast<const T*>(h.data_ptr()));
+    };
+    const Tensor pairs = x.transpose(0, 1);
+    Check(scalar(pairs[0].mean()) == static_cast<float>(values[0]), "strided half pair mean");
+    Check(scalar(pairs[1].sum()) == 4, "strided half pair sum");
+    // 全量归约先合并 lane 0 和 2，按维归约则先加前两项。
+    const T all_terms[] = {T(256), T(-256), T(0.0625f)};
+    const T axis_terms[] = {T(256), T(0.0625f), T(-256)};
+    Check(scalar(Tensor(all_terms, {1, 3}, dtype, device).sum()) == 0.0625f,
+          "half sum lost a small term during warp reduction");
+    Check(scalar(Tensor(axis_terms, {1, 3}, dtype, device).sum(1)) == 0.0625f,
+          "half sum lost a small term during dimension reduction");
+    const Tensor wide = full({1, 65536}, 1, dtype, device);
+    Check(scalar(wide.mean()) == 1 && scalar(wide.mean(1)) == 1, "half mean narrowed before division");
+}
+
 void TestDtypes() {
     CompareSum<std::int8_t>(Dtype::kInt8, {-2, 3, 4});
     CompareSum<std::uint8_t>(Dtype::kUInt8, {200, 100});
@@ -298,6 +335,8 @@ int main() {
         TestBinaryBroadcast();
         TestBroadcastDtypesAndRanks();
         TestMeanAndBroadcast();
+        TestHalfReductions<Float16>(Dtype::kFloat16);
+        TestHalfReductions<BFloat16>(Dtype::kBFloat16);
         TestBroadcastBackward();
         TestBlockBoundaries();
         TestDimensionSum();

@@ -79,13 +79,14 @@ void RunCase(int m, int k, int n, bool transposed_weight) {
     benchmark::MeasureAlternating(run_mini, run_ggml, mini, ggml);
     const double mini_mean = benchmark::Mean(mini);
     const double ggml_mean = benchmark::Mean(ggml);
-    const double flops = 2.0 * m * k * n;
+    const auto workload = benchmark::MatmulWorkload(m, k, n, sizeof(float));
     std::cout << m << '\t' << k << '\t' << n << '\t'
               << (transposed_weight ? "weight.T" : "row-major") << '\t'
               << mini_mean << '\t' << ggml_mean << '\t'
               << benchmark::Median(mini) << '\t' << benchmark::Median(ggml) << '\t'
-              << flops / (mini_mean * 1e6) << '\t' << flops / (ggml_mean * 1e6) << '\t'
-              << mini_mean / ggml_mean << '\n';
+              << workload.flops / (mini_mean * 1e6) << '\t' << workload.flops / (ggml_mean * 1e6) << '\t'
+              << mini_mean / ggml_mean << '\t'
+              << benchmark::WorkloadFields(workload, '\t', mini_mean, ggml_mean) << '\n';
 }
 }  // namespace
 
@@ -95,9 +96,10 @@ int main() {
                   << "FP32 CPU, mini-infer: 1 thread, ggml: "
                   << GGML_DEFAULT_N_THREADS << " threads (default), "
                   << kWarmups << " warmups, "
-                  << kSamples << " timed runs per backend\n"
+                  << kSamples << " timed runs per backend, rates use mean time and logical I/O bytes\n"
                   << "M\tK\tN\tB layout\tmini mean ms\tggml mean ms\t"
-                     "mini median ms\tggml median ms\tmini GFLOP/s\tggml GFLOP/s\tmini/ggml\n";
+                     "mini median ms\tggml median ms\tmini GFLOP/s\tggml GFLOP/s\tmini/ggml\t"
+                  << benchmark::WorkloadHeader('\t') << '\n';
         for (int m : {1, 32, 128}) {
             RunCase(m, 1024, 1024, false);
             RunCase(m, 1024, 1024, true);

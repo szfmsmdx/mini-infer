@@ -1,10 +1,12 @@
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "mini_infer/core/tensor/tensor.h"
 #include "backend/common/dtype_dispatch.h"
+#include "backend/cpu/half_math.h"
 
 namespace mtensor {
 namespace {
@@ -28,14 +30,18 @@ void ForwardTyped(const Tensor& x, const Tensor& weight, float eps, Tensor& outp
     for (std::size_t row = 0; row < rows; ++row) {
         float sum_squares = 0.0f;
         for (int col = 0; col < features; ++col) {
-            const float value = static_cast<float>(values[OffsetAt(x, row * features + col)]);
+            const float value = cpu::Load(values[OffsetAt(x, row * features + col)]);
             sum_squares += value * value;
         }
         const float inv_rms = 1.0f / std::sqrt(sum_squares / features + eps);
         for (int col = 0; col < features; ++col) {
-            const float value = static_cast<float>(values[OffsetAt(x, row * features + col)]);
-            const float weight_value = static_cast<float>(scale[col * weight.stride()[0]]);
-            result[row * features + col] = static_cast<T>((value * inv_rms) * weight_value);
+            const auto index = row * features + col;
+            const float normalized = cpu::Load(values[OffsetAt(x, index)]) * inv_rms;
+            const T w = scale[col * weight.stride()[0]];
+            if constexpr (std::is_same_v<T, Float16>)
+                result[index] = cpu::ScaleHalf(normalized, w);
+            else
+                result[index] = cpu::Store<T>(normalized * cpu::Load(w));
         }
     }
 }
@@ -55,10 +61,9 @@ void BackwardTyped(const Tensor& x, const Tensor& weight, const Tensor& grad,
         float sum_squares = 0.0f;
         float sum_grad_weight_x = 0.0f;
         for (int col = 0; col < features; ++col) {
-            const float value = static_cast<float>(values[OffsetAt(x, row * features + col)]);
-            const float grad_value = static_cast<float>(
-                upstream[OffsetAt(grad, row * features + col)]);
-            const float weight_value = static_cast<float>(scale[col * weight.stride()[0]]);
+            const float value = cpu::Load(values[OffsetAt(x, row * features + col)]);
+            const float grad_value = cpu::Load(upstream[OffsetAt(grad, row * features + col)]);
+            const float weight_value = cpu::Load(scale[col * weight.stride()[0]]);
             sum_squares += value * value;
             sum_grad_weight_x += grad_value * weight_value * value;
         }
@@ -67,25 +72,23 @@ void BackwardTyped(const Tensor& x, const Tensor& weight, const Tensor& grad,
         // 用归一化输入计算梯度，避免先算 RMS 倒数的三次方。
         const float mean_grad_weight_x_hat = (sum_grad_weight_x / features) * inv;
         for (int col = 0; col < features; ++col) {
-            const float value = static_cast<float>(values[OffsetAt(x, row * features + col)]);
-            const float grad_value = static_cast<float>(
-                upstream[OffsetAt(grad, row * features + col)]);
-            const float weight_value = static_cast<float>(scale[col * weight.stride()[0]]);
+            const float value = cpu::Load(values[OffsetAt(x, row * features + col)]);
+            const float grad_value = cpu::Load(upstream[OffsetAt(grad, row * features + col)]);
+            const float weight_value = cpu::Load(scale[col * weight.stride()[0]]);
             const float x_hat = value * inv;
             const float weighted_grad = grad_value * weight_value;
             const float dx_value = (weighted_grad - x_hat * mean_grad_weight_x_hat) * inv;
-            input_grad[row * features + col] = static_cast<T>(dx_value);
+            input_grad[row * features + col] = cpu::Store<T>(dx_value);
         }
     }
     for (int col = 0; col < features; ++col) {
         float total = 0.0f;
         for (std::size_t row = 0; row < rows; ++row) {
-            const float value = static_cast<float>(values[OffsetAt(x, row * features + col)]);
-            const float grad_value = static_cast<float>(
-                upstream[OffsetAt(grad, row * features + col)]);
+            const float value = cpu::Load(values[OffsetAt(x, row * features + col)]);
+            const float grad_value = cpu::Load(upstream[OffsetAt(grad, row * features + col)]);
             total += grad_value * value * inv_rms[row];
         }
-        weight_grad[col] = static_cast<T>(total);
+        weight_grad[col] = cpu::Store<T>(total);
     }
 }
 

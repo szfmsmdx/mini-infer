@@ -205,6 +205,12 @@ void TestFloatSpecialValues() {
     Tensor nan_result = mtensor::add(nan_tensor, one_tensor).to(Device::kCPU);
     Check(std::isnan(*static_cast<const float*>(nan_result.data_ptr())),
           "Float32 NaN must propagate");
+    const std::uint32_t payload = 0x7fc00123u;
+    const Tensor special(&payload, {}, Dtype::kFloat32, Device::kCUDA);
+    const Tensor negated = mtensor::neg(special).to(Device::kCPU);
+    std::uint32_t bits;
+    std::memcpy(&bits, negated.data_ptr(), sizeof(bits));
+    Check(bits == (payload ^ 0x80000000u), "neg must preserve the Float32 NaN payload");
 
     const float zero = 0.0f;
     const float negative_one = -1.0f;
