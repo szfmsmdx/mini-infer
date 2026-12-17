@@ -1,0 +1,24 @@
+model_spec:
+  base_model:
+    model_dir: "../build/models/SmolLM2-135M-Instruct"
+
+setting:
+  device: cuda
+  max_seq_len: 2048
+  scheduler:
+    max_batch_size: 8
+    max_batched_tokens: 2048
+    block_manager:
+      block_size: 16
+      kv_cache_ratio: 0.5
+
+benchmark: "../benchmarks/benchmark.yaml"
+
+compare:
+  llama_cpp:
+    model_path: "../build/models/SmolLM2-135M-Instruct-BF16.gguf"
+    cache_type_k: f16
+    cache_type_v: f16
+    n_gpu_layers: 99
+    batch_size: 2048
+    ubatch_size: 512

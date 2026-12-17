@@ -18,7 +18,7 @@ enum class RequestStatus { kWaiting,
 struct RequestResult {
     std::optional<RequestId> req_id; // 提交被拒绝时没有 ID。
     RequestStatus status;
-    std::optional<std::int32_t> token_id; // 本轮回流的 token；EOS 不回流。
+    std::optional<std::int32_t> token_id; // 本轮回流的 token；用于判停的 EOS 不回流。
     std::string error_message;
 
     bool is_finished() const noexcept {

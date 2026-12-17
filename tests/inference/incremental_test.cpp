@@ -134,7 +134,7 @@ void CheckBlockNear(const BlockManagerConfig& config, const float* actual, const
 void CheckConfig(const std::filesystem::path& path) {
     const auto root = ReadYamlConfig(path);
     const auto inference = LoadInferenceConfig(GetNode(root, "setting"));
-    Check(inference.device == Device::kCPU && inference.max_new_token == 16 &&
+    Check(inference.device == Device::kCPU && inference.max_new_token == 16 && !inference.ignore_eos &&
               inference.scheduler_config.max_batch_size == 4 && inference.scheduler_config.max_batched_tokens == 64 &&
               inference.cache_config.block_size == 8 && inference.cache_config.kv_cache_ratio == 0.25,
           "YAML inference options");
@@ -148,6 +148,9 @@ void CheckConfig(const std::filesystem::path& path) {
     auto custom = YAML::Clone(setting);
     custom["max_seq_len"] = 32;
     Check(LoadInferenceConfig(custom).max_seq_len == 32, "engine sequence length cap");
+    custom["generation"]["ignore_eos"] = true;
+    const auto ignore = LoadInferenceConfig(custom);
+    Check(ignore.ignore_eos && ignore.max_new_token == 0, "ignore_eos does not require a default length");
     auto invalid_budget = YAML::Clone(setting);
     invalid_budget["scheduler"]["max_batched_tokens"] = 0;
     CheckThrows<std::invalid_argument>([&] { LoadInferenceConfig(invalid_budget); }, "zero step token budget");

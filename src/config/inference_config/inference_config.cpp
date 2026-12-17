@@ -16,7 +16,14 @@ InferenceConfig LoadInferenceConfig(const YAML::Node& setting) {
         config.scheduler_config.max_batched_tokens = max_batched_tokens.as<std::size_t>();
     }
     if (const auto generation = setting["generation"]) {
-        config.max_new_token = GetNode(generation, "max_new_token").as<std::size_t>();
+        if (const auto limit = generation["max_new_token"]) {
+            config.max_new_token = limit.as<std::size_t>();
+        } else if (!generation["ignore_eos"]) {
+            throw std::invalid_argument("generation requires max_new_token or ignore_eos");
+        }
+        if (const auto ignore_eos = generation["ignore_eos"]) {
+            config.ignore_eos = ignore_eos.as<bool>();
+        }
     }
     if (const auto max_seq_len = setting["max_seq_len"]) {
         config.max_seq_len = max_seq_len.as<std::size_t>();

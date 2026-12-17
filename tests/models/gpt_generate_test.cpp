@@ -37,6 +37,11 @@ int main() {
         std::cerr << "The first sampled EOS must stop generation without returning its text\n";
         return 1;
     }
+    inference.ignore_eos = true;
+    if (GenerateGPT(model, tokenizer, "aa", inference, sampling_config, rng) != "bbbb") {
+        std::cerr << "Ignoring EOS must preserve every sampled token up to the generation limit\n";
+        return 1;
+    }
     inference.scheduler_config.max_batched_tokens = 1;
     if (GenerateGPT(model, tokenizer, "aa", inference, sampling_config, rng).has_value()) {
         std::cerr << "A failed prefill must not return a successful empty generation\n";
