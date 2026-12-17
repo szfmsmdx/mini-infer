@@ -10,6 +10,7 @@
 #endif
 
 #include "bench_common.h"
+#include "core/profiler/profiler.h"
 #include "mini_infer/config/config_parser.h"
 
 namespace mtensor::bench {
@@ -19,6 +20,7 @@ Config LoadConfig(int argc, char** argv, const std::string& suite) {
     fs::path path;
     std::string output;
     Config config;
+    config.profiling = profile::Initialize();
     for (int i = 1; i < argc; i += 2) {
         const std::string key = argv[i];
         if (i + 1 == argc) throw std::invalid_argument("Missing value for " + key);

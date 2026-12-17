@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "mini_infer/core/tensor/tensor.h"
+#include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "core/tensor/check.h"
 #include "mini_infer/core/autograd/autograd.h"
@@ -90,6 +91,7 @@ Tensor Tensor::to(Device device) const {
 
 Tensor Tensor::to(Dtype dtype) const {
     if (dtype == this->dtype()) return *this;
+    profile::Scope trace(profile::Tag::Cast);
 
     const bool to_float32 = dtype == Dtype::kFloat32 && dtype_size(this->dtype()) != 0;
     const bool from_float32 = this->dtype() == Dtype::kFloat32 && CheckGradDtype(dtype);

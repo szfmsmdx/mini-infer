@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "mini_infer/nn/models/llama.h"
+#include "core/profiler/profiler.h"
 #include "mini_infer/ops/activation.h"
 #include "mini_infer/ops/attention.h"
 #include "mini_infer/ops/position_embedding.h"
@@ -43,6 +44,8 @@ public:
 
     Tensor forward(const Tensor& x, const ModelInput& input, const std::vector<int>& positions,
                    const LlamaConfig& config) {
+        profile::Context layer(layer_);
+        profile::Scope attention(profile::Tag::Attention);
         const auto normalized = input_norm_->forward(x);
         const auto rotate = [&](const Tensor& projected, int heads) {
             return packed_rope(projected, heads, input.cu_seqlens_q(), positions, config.rope_theta, config.rope_interleaved);
@@ -51,6 +54,8 @@ public:
         const auto k = rotate(k_->forward(normalized), config.num_key_value_heads);
         const auto v = v_->forward(normalized);
         const auto h = x + o_->forward(paged_causal_attention(q, k, v, config.heads, input, layer_));
+        attention.finish();
+        profile::Scope mlp(profile::Tag::MLP);
         const auto mlp_input = post_norm_->forward(h);
         return h + down_->forward(silu(gate_->forward(mlp_input)) * up_->forward(mlp_input));
     }
@@ -77,12 +82,14 @@ Llama::Llama(LlamaConfig config, Device device)
 }
 
 Tensor Llama::forward(const ModelInput& input) {
+    profile::Scope trace(profile::Tag::Forward);
     auto x = embed_tokens_->forward(input.pack_ids(embed_tokens_->weight().device(), config_.context_length));
     std::vector<int> positions;
     positions.reserve(input.batches().size());
     for (const auto& batch : input.batches()) positions.push_back(static_cast<int>(batch.kv_len()));
     for (const auto& layer : layers_) x = layer->forward(x, input, positions, config_);
     x = norm_->forward(x);
+    profile::Scope head(profile::Tag::LMHead);
     // TODO: 推理只需要每条序列的末行 logits 时，在 LM Head 前选行，避免投影整个 prompt。
     return lm_head_ ? lm_head_->forward(x) : x.matmul(embed_tokens_->weight().transpose(0, 1));
 }

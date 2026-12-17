@@ -1,6 +1,12 @@
 server:
   host: 127.0.0.1
   port: 8080
+  logging:
+    console: true
+    file: null            # 例如 "../build/logs/server.log"，可同时输出到终端和文件
+    stats_interval_s: 10  # 0 关闭 Engine 汇总，仍保留请求日志
+
+profile: "../profile/profile.yaml"
 
 model_spec:
   base_model:

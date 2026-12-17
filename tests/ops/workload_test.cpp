@@ -3,8 +3,11 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "bench_common.h"
+#include "cases.h"
+#include "mini_infer/core/autograd/autograd.h"
 
 namespace {
 using benchmark::Op;
@@ -15,10 +18,30 @@ void Check(Op op, std::uint64_t flops, std::uint64_t bytes) {
         throw std::runtime_error("unexpected workload for op " + std::to_string(static_cast<int>(op)));
     }
 }
+
+void CheckForwardCases() {
+    using namespace mtensor;
+    NoGradGuard no_grad;
+    for (const auto& [op, name] : benchmark::kOperators) {
+        const benchmark::HostInputs inputs(op, 2, 3, 4);
+        std::vector<int> shape{2, 3};
+        if (op == Op::SumAll || op == Op::MeanAll) shape.clear();
+        if (op == Op::SumLast || op == Op::MeanLast) shape = {2, 1};
+        if (op == Op::Matmul || op == Op::Linear) shape = {2, 4};
+        for (const auto dtype : {Dtype::kFloat32, Dtype::kBFloat16}) {
+            benchmark::ForwardCase forward(inputs, Device::kCPU, dtype);
+            const auto output = forward();
+            if (output.shape() != shape || output.dtype() != dtype) {
+                throw std::runtime_error(std::string("unexpected forward shape or dtype: ") + name);
+            }
+        }
+    }
+}
 } // namespace
 
 int main() {
     try {
+        CheckForwardCases();
         for (Op op : {Op::Add, Op::Sub, Op::Mul, Op::Div}) Check(op, 6, 72);
         for (Op op : {Op::Neg, Op::Sqrt, Op::Rsqrt, Op::Exp}) Check(op, 6, 48);
         Check(Op::Sigmoid, 24, 48);

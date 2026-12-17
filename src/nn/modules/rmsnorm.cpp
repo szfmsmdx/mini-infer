@@ -2,6 +2,7 @@
 #include <utility>
 
 #include "mini_infer/nn/modules/rmsnorm.h"
+#include "core/profiler/profiler.h"
 #include "mini_infer/ops/norm.h"
 
 namespace mtensor {
@@ -36,6 +37,7 @@ void RMSNorm::init() {
 }
 
 Tensor RMSNorm::forward(const Tensor& x) {
+    profile::Scope trace(profile::Tag::RMSNorm);
     return rms_norm(x, weight_, eps_);
 }
 

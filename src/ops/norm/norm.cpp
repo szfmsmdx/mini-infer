@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "mini_infer/ops/norm.h"
+#include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "core/tensor/check.h"
@@ -30,6 +31,7 @@ public:
 }  // namespace
 
 Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps) {
+    profile::Scope trace(profile::Tag::RmsNormOp);
     CheckNotEmpty(x, "rms_norm: x must not be empty");
     CheckNotEmpty(weight, "rms_norm: weight must not be empty");
     CheckFloatingDtype(x.dtype(), "rms_norm: input must have floating dtype");

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "inference/worker.h"
+#include "core/profiler/profiler.h"
 #include "core/runtime/memory.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/io/model_loader.h"
@@ -21,9 +22,12 @@ Worker::Worker(const InferenceConfig& inference_config, const ModelConfig& model
       sampling_config_(SamplingConfig::load_from_model(model_config_)),
       model_(LoadCausalLM(model_config, inference_config.device)),
       logits_buffer_({static_cast<int>(inference_config.scheduler_config.max_batch_size), model_config_.vocab_size},
-                     Dtype::kFloat32, inference_config.device) {}
+                     Dtype::kFloat32, inference_config.device) {
+    profile::RegisterLayers(model_config_.layers);
+}
 
 std::size_t Worker::profile_run() {
+    profile::Scope probe(profile::Tag::KVProbe);
     // 先按满批估算：每条序列取有效上下文长度，试跑的总 token 数不能超过 ModelInput 的 int 范围。
     const auto prefill_len = std::min<std::size_t>(inference_config_.max_seq_len, model_config_.context_length);
     const auto max_batch_size = logits_buffer_.size(0);
@@ -81,6 +85,7 @@ std::size_t Worker::compute_kv_cache_budget() {
 }
 
 ModelOutput Worker::execute(const ModelInput& input) {
+    profile::Scope execute(profile::Tag::Execute);
     const auto& batches = input.batches();
     if (batches.empty() || batches.size() > static_cast<std::size_t>(logits_buffer_.size(0))) {
         throw std::invalid_argument("Worker batch size must be in [1, max_batch_size]");
@@ -88,6 +93,7 @@ ModelOutput Worker::execute(const ModelInput& input) {
 
     NoGradGuard no_grad;
 
+    profile::Context phase(input);
     // 每条请求的输出借用 logits_buffer_ 的一行；sample_rows 只记录本轮需要采样的行号。
     ModelOutput output;
     std::vector<std::int32_t> sample_rows;
@@ -109,6 +115,7 @@ ModelOutput Worker::execute(const ModelInput& input) {
     // 在模型设备上对选中的行做贪心采样，只将选出的 ID 读到 CPU。
     // ids[i] 对应原批次的 sample_rows[i] 行；Scheduler 根据该请求的采样结果判断是否结束。
     if (!sample_rows.empty()) {
+        profile::Scope sample(profile::Tag::Sample);
         const Tensor token_ids = greedy_sample(logits_buffer_, sample_rows).to(Device::kCPU);
         const auto* ids = static_cast<const std::int32_t*>(token_ids.data_ptr());
         for (std::size_t i = 0; i < sample_rows.size(); ++i) {

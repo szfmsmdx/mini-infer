@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "mini_infer/nn/models/layers/simple_decoder_layer.h"
+#include "core/profiler/profiler.h"
 #include "mini_infer/inference/model_input.h"
 #include "mini_infer/ops/activation.h"
 #include "mini_infer/ops/attention.h"
@@ -39,10 +40,12 @@ SimpleDecoderLayer::SimpleDecoderLayer(int channels, int heads, float norm_eps, 
 }
 
 Tensor SimpleDecoderLayer::forward(const Tensor& x, const ModelInput& input) {
+    profile::Context layer(kv_cache_slot_);
     const auto& offsets = input.cu_seqlens_q();
     if (x.dim() != 2 || x.size(0) != offsets.back()) {
         throw std::invalid_argument("SimpleDecoderLayer expects [total_tokens, channels] for paged input");
     }
+    profile::Scope attn(profile::Tag::Attention);
     const Tensor attention_input = attention_norm_->forward(x);
     std::vector<int> positions;
     positions.reserve(input.batches().size());
@@ -54,6 +57,8 @@ Tensor SimpleDecoderLayer::forward(const Tensor& x, const ModelInput& input) {
     const Tensor v = v_->forward(attention_input);
     const Tensor attention = paged_causal_attention(q, k, v, heads_, input, kv_cache_slot_);
     const Tensor residual = x + attention_projection_->forward(attention);
+    attn.finish();
+    profile::Scope mlp(profile::Tag::MLP);
     const Tensor mlp_input = mlp_norm_->forward(residual);
     const Tensor expanded = expand_->forward(mlp_input);
     return residual + contract_->forward(silu(expanded));

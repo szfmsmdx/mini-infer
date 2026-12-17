@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "mini_infer/ops/elementwise.h"
+#include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "core/tensor/check.h"
@@ -167,6 +168,7 @@ Tensor& log_out(const Tensor& x, Tensor& out) {
 
 
 Tensor add(const Tensor& a, const Tensor& b){
+    profile::Scope trace(profile::Tag::Add);
     auto [lhs, rhs] = PrepareBinaryInputs(a, b);
     const auto& shape = lhs.shape();
     Tensor out(shape, a.dtype(), a.device());
@@ -183,6 +185,7 @@ Tensor add(const Tensor& a, const Tensor& b){
 }
 
 Tensor sub(const Tensor& a, const Tensor& b){
+    profile::Scope trace(profile::Tag::Sub);
     auto [lhs, rhs] = PrepareBinaryInputs(a, b);
     const auto& shape = lhs.shape();
     Tensor out(shape, a.dtype(), a.device());
@@ -198,6 +201,7 @@ Tensor sub(const Tensor& a, const Tensor& b){
 }
 
 Tensor mul(const Tensor& a, const Tensor& b){
+    profile::Scope trace(profile::Tag::Mul);
     auto [lhs, rhs] = PrepareBinaryInputs(a, b);
     const auto& shape = lhs.shape();
     Tensor out(shape, a.dtype(), a.device());
@@ -215,6 +219,7 @@ Tensor mul(const Tensor& a, const Tensor& b){
 }
 
 Tensor div(const Tensor& a, const Tensor& b){
+    profile::Scope trace(profile::Tag::Div);
     auto [lhs, rhs] = PrepareBinaryInputs(a, b);
     const auto& shape = lhs.shape();
     Tensor out(shape, a.dtype(), a.device());
@@ -232,6 +237,7 @@ Tensor div(const Tensor& a, const Tensor& b){
 }
 
 Tensor neg(const Tensor& a){
+    profile::Scope trace(profile::Tag::Neg);
     CheckNotEmpty(a, "Get Empty Tensor");
     Tensor out(a.shape(), a.dtype(), a.device());
     neg_out(a, out);
@@ -246,6 +252,7 @@ Tensor neg(const Tensor& a){
 }
 
 Tensor sqrt(const Tensor& x) {
+    profile::Scope trace(profile::Tag::Sqrt);
     CheckNotEmpty(x, "sqrt: empty input");
     const bool floating = CheckGradDtype(x.dtype());
     Tensor out(x.shape(), floating ? x.dtype() : Dtype::kFloat32, x.device());
@@ -260,6 +267,7 @@ Tensor sqrt(const Tensor& x) {
 }
 
 Tensor rsqrt(const Tensor& x) {
+    profile::Scope trace(profile::Tag::Rsqrt);
     CheckNotEmpty(x, "rsqrt: empty input");
     const bool floating = CheckGradDtype(x.dtype());
     Tensor out(x.shape(), floating ? x.dtype() : Dtype::kFloat32, x.device());
@@ -274,6 +282,7 @@ Tensor rsqrt(const Tensor& x) {
 }
 
 Tensor exp(const Tensor& x) {
+    profile::Scope trace(profile::Tag::Exp);
     CheckNotEmpty(x, "exp: empty input");
     const bool floating = CheckGradDtype(x.dtype());
     Tensor out(x.shape(), floating ? x.dtype() : Dtype::kFloat32, x.device());
@@ -288,6 +297,7 @@ Tensor exp(const Tensor& x) {
 }
 
 Tensor log(const Tensor& x) {
+    profile::Scope trace(profile::Tag::Log);
     CheckNotEmpty(x, "log: empty input");
     const bool floating = CheckGradDtype(x.dtype());
     Tensor out(x.shape(), floating ? x.dtype() : Dtype::kFloat32, x.device());

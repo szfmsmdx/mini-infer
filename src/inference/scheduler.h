@@ -11,6 +11,7 @@
 #include "mini_infer/config/inference_config/scheduler_config.h"
 #include "mini_infer/inference/model_input.h"
 #include "mini_infer/inference/model_output.h"
+#include "core/profiler/metrics.h"
 
 namespace mtensor {
 
@@ -34,7 +35,9 @@ public:
 private:
     RequestResult cancel_request(Request& request);
     RequestResult preempt();
+    void update_queue_metrics() const;
 
+    profile::SchedulerMetrics metrics_;
     SchedulerConfig config_;
     std::optional<CacheManager> cache_manager_;
     std::deque<Request> waiting_queue_; // 等待首次处理或恢复的请求。

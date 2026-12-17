@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "server/server.h"
+#include "core/profiler/profiler.h"
 #include "utils/logger.h"
 
 namespace {
@@ -27,6 +28,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     try {
+        mtensor::profile::Initialize();
         mtensor::Server server(argv[2]);
         const auto port = server.bind();
         if (port < 0) throw std::runtime_error("Cannot bind HTTP server");
@@ -35,9 +37,11 @@ int main(int argc, char** argv) {
         // listen() 会阻塞，交给独立线程执行。主线程收到退出信号或发现监听结束后统一停服。
         auto listener = std::async(std::launch::async, [&] { return server.listen(); });
         while (!stopping && listener.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
+            server.log_stats();
         }
         server.stop();
         if (!listener.get() && !stopping) throw std::runtime_error("HTTP listener failed");
+        server.log_stats(true);
         mtensor::logger.info("Server | HTTP listener stopped");
     } catch (const std::exception& error) {
         mtensor::logger.error(std::string("Server | ") + error.what());

@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "mini_infer/inference/async_engine.h"
+#include "core/profiler/profiler.h"
 
 namespace mtensor {
 
@@ -33,6 +34,7 @@ AsyncEngine::~AsyncEngine() {
 }
 
 std::shared_ptr<Response> AsyncEngine::submit(std::vector<std::int32_t> prompt, std::size_t max_new_token) {
+    profile::Scope enqueue(profile::Tag::Enqueue);
     auto response = std::make_shared<Response>();
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -71,6 +73,7 @@ void AsyncEngine::run() {
     std::unordered_map<RequestId, std::shared_ptr<Response>> responses;
     // 按 req_id 将推理和批量取消的结果分发给对应的 Response，发出终态后移除映射。
     const auto dispatch = [&responses](std::vector<RequestResult> results) {
+        profile::Scope dispatch_results(profile::Tag::Dispatch);
         for (auto& result : results) {
             const auto id = result.req_id.value();
             const bool finished = result.is_finished();
@@ -87,9 +90,10 @@ void AsyncEngine::run() {
         for (;;) {
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                work_.wait(lock, [&] {
-                    return stopping_ || !pending_.empty() || !cancellations_.empty() || engine_.has_unfinished_requests();
-                });
+                while (!stopping_ && pending_.empty() && cancellations_.empty() && !engine_.has_unfinished_requests()) {
+                    profile::Scope wait(profile::Tag::WaitRequests);
+                    work_.wait(lock);
+                }
                 if (stopping_) break;
                 // 锁内只交换队列，锁外处理本轮请求。推理期间 HTTP 线程仍可入队。
                 pending.swap(pending_);

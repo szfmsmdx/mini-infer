@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "mini_infer/inference/engine.h"
+#include "core/profiler/profiler.h"
 #include "mini_infer/config/config_parser.h"
 #include "inference/block_manager.h"
 #include "inference/scheduler.h"
@@ -75,10 +76,15 @@ bool Engine::has_unfinished_requests() const {
 }
 
 std::vector<RequestResult> Engine::step() {
+    profile::Scope step(profile::Tag::Step);
     std::vector<RequestResult> results;
+    profile::Scope schedule(profile::Tag::Schedule);
     const auto input = scheduler_->schedule(results);
+    schedule.finish();
     if (!input.batches().empty()) {
-        scheduler_->update_from_output(input, worker_->execute(input), results);
+        const auto output = worker_->execute(input);
+        profile::Scope update(profile::Tag::Update);
+        scheduler_->update_from_output(input, output, results);
     }
     return results;
 }

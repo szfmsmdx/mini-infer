@@ -15,6 +15,7 @@ target_compile_definitions(inference_bench_common PRIVATE BENCH_MINI_REVISION="$
 
 add_executable(latency latency.cpp)
 add_executable(throughput throughput.cpp continuous.cpp)
+target_include_directories(throughput PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(latency PRIVATE inference_bench_common)
 target_link_libraries(throughput PRIVATE inference_bench_common)
 

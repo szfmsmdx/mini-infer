@@ -1,5 +1,7 @@
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -8,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include "server/server.h"
+#include "core/profiler/profiler.h"
 #include "mini_infer/config/config_parser.h"
 #include "mini_infer/config/inference_config/inference_config.h"
 #include "mini_infer/config/model_config/model_config.h"
@@ -58,6 +61,7 @@ void SendError(httplib::Response& response, int status, const std::string& messa
 }
 
 bool SendEvent(httplib::DataSink& sink, const std::string& event, const Json& data) {
+    profile::Scope scope(profile::Tag::SendResponse);
     const auto json = data.dump(-1, ' ', false, Json::error_handler_t::replace);
     const auto frame = "event: " + event + "\ndata: " + json + "\n\n";
     return sink.write(frame.data(), frame.size());
@@ -79,14 +83,25 @@ std::size_t Utf8PrefixSize(const std::string& text) {
 } // namespace
 
 Server::Server(const std::filesystem::path& config_path) {
-    logger.progress(kLogo);
-    logger.progress("Server | Reading configuration from " + config_path.u8string());
     const auto root = ReadYamlConfig(config_path);
+    bool console = true;
+    std::filesystem::path log_file;
+    int interval_s = 10;
     if (const auto server = root["server"]) {
         if (const auto host = server["host"]) host_ = host.as<std::string>();
         if (const auto port = server["port"]) port_ = port.as<int>();
+        if (const auto log = server["logging"]) {
+            if (!log.IsMap()) throw std::invalid_argument("server.logging must be a mapping");
+            if (const auto value = log["console"]) console = value.as<bool>();
+            if (const auto file = log["file"]; file && !file.IsNull()) log_file = ReadPath(log, "file", config_path);
+            if (const auto seconds = log["stats_interval_s"]) interval_s = seconds.as<int>();
+            if (interval_s < 0) throw std::invalid_argument("server.logging.stats_interval_s must be nonnegative");
+        }
     }
     if (host_.empty() || port_ < 0 || port_ > 65535) throw std::invalid_argument("Invalid server host or port");
+    logger.configure_server(console, log_file);
+    logger.progress(kLogo);
+    logger.progress("Server | Reading configuration from " + config_path.u8string());
 
     const auto inference_config = LoadInferenceConfig(GetNode(root, "setting"));
     const auto model_spec = GetNode(root, "model_spec");
@@ -107,15 +122,37 @@ Server::Server(const std::filesystem::path& config_path) {
         throw std::invalid_argument("Tokenizer vocabulary differs from model config");
     }
     max_new_token_ = inference_config.max_new_token;
-    engine_ = std::make_unique<AsyncEngine>(inference_config, model_config);
+    const bool periodic_log = interval_s > 0 && (console || !log_file.empty());
+    bool prometheus = false;
+#ifdef ENABLE_METRICS
+    if (root["profile"]) {
+        const auto config = ReadYamlConfig(ReadPath(root, "profile", config_path));
+        if (const auto metrics = config["metrics"]) prometheus = GetNode(metrics, "enabled").as<bool>();
+    }
+    if (prometheus) {
+        http_.Get("/metrics", [this](const httplib::Request&, httplib::Response& response) {
+            response.set_header("Cache-Control", "no-store");
+            response.set_content(metrics_->render_prometheus(), "text/plain; version=0.0.4; charset=utf-8");
+        });
+    }
+#endif
+    if (periodic_log || prometheus) metrics_ = std::make_unique<profile::Metrics>(prometheus);
+    {
+        profile::MetricsBinding binding(metrics_.get());
+        engine_ = std::make_unique<AsyncEngine>(inference_config, model_config);
+    }
+    if (periodic_log) engine_log_.emplace(std::chrono::seconds(interval_s));
     logger.progress("AsyncEngine | Inference thread started");
     http_.set_logger(LogAccess);
-    http_.set_start_handler([this] {
+    http_.set_start_handler([this, console] {
         if (!engine_->is_running()) return;
         const auto host = host_.find(':') == std::string::npos ? host_ : "[" + host_ + "]";
         const auto url = "http://" + host + ":" + std::to_string(port_);
         logger.progress("Server | Ready at " + url + "  POST /generate (SSE)");
-        logger.success("HEALTHY | GET " + url + "/health");
+        const auto ready = "HEALTHY | GET " + url + "/health";
+        logger.success(ready);
+        // 关闭终端日志时，启动器仍需得到实际绑定的端口（含 port: 0）。
+        if (!console && std::getenv("MINI_INFER_PROFILE")) std::cout << ready << std::endl;
     });
     http_.Get("/health", [this](const httplib::Request&, httplib::Response& response) {
         const bool healthy = engine_->is_running();
@@ -147,6 +184,10 @@ void Server::stop() {
     http_.stop();
 }
 
+void Server::log_stats(bool flush) {
+    if (engine_log_) engine_log_->poll(*metrics_, flush);
+}
+
 void Server::generate(const httplib::Request& request, httplib::Response& response) {
     // 校验请求参数。未指定 max_new_token 时使用服务端默认值。
     const auto body = Json::parse(request.body, nullptr, false);
@@ -166,11 +207,13 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
     // HTTP 线程先对 prompt 分词，再把 token ID 交给推理线程。
     std::vector<std::int32_t> token_ids;
     try {
+        profile::Scope scope(profile::Tag::Tokenize);
         token_ids = tokenizer_->encode(body["prompt"].get_ref<const std::string&>());
     } catch (const std::invalid_argument& error) {
         return SendError(response, 400, error.what());
     }
     if (token_ids.empty()) return SendError(response, 400, "Prompt is empty");
+    const auto prompt_length = token_ids.size();
 
     // submit 入队后立即返回，后续由 SSE 回调从 stream 读取本请求的推理结果。
     std::shared_ptr<Response> stream;
@@ -187,16 +230,19 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
     response.set_chunked_content_provider(
         "text/event-stream",
         // httplib 反复调用此回调。等待超时只检查连接，不限制推理时长。
-        [this, stream, client, results = std::vector<RequestResult>{}, text = std::string{}, generated = std::size_t{0}](
-            std::size_t, httplib::DataSink& sink) mutable {
-            if (!stream->wait_for(results, std::chrono::milliseconds(100))) return sink.is_writable();
+        [this, stream, client, results = std::vector<RequestResult>{},
+         text = std::string{}, stats = RequestStats{prompt_length}](std::size_t, httplib::DataSink& sink) mutable {
+            {
+                profile::Scope scope(profile::Tag::WaitResponse);
+                if (!stream->wait_for(results, std::chrono::milliseconds(100))) return sink.is_writable();
+            }
 
             // 一次可能取到多轮结果，按生成顺序合并解码。
             std::vector<std::int32_t> tokens;
             for (const auto& result : results) {
+                stats.record(result);
                 if (result.token_id) tokens.push_back(*result.token_id);
             }
-            generated += tokens.size();
             if (!tokens.empty()) text += tokenizer_->decode(tokens);
 
             // 流中暂存末尾不完整的 UTF-8 字节，收到终态时发完剩余文本。
@@ -211,7 +257,7 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
             // 终态可能携带最后一个 token，发完文本后再发送 done 或 error。
             std::string summary = "SSE | " + client + " POST /generate";
             if (last.req_id) summary += " req_id=" + std::to_string(*last.req_id);
-            summary += " tokens=" + std::to_string(generated);
+            summary += " " + stats.summary();
             if (last.status == RequestStatus::kSuccess) {
                 if (!SendEvent(sink, "done", Json::object())) return false;
                 logger.info(summary + " | done");

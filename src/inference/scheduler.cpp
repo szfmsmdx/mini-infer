@@ -28,10 +28,15 @@ void AddToBatch(std::vector<ModelInputItem>& batches, const Request& request, co
 
 } // namespace
 
+void Scheduler::update_queue_metrics() const {
+    metrics_.queues(waiting_queue_.size(), running_queue_.size(), cache_manager_->block_manager());
+}
+
 Scheduler::Scheduler(const SchedulerConfig& scheduler_config, const BlockManagerConfig& block_manager_config)
     : config_(scheduler_config) {
     config_.validate();
     cache_manager_.emplace(block_manager_config);
+    update_queue_metrics();
     const auto& blocks = cache_manager_->block_manager();
     logger.progress("KV cache | " + std::to_string(blocks.num_blocks()) + " blocks x " +
                     std::to_string(blocks.block_size()) + " tokens = " +
@@ -45,13 +50,16 @@ RequestResult Scheduler::add_request(std::vector<std::int32_t> prompt, std::size
     if (prompt.size() > capacity) return RequestResult::error("Prompt exceeds KV cache capacity");
     // 最后一个生成的 token 直接返回，无需为它写 KV。
     const auto limit = std::min(max_new_token, capacity - prompt.size() + 1);
-    const auto& request = waiting_queue_.emplace_back(std::move(prompt), limit);
+    auto& request = waiting_queue_.emplace_back(std::move(prompt), limit);
+    metrics_.enqueued(request);
+    update_queue_metrics();
     return {request.req_id(), request.status_, std::nullopt, {}};
 }
 
 RequestResult Scheduler::cancel_request(Request& request) {
     request.status_ = RequestStatus::kCancelled;
     cache_manager_->release(request);
+    metrics_.cancelled();
     return {request.req_id(), request.status_, std::nullopt, {}};
 }
 
@@ -62,6 +70,7 @@ std::optional<RequestResult> Scheduler::cancel(RequestId req_id) {
         if (it == queue->end()) continue;
         auto result = cancel_request(*it);
         queue->erase(it);
+        update_queue_metrics();
         return result;
     }
     return std::nullopt;
@@ -91,6 +100,7 @@ std::vector<RequestResult> Scheduler::cancel(const std::vector<RequestId>& req_i
         queue->erase(write, queue->end());
         if (results.size() == ids.size()) break;
     }
+    update_queue_metrics();
     return results;
 }
 
@@ -109,6 +119,7 @@ RequestResult Scheduler::preempt() {
 }
 
 ModelInput Scheduler::schedule(std::vector<RequestResult>& results) {
+    const auto start = metrics_.now();
     results.clear();
     const auto& block_manager = cache_manager_->block_manager();
     std::vector<ModelInputItem> batches;
@@ -164,10 +175,15 @@ ModelInput Scheduler::schedule(std::vector<RequestResult>& results) {
         waiting_queue_.pop_front();
     }
 
-    return ModelInput(std::move(batches));
+    ModelInput input(std::move(batches));
+    metrics_.scheduled(start, input.batches(), results);
+    update_queue_metrics();
+    return input;
 }
 
 void Scheduler::update_from_output(const ModelInput& input, const ModelOutput& output, std::vector<RequestResult>& results) {
+    // 按整批结果返回的时点计时，避免按 SSE 合并后的文本块估算 token 间隔。
+    const auto now = metrics_.now();
     // 按 req_id 对齐本轮输入和 Worker 输出，不依赖两边的批次顺序相同。
     const auto& input_batches = input.batches();
     if (output.batches.size() != input_batches.size()) {
@@ -193,24 +209,31 @@ void Scheduler::update_from_output(const ModelInput& input, const ModelOutput& o
         }
 
         // 本轮输入已完成前向：推进计算位置，发布新写满的 KV 块。刚采出的 token 还没有 KV。
+        const bool first_prefill = item.is_prefill() && request->num_generated_tokens() == 0;
         request->mark_tokens_computed(item.num_input_tokens());
         cache_manager_->publish(*request, item.kv_len());
         // EOS 只用于判停，不写入请求，也不回流给调用方。
         const auto token = result.is_eos ? std::nullopt : result.sample_token;
-        if (token) request->append_token(*token);
+        if (token) {
+            request->append_token(*token);
+            metrics_.token(*request, now);
+        }
 
         // 命中 EOS 或达到生成上限时，当轮归还 KV 并出队。
         if (result.is_eos || request->num_generated_tokens() >= request->max_new_token()) {
             request->status_ = RequestStatus::kSuccess;
         }
         results.push_back({req_id, request->status_, token, {}});
+        if (first_prefill) results.back().cached_prompt_tokens = item.kv_len();
         if (request->status_ == RequestStatus::kSuccess) {
             cache_manager_->release(*request);
             request = running_queue_.erase(request);
+            metrics_.completed();
         } else {
             ++request;
         }
     }
+    update_queue_metrics();
 }
 
 } // namespace mtensor

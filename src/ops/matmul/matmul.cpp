@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "mini_infer/ops/matmul.h"
+#include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "core/tensor/check.h"
@@ -39,6 +40,7 @@ Tensor& matmul_out(const Tensor& a, const Tensor& b, Tensor& output) {
 
 
 Tensor matmul(const Tensor& a, const Tensor& b) {
+    profile::Scope trace(profile::Tag::Matmul);
     CheckNotEmpty(a, "matmul: left input must not be empty");
     CheckNotEmpty(b, "matmul: right input must not be empty");
     CheckSameDtype(a, b, "matmul: inputs must have the same dtype");

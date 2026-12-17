@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "mini_infer/nn/modules/embedding.h"
+#include "core/profiler/profiler.h"
 #include "mini_infer/ops/embedding.h"
 #include "mini_infer/nn/modules/weight_init.h"
 
@@ -35,6 +36,7 @@ void Embedding::init() {
 }
 
 Tensor Embedding::forward(const Tensor& indices) {
+    profile::Scope trace(profile::Tag::Embedding);
     return embedding(weight_, indices);
 }
 

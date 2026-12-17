@@ -2,12 +2,14 @@
 #include <stdexcept>
 
 #include "mini_infer/ops/sample.h"
+#include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "ops/common/input_checks.h"
 
 namespace mtensor {
 
 Tensor greedy_sample(const Tensor& logits, const std::vector<std::int32_t>& sample_rows) {
+    profile::Scope trace(profile::Tag::GreedySample);
     CheckFloatMatrix(logits, "greedy_sample expects nonempty FP32 logits [batch, vocab]");
     if (sample_rows.empty() || sample_rows.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         throw std::invalid_argument("greedy_sample requires between 1 and INT_MAX rows");
