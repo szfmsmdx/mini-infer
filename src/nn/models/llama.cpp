@@ -83,6 +83,7 @@ Tensor Llama::forward(const ModelInput& input) {
     for (const auto& batch : input.batches()) positions.push_back(static_cast<int>(batch.kv_len()));
     for (const auto& layer : layers_) x = layer->forward(x, input, positions, config_);
     x = norm_->forward(x);
+    // TODO: 推理只需要每条序列的末行 logits 时，在 LM Head 前选行，避免投影整个 prompt。
     return lm_head_ ? lm_head_->forward(x) : x.matmul(embed_tokens_->weight().transpose(0, 1));
 }
 

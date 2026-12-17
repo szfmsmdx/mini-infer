@@ -18,6 +18,7 @@ struct InferenceConfig : CommonConfig {
     Device device = Device::kCPU;
     std::size_t max_seq_len = std::numeric_limits<std::size_t>::max(); // 不指定时沿用模型的 context_length。
     std::size_t max_new_token = 0;                                     // 默认生成上限，Engine::submit 由调用方显式指定。
+    bool ignore_eos = false;                                           // 为 true 时将 EOS 当作普通 token，仍受生成长度和上下文限制。
     SchedulerConfig scheduler_config;
     CacheConfig cache_config;
 

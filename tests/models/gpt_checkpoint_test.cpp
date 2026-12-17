@@ -280,6 +280,18 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
         Check(step.size() == 1 && step[0].req_id == req_id && step[0].status == RequestStatus::kSuccess &&
                   !step[0].token_id && !eos_engine.has_unfinished_requests(),
               "prefill EOS stops before the first decode");
+
+        inference.ignore_eos = true;
+        Engine fixed_length(inference, model_config);
+        const auto fixed_id = fixed_length.submit({1, 7, 2, 5, 3}, 2).req_id.value();
+        const auto prefill = fixed_length.step();
+        Check(prefill.size() == 1 && prefill[0].req_id == fixed_id && prefill[0].status == RequestStatus::kRunning &&
+                  prefill[0].token_id == eos,
+              "ignore_eos returns the sampled EOS and continues decoding");
+        const auto last_step = fixed_length.step();
+        Check(last_step.size() == 1 && last_step[0].req_id == fixed_id && last_step[0].token_id &&
+                  last_step[0].status == RequestStatus::kSuccess && !fixed_length.has_unfinished_requests(),
+              "ignore_eos still enforces the generation limit");
     }
 }
 

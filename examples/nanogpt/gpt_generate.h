@@ -85,7 +85,7 @@ inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mt
             }
             std::discrete_distribution<std::int32_t> sample(weights.begin(), weights.end());
             const auto token = sample(rng);
-            const bool is_eos = sampling_config.is_eos(token);
+            const bool is_eos = !inference.ignore_eos && sampling_config.is_eos(token);
             scheduler.update_from_output(input, ModelOutput{{{item.req_id().value(), logits, token, is_eos}}}, results);
             if (is_eos) return tokenizer.decode({tokens.begin() + prompt_length, tokens.end()});
             tokens.push_back(token);

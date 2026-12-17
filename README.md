@@ -29,9 +29,10 @@ mini_infer/
 │   ├── io/              # checkpoint 保存与加载
 │   ├── tokenizer/       # 字节分词器、BPE 和 GPT-2 ByteLevel BPE
 │   └── optim/           # SGD、Adam 的参数更新与优化器状态
-├── tests/               # CPU/CUDA 正确性测试与独立 benchmark
-├── examples/            # 在线服务配置、nanoGPT 训练与续写
-├── 3rdparty/            # benchmark 使用的 ggml
+├── benchmarks/          # 离线推理延迟、吞吐与 llama.cpp 对比
+├── tests/               # CPU/CUDA 正确性测试与算子基准
+├── examples/            # 推理配置、nanoGPT 训练与续写
+├── 3rdparty/            # 基准使用的 ggml 和可选的 llama.cpp 工具
 ├── CMakeLists.txt       # C++17 库目标与构建选项
 ├── setup.ipynb          # Colab 构建、测试和 benchmark
 └── README.md
@@ -72,6 +73,22 @@ curl.exe -i http://127.0.0.1:8080/health
 
 `POST /generate` 按原文续写 `prompt`，通过 SSE 发送 `text`，成功时发送 `done`，流内失败时发送 `error`。对话模型需要调用方按模型模板组织输入。
 
+### 离线推理基准
+
+无需启动 HTTP 服务。将 SmolLM2-135M-Instruct 的原始权重和配置放在 `build/models/SmolLM2-135M-Instruct/`。
+主配置 `examples/smollm.yaml` 指定模型、设备和调度预算，`benchmark` 字段指向测试负载 `benchmarks/benchmark.yaml`。
+示例使用 CUDA；仅跑 CPU 时将主配置的 `setting.device` 改为 `cpu`。相对路径以写下该路径的 YAML 所在目录为准。
+
+```sh
+cmake -S . -B build/bench -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DBUILD_INFERENCE_BENCHMARKS=ON
+cmake --build build/bench --config Release --target latency throughput
+./build/bench/benchmarks/latency --config examples/smollm.yaml
+./build/bench/benchmarks/throughput --config examples/smollm.yaml
+```
+
+Visual Studio 构建的程序在 `build/bench/benchmarks/Release/`。先试跑可在负载文件中只保留 `latency: {decode: [8]}` 和 `repeat: 1` 两行，运行 `latency`。
+完整配置测单序列 prefill、decode、e2e，以及固定批量和连续批处理。与 llama.cpp 对比时，另需同源 GGUF 和 `BUILD_LLAMA_BENCHMARKS=ON`。构建命令、指标和精度差异见文末的离线推理基准说明。
+
 ### 训练示例
 
 用 Tiny Shakespeare 从零训练一个小型 GPT。
@@ -108,6 +125,7 @@ Linux 用 `python3` 准备语料，启动命令为 `./build/lib/train_gpt --conf
 ## 参考链接
 
 - [在线推理的配置、数据流和接口](docs/online-inference.md)
+- [离线推理基准与 llama.cpp 对比](benchmarks/README.md)
 - [SmolLM2 在线服务配置](examples/smollm-server.yaml)
 - [nanoGPT 训练与续写](examples/nanogpt/README.md)
 - [构建与测试](tests/README.md)

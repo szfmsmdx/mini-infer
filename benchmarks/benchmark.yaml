@@ -1,0 +1,34 @@
+seed: 42
+warmup: 1
+repeat: 5
+
+output:
+  format: md
+  output_dir: "../build/benchmark"
+
+latency:
+  prefill: [128, 256, 512, 1024]
+  decode: [64, 128, 256]
+  # [prefill tokens, decode steps]
+  e2e:
+    - [128, 64]
+    - [256, 128]
+    - [512, 128]
+    - [1024, 256]
+  context_depth: [0, 512]
+
+throughput:
+  fixed:
+    prefill: [128, 256]
+    decode: [64, 128]
+    batch_size: [1, 2, 4, 8]
+
+  continuous:
+    num_requests: 256
+    ignore_eos: true
+    fixed:
+      input_length: 128
+      output_length: 64
+    random:
+      input_length: [32, 256]
+      output_length: [16, 128]

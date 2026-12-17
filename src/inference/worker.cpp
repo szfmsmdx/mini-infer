@@ -114,7 +114,7 @@ ModelOutput Worker::execute(const ModelInput& input) {
         for (std::size_t i = 0; i < sample_rows.size(); ++i) {
             auto& item = output.batches[sample_rows[i]];
             item.sample_token = ids[i];
-            item.is_eos = sampling_config_.is_eos(ids[i]);
+            item.is_eos = !inference_config_.ignore_eos && sampling_config_.is_eos(ids[i]);
         }
     }
     return output;
