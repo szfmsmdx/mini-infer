@@ -201,7 +201,7 @@ void CheckIncrementalForward(Device device) {
     request.append_token(7);
     Check(request.num_generated_tokens() == 2, "appended tokens count toward the generation budget");
     Check(request.prompt_len() == 2 && request.token_ids() == std::vector<std::int32_t>{2, 4, 5, 7}, "request history");
-    const Tensor tokens = request.next_input_tokens(4, device);
+    const Tensor tokens = request.input_tokens(0, 4, device);
     Request reference(request.token_ids());
     Check(cache.allocate(reference, 4), "allocate full-forward reference page");
     const auto full_addresses = blocks.block_addresses(reference.block_ids(), 0);
@@ -210,7 +210,7 @@ void CheckIncrementalForward(Device device) {
     const auto run_step = [&](std::size_t count, bool is_decode) {
         const auto kv_len = request.num_computed_tokens();
         Check(cache.allocate(request, count), "allocate incremental cache pages");
-        const ModelInput input({{request.next_input_tokens(count, device), kv_len,
+        const ModelInput input({{request.input_tokens(kv_len, count, device), kv_len,
                                  blocks.block_addresses(request.block_ids(), kv_len), is_decode}});
         Check(input.cu_seqlens_q().back() == static_cast<int>(count) &&
                   input.batches().front().is_prefill() == !is_decode,
@@ -218,8 +218,7 @@ void CheckIncrementalForward(Device device) {
         const Tensor logits = model.forward(input);
         CheckNear(logits, full.narrow(0, static_cast<int>(kv_len), static_cast<int>(count)),
                   "incremental logits differ from full forward");
-        request.mark_tokens_computed(count);
-        cache.publish(request, kv_len);
+        cache.commit(request, kv_len, count);
     };
     run_step(2, false);
     run_step(1, true);
@@ -227,9 +226,10 @@ void CheckIncrementalForward(Device device) {
     const auto addresses = blocks.block_addresses(request.block_ids(), request.num_computed_tokens());
     CheckBlockNear(block_manager_config, addresses.front(), full_addresses.front(), 4,
                    "incremental K/V cache differs from full forward");
-    Check(request.next_input_tokens(0).empty(), "zero scheduled tokens");
-    CheckThrows<std::out_of_range>([&] { request.next_input_tokens(1); }, "request read beyond pending tokens");
-    CheckThrows<std::out_of_range>([&] { request.mark_tokens_computed(1); }, "request progress beyond pending tokens");
+    Check(request.input_tokens(4, 0).empty(), "zero scheduled tokens");
+    CheckThrows<std::out_of_range>([&] { request.input_tokens(5, 0); }, "request start beyond the sequence");
+    CheckThrows<std::out_of_range>([&] { request.input_tokens(4, 1); }, "request read beyond pending tokens");
+    CheckThrows<std::out_of_range>([&] { cache.commit(request, 4, 1); }, "request progress beyond pending tokens");
 
     CheckThrows<std::invalid_argument>([&] { model.forward(ModelInput(std::vector<ModelInputItem>{})); },
                                        "empty model input");
@@ -283,6 +283,7 @@ void CheckPagedBatchForward(Device device) {
     std::vector<RequestResult> results;
 
     const std::vector<std::int32_t> prefill{2, 4, 5, 7, 3, 6, 8, 10};
+    const std::vector<std::int32_t> decode{2, 4, 5, 7, 9};
     BlockManager reference_blocks(MakeBlockManagerConfig(config, 2, device));
     const auto reference_pages = reference_blocks.allocate_block(2);
     Check(reference_pages.has_value(), "allocate one-shot reference pages");
@@ -291,9 +292,19 @@ void CheckPagedBatchForward(Device device) {
         const Tensor ids(tokens.data(), {static_cast<int>(tokens.size())}, Dtype::kInt32, device);
         return model.forward(ModelInput({{ids, 0, reference_addresses, false}}));
     };
-    const auto expected_prefill = full_forward(prefill).narrow(0, 4, 4);
-    const auto expected_decode = full_forward({2, 4, 5, 7, 9}).narrow(0, 4, 1);
+    const auto expected_prefill = full_forward(prefill);
+    const auto expected_decode = full_forward(decode).narrow(0, 4, 1);
     for (BlockId page : *reference_pages) reference_blocks.release_block(page);
+
+    // 同轮 prefill：第一条写入公共页，第二条只算自己的第 5 个 token。
+    Scheduler shared(scheduler_config, MakeBlockManagerConfig(config, 3, device));
+    shared.add_request(prefill, 0);
+    shared.add_request(decode, 0);
+    const auto batch = shared.schedule(results);
+    Check(batch.cu_seqlens_q() == std::vector<int>{0, 8, 9}, "compute the shared page only once");
+    const auto shared_logits = model.forward(batch);
+    CheckNear(shared_logits.narrow(0, 0, 8), expected_prefill, "shared prefix writer logits");
+    CheckNear(shared_logits.narrow(0, 8, 1), expected_decode, "shared prefix reader logits");
 
     const auto decode_id = scheduler.add_request({2, 4, 5, 7}, 2).req_id.value();
     const auto prefix = scheduler.schedule(results);
@@ -312,7 +323,7 @@ void CheckPagedBatchForward(Device device) {
     const ModelInput input({item, mixed.batches()[0]});
     Check(input.cu_seqlens_q() == std::vector<int>{0, 4, 5}, "ragged query boundaries");
     const auto logits = model.forward(input);
-    CheckNear(logits.narrow(0, 0, 4), expected_prefill, "paged prefill differs from one-shot forward");
+    CheckNear(logits.narrow(0, 0, 4), expected_prefill.narrow(0, 4, 4), "paged prefill differs from one-shot forward");
     CheckNear(logits.narrow(0, 4, 1), expected_decode, "paged decode differs from one-shot forward");
 }
 
@@ -331,7 +342,8 @@ void CheckPagedBackward(Device device) {
 
     const Tensor prefix_k = matrix(5, 3);
     const Tensor prefix_v = matrix(5, 5);
-    const ModelInput prefix({{Tensor({5}, Dtype::kInt32, device), 0, first_addresses, false}});
+    const Tensor ids({5}, Dtype::kInt32, device);
+    const ModelInput prefix({{ids, 0, first_addresses, false}});
     paged_causal_attention(prefix_k, prefix_k, prefix_v, 2, prefix, 0);
     const ModelInput input({{Tensor({2}, Dtype::kInt32, device), 5, first_addresses, true},
                             {Tensor({3}, Dtype::kInt32, device), 0, second_addresses, false}});
@@ -351,8 +363,25 @@ void CheckPagedBackward(Device device) {
         paged_causal_attention(q, k, Tensor(v.shape(), Dtype::kInt32, device), 2, input, 0);
     },
                                        "V must match the attention dtype");
+
+    // Q/K/V 各有 5 行，只改变同一物理页的读写顺序和写入长度。
+    const auto four = ids.narrow(0, 0, 4);
+    const auto one = ids.narrow(0, 4, 1);
+    const ModelInputItem writer(four, 0, {first_addresses[0]}, false);
+    const ModelInputItem reader(one, 4, first_addresses, false);
+    const ModelInputItem partial(one, 0, {first_addresses[0]}, false);
+    const ModelInputItem long_reader(four, 4, first_addresses, false);
+    CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, ModelInput({reader, writer}), 0); },
+                                       "a reader cannot precede its KV writer");
+    CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, ModelInput({writer, partial}), 0); },
+                                       "a KV page cannot have two writers");
+    CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, ModelInput({partial, long_reader}), 0); },
+                                       "a partially written page cannot be shared");
+
     Tensor q_ref = q.clone(), k_ref = k.clone(), v_ref = v.clone();
     for (auto* tensor : {&q, &k, &v, &q_ref, &k_ref, &v_ref}) tensor->requires_grad_(true);
+    CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, ModelInput({writer, reader}), 0); },
+                                       "same-batch KV sharing must not record gradients");
     const auto& offsets = input.cu_seqlens_q();
     const Tensor output = paged_causal_attention(packed_rope(q, 2, offsets, {5, 0}),
                                                  packed_rope(k, 2, offsets, {5, 0}), v, 2, input, 0);

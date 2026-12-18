@@ -81,12 +81,11 @@ void CheckBlockPinAndEviction() {
     const auto allocated = blocks.allocate_block(1);
     Check(allocated && allocated->size() == 1, "allocate the block to publish");
     const auto id = allocated->front();
-    const std::vector<std::int32_t> tokens{11, 12, 13, 14};
-    blocks.publish_block(id, std::nullopt, tokens);
+    const BlockHash hash = 123;
+    blocks.publish_block(id, hash);
     blocks.release_block(id);
 
-    std::int64_t prefix_hash = -1;
-    Check(blocks.match_block(prefix_hash, tokens) == id && prefix_hash != -1 && blocks.num_free_blocks() == 1,
+    Check(blocks.match_block(hash) == id && blocks.num_free_blocks() == 1,
           "an idle cached block can be found without taking a reference");
 
     blocks.pin_block({id});
@@ -99,9 +98,26 @@ void CheckBlockPinAndEviction() {
 
     const auto reused = blocks.allocate_block(1);
     Check(reused == allocated, "reallocate the cached block");
-    prefix_hash = -1;
-    Check(!blocks.match_block(prefix_hash, tokens) && prefix_hash == -1, "reallocation removes the old prefix index");
+    Check(!blocks.match_block(hash), "reallocation removes the old prefix index");
     blocks.release_block(reused->front());
+}
+
+void CheckDuplicateBlockEviction() {
+    BlockManager blocks(MakeBlockManagerConfig(2));
+    const auto ids = blocks.allocate_block(2).value();
+    // 两个独立的尾块可能在 decode 后写满为同一前缀。
+    const BlockHash hash = 123;
+    blocks.publish_block(ids[0], hash);
+    blocks.publish_block(ids[1], hash);
+    const auto first = blocks.match_block(hash).value();
+    const auto other = first == ids[0] ? ids[1] : ids[0];
+    blocks.release_block(first);
+    Check(blocks.match_block(hash) == other, "prefer the pinned copy over a free block");
+    Check(blocks.allocate_block(1).value().front() == first && blocks.match_block(hash) == other,
+          "reusing the first block must keep the other copy reachable");
+    blocks.release_block(other);
+    Check(blocks.allocate_block(1).value().front() == other && !blocks.match_block(hash),
+          "reusing the last copy must remove the prefix");
 }
 
 void CheckRequestAllocation() {
@@ -113,11 +129,11 @@ void CheckRequestAllocation() {
     Check(cache.allocate(a, 3) && a.num_blocks() == 1, "three tokens use one block");
     Check(cache.allocate(a, 3) && blocks.num_free_blocks() == 1, "repeating an allocation does not take another block");
     Check(a.num_computed_tokens() == 0, "allocation does not advance compute progress");
-    a.mark_tokens_computed(3);
+    cache.commit(a, 0, 3);
     Check(cache.allocate(b, 1) && blocks.num_free_blocks() == 0, "second request fills the pool");
 
     Check(cache.allocate(a, 1) && a.num_blocks() == 1, "a full pool still allows writing to the tail block");
-    a.mark_tokens_computed(1);
+    cache.commit(a, 3, 1);
     Check(!cache.allocate(a, 1) && a.num_blocks() == 1 && a.num_computed_tokens() == 4 &&
               blocks.num_free_blocks() == 0,
           "failed growth must preserve request and pool state");
@@ -139,29 +155,26 @@ void CheckRequestPrefixReuse() {
 
     // 只模拟前向结束后的进度，不依赖 GPT 或 Attention。
     Check(cache.allocate(a, 7) && a.num_blocks() == 2, "allocate two blocks for the first chunk");
-    a.mark_tokens_computed(7);
-    cache.publish(a, 0);
-    const auto first_hit = cache.get_computed_blocks(b);
+    cache.commit(a, 0, 7);
+    const auto first_hit = cache.match_prefix(b, {});
     Check(first_hit.size() == 1, "a partially computed tail block must not be published");
 
     Check(cache.allocate(a, 2), "allocate the next chunk");
-    a.mark_tokens_computed(2);
-    cache.publish(a, 7);
+    cache.commit(a, 7, 2);
     cache.release(a);
-    const auto prefix_hits = cache.get_computed_blocks(b);
+    const auto prefix_hits = cache.match_prefix(b, {});
     Check(prefix_hits.size() == 2 && prefix_hits.front() == first_hit.front() && blocks.num_free_blocks() == 3 &&
               b.num_blocks() == 0 && b.num_computed_tokens() == 0,
           "query finds the released prefix in order without taking ownership");
 
-    const Request exact_prefix({11, 12, 13, 14, 21, 22, 23, 24});
-    Check(cache.get_computed_blocks(exact_prefix) == first_hit, "prefix lookup leaves the final prompt token to compute");
+    Request exact_prefix({11, 12, 13, 14, 21, 22, 23, 24});
+    Check(cache.match_prefix(exact_prefix, {}) == first_hit, "prefix lookup leaves the final prompt token to compute");
 
-    cache.pin(b, prefix_hits);
-    Check(b.num_blocks() == 2 && b.num_computed_tokens() == 8 && blocks.num_free_blocks(prefix_hits) == 0 &&
-              blocks.num_free_blocks() == 1,
-          "pin attaches the two cached blocks and counts eight computed tokens");
-    Check(cache.allocate(b, 1) && b.num_blocks() == 3 && b.num_computed_tokens() == 8 && blocks.num_free_blocks() == 0,
-          "allocate adds one new block without counting the ninth token as computed");
+    BatchPrefixes batch;
+    Check(cache.try_prepare_prefill(b, prefix_hits, batch) && b.num_blocks() == 3 && blocks.num_free_blocks() == 0,
+          "prefill pins the two cached blocks and allocates one new block");
+    cache.commit(b, 8, 1);
+    Check(b.num_computed_tokens() == 9, "commit counts both the cached prefix and the ninth token");
     cache.release(b);
     Check(b.num_blocks() == 0 && blocks.num_free_blocks() == 3, "release returns cached and newly allocated blocks");
 }
@@ -172,23 +185,23 @@ void CheckPrefillCapacity() {
     Request prefix({11, 12, 13, 14});
     Check(cache.allocate(prefix, 4), "allocate the cached prefix");
     const auto prefix_block = prefix.block_ids().front();
-    prefix.mark_tokens_computed(4);
-    cache.publish(prefix, 0);
+    cache.commit(prefix, 0, 4);
     cache.release(prefix);
 
     Request occupied({21});
     Check(cache.allocate(occupied, 1) && occupied.block_ids().front() != prefix_block, "occupy an unrelated block");
     Request request({11, 12, 13, 14, 15, 16, 17, 18, 19});
-    const auto prefix_hits = cache.get_computed_blocks(request);
-    Check(!cache.try_prepare_prefill(request, prefix_hits), "pinning a free prefix also consumes a free slot");
-    Check(request.num_blocks() == 0 && request.num_computed_tokens() == 0 && blocks.num_free_blocks() == 2,
+    BatchPrefixes batch;
+    const auto prefix_hits = cache.match_prefix(request, batch);
+    Check(!cache.try_prepare_prefill(request, prefix_hits, batch), "pinning a free prefix also consumes a free slot");
+    Check(request.num_blocks() == 0 && request.num_computed_tokens() == 0 && blocks.num_free_blocks() == 2 && batch.empty(),
           "insufficient prefill capacity leaves request and pool unchanged");
 
     cache.release(occupied);
-    Check(cache.try_prepare_prefill(request, prefix_hits), "prefill fits once all three blocks are available");
+    Check(cache.try_prepare_prefill(request, prefix_hits, batch), "prefill fits once all three blocks are available");
     Check(request.num_blocks() == 3 && request.block_ids().front() == prefix_block &&
-              request.num_computed_tokens() == 4 && blocks.num_free_blocks() == 0,
-          "prefill keeps the cached prefix and only counts its tokens as computed");
+              request.num_computed_tokens() == 0 && blocks.num_free_blocks() == 0 && batch.size() == 1,
+          "prefill stages only the new full block without committing tokens");
     cache.release(request);
 }
 
@@ -224,6 +237,87 @@ void CheckPoolReusable(Scheduler& scheduler, std::size_t num_blocks) {
               input.batches().front().block_addresses().size() == num_blocks,
           "the next request must be able to use the entire pool");
     scheduler.update_from_output(input, ModelOutput{{{id, {}, std::nullopt}}}, results);
+}
+
+void CheckBatchPrefixSharing() {
+    Scheduler scheduler(SchedulerConfig{2, 10}, MakeBlockManagerConfig(4));
+    std::vector<RequestResult> results;
+    const auto a = scheduler.add_request({1, 2, 3, 4, 5, 6, 7, 8, 9}, 1).req_id.value();
+    const auto b = scheduler.add_request({1, 2, 3, 4, 5, 6, 7, 8, 10}, 2).req_id.value();
+
+    // A 写两个满块，B 只算第九个 token。两条请求恰好占用 4 块、10 个 token。
+    const auto input = scheduler.schedule(results);
+    Check(input.cu_seqlens_q() == std::vector<int>{0, 9, 10}, "charge the shared prefix only once");
+    const auto& writer = input.batches()[0];
+    const auto& reader = input.batches()[1];
+    const auto& x = writer.block_addresses();
+    const auto& y = reader.block_addresses();
+    Check(writer.kv_len() == 0 && reader.kv_len() == 8 && x.size() == 3 && y.size() == 3 &&
+              x[0] == y[0] && x[1] == y[1] && x[2] != y[2] &&
+              *static_cast<const std::int32_t*>(reader.input_ids().data_ptr()) == 10,
+          "share full pages but keep both tails private");
+    scheduler.update_from_output(input, ModelOutput{{{b, {}, 11}, {a, {}, 12}}}, results);
+
+    // A 已结束，C 仍能复用 B 持有的前缀。B 继续从第十个位置 decode。
+    const auto c = scheduler.add_request({1, 2, 3, 4, 5, 6, 7, 8, 13}, 0).req_id.value();
+    const auto next = scheduler.schedule(results);
+    Check(next.batches().size() == 2 && next.batches()[0].kv_len() == 9 && next.batches()[1].kv_len() == 8,
+          "the shared prefix survives completion of its writer");
+    scheduler.update_from_output(next, ModelOutput{{{b, {}, 14}, {c, {}, std::nullopt}}}, results);
+
+    // 在 10 个 token 的预算内，用两条互不共享的请求占满归还的 4 块。
+    scheduler.add_request({21, 22, 23, 24, 25}, 0);
+    scheduler.add_request({31, 32, 33, 34, 35}, 0);
+    Check(scheduler.schedule(results).cu_seqlens_q() == std::vector<int>{0, 5, 10},
+          "finishing all readers must return all four blocks");
+}
+
+void CheckBatchPrefixPriority() {
+    Scheduler scheduler(SchedulerConfig{2}, MakeBlockManagerConfig(3));
+    std::vector<RequestResult> results;
+    const auto warmup = scheduler.add_request({1, 2, 3, 4, 5, 6, 7, 8}, 0).req_id.value();
+    scheduler.update_from_output(scheduler.schedule(results), ModelOutput{{{warmup, {}, std::nullopt}}}, results);
+
+    // A 重算第二块以取 logits。B 必须使用 A 的第二块，才能把旧副本留给尾块。
+    const auto a = scheduler.add_request({1, 2, 3, 4, 5, 6, 7, 8}, 0).req_id.value();
+    const auto b = scheduler.add_request({1, 2, 3, 4, 5, 6, 7, 8, 9}, 0).req_id.value();
+    const auto input = scheduler.schedule(results);
+    Check(input.cu_seqlens_q() == std::vector<int>{0, 4, 5} &&
+              input.batches()[0].block_addresses()[1] == input.batches()[1].block_addresses()[1],
+          "prefer a block in the batch over an idle copy of the same prefix");
+    scheduler.update_from_output(input, ModelOutput{{{a, {}, std::nullopt}, {b, {}, std::nullopt}}}, results);
+    CheckPoolReusable(scheduler, 3);
+}
+
+void CheckUncommittedPrefix() {
+    CacheManager cache(MakeBlockManagerConfig(4));
+    Request a({1, 2, 3, 4, 5, 6, 7, 8});
+    Request b({1, 2, 3, 4, 5, 6, 7, 8, 9});
+    Request c({1, 2, 3, 4, 5, 6, 7, 8});
+    BatchPrefixes batch;
+    Check(cache.try_prepare_prefill(a, {}, batch), "stage two complete blocks");
+    const auto hits = cache.match_prefix(b, batch);
+    Check(hits == a.block_ids() && cache.match_prefix(c, batch).size() == 1,
+          "an exact multiple of the block size must still compute the last token");
+    Check(cache.try_prepare_prefill(b, hits, batch) && b.num_computed_tokens() == 0,
+          "sharing a pending prefix must not commit it");
+    Request d({11, 12, 13, 14});
+    Request different_root({11, 12, 13, 14, 5, 6, 7, 8, 9});
+    Check(cache.try_prepare_prefill(d, {}, batch) && cache.match_prefix(different_root, batch) == d.block_ids(),
+          "the same second block after a different first block must not match");
+    Check(cache.match_prefix(c, {}).empty(), "other batches must not see pending blocks");
+    bool rejected = false;
+    try {
+        cache.commit(b, 8, 1);
+    } catch (const std::logic_error&) {
+        rejected = true;
+    }
+    Check(rejected && b.num_computed_tokens() == 0, "the reader cannot commit before its writer");
+    cache.release(a);
+    cache.release(b);
+    cache.release(d);
+    Check(cache.match_prefix(c, {}).empty() && cache.block_manager().num_free_blocks() == 4,
+          "abandoning the batch must not expose unwritten KV or leak blocks");
 }
 
 void CheckSchedulerTokenBudget() {
@@ -545,10 +639,14 @@ int main() {
         CheckBlockBudget();
         CheckBlockAllocation();
         CheckBlockPinAndEviction();
+        CheckDuplicateBlockEviction();
         CheckRequestAllocation();
         CheckRequestPrefixReuse();
         CheckPrefillCapacity();
         CheckSchedulerPrefill();
+        CheckBatchPrefixSharing();
+        CheckBatchPrefixPriority();
+        CheckUncommittedPrefix();
         CheckSchedulerTokenBudget();
         CheckOversizedPrefill();
         CheckSchedulerUpdateFromOutput();

@@ -267,6 +267,29 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     const auto reused = engine.step();
     Check(reused.size() == 1 && reused.front().req_id == next, "Llama KV pages not reusable after cancel");
 
+    if (!tied) {
+        // 两条 9-token 请求只有共享前两个满块，才能在 12-token 预算内同轮完成 prefill（9 + 1）。
+        inference.scheduler_config = {2, 12};
+        inference.cache_config.kv_cache_ratio = 8.0 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
+        Engine batch(inference, model_config);
+        Engine single_a(inference, model_config);
+        Engine single_b(inference, model_config);
+        const std::vector<std::int32_t> a{1, 2, 3, 4, 5, 6, 7, 8, 9};
+        const std::vector<std::int32_t> b{1, 2, 3, 4, 5, 6, 7, 8, 10};
+        const auto a_id = batch.submit(a, 2).req_id.value();
+        const auto b_id = batch.submit(b, 2).req_id.value();
+        single_a.submit(a, 2);
+        single_b.submit(b, 2);
+        for (int i = 0; i < 2; ++i) {
+            const auto step = batch.step();
+            const auto expected_a = single_a.step().at(0).token_id.value();
+            const auto expected_b = single_b.step().at(0).token_id.value();
+            Check(step.size() == 2 && step[0].req_id == a_id && step[0].token_id == expected_a &&
+                      step[1].req_id == b_id && step[1].token_id == expected_b,
+                  "Llama shared prefill and decode must match independent runs");
+        }
+    }
+
     if (tied && dtype == Dtype::kFloat32) {
         // 用上面实际采出的 ID 作第二个 EOS，验证模型采样到 Engine 回流的完整路径。
         const auto eos = first.front().token_id.value();

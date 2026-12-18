@@ -24,10 +24,8 @@ public:
     std::size_t num_blocks() const noexcept { return block_ids_.size(); }
     const std::vector<BlockId>& block_ids() const noexcept { return block_ids_; }
 
-    // 将本轮 token 复制到指定设备上的一维 Int32 Tensor；count 为 0 时返回空 Tensor。
-    Tensor next_input_tokens(std::size_t count, Device device = Device::kCPU) const;
-    // sample 结束后标记
-    void mark_tokens_computed(std::size_t count);
+    // 本轮起点可跳过同批共享前缀，但前向成功前不推进计算进度。
+    Tensor input_tokens(std::size_t start, std::size_t count, Device device = Device::kCPU) const;
     void reset_computed_tokens() noexcept { num_computed_tokens_ = 0; }
     void append_token(std::int32_t token_id);
 
@@ -41,6 +39,7 @@ private:
     std::size_t max_new_token_;
     std::vector<std::int32_t> token_ids_;
     std::vector<BlockId> block_ids_; // 按 token 顺序记录请求实际持有的 KV 块号。
+    std::vector<BlockHash> block_hashes_; // token 只追加，抢占后仍可复用满块哈希链。
     std::size_t prompt_len_;
     std::size_t num_computed_tokens_ = 0;
 #ifdef ENABLE_METRICS
