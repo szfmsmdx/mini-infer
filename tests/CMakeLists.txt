@@ -66,7 +66,8 @@ add_executable(matmul_cpu_test ops/matmul_test.cpp)
 target_link_libraries(matmul_cpu_test PRIVATE mini_infer)
 add_test(NAME matmul_cpu_test COMMAND matmul_cpu_test)
 
-add_executable(benchmark_workload_test benchmarks/workload_test.cpp)
+add_executable(benchmark_workload_test ops/workload_test.cpp)
+target_include_directories(benchmark_workload_test PRIVATE ${PROJECT_SOURCE_DIR}/benchmarks/ops)
 target_link_libraries(benchmark_workload_test PRIVATE mini_infer)
 add_test(NAME benchmark_workload_test COMMAND benchmark_workload_test)
 
@@ -153,6 +154,7 @@ if(NOT Python3_EXECUTABLE)
 endif()
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
+    add_test(NAME profile_launcher_test COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/profile/test_run.py")
     add_executable(reduction_precision precision/reduction_precision.cpp)
     target_link_libraries(reduction_precision PRIVATE mini_infer nlohmann_json::nlohmann_json)
     add_test(NAME reduction_precision_cpu_test

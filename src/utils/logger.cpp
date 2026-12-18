@@ -21,7 +21,14 @@ namespace {
 // 测试或调用方替换了 clog 的缓冲区时，仍通过该缓冲区写入原始 UTF-8。
 const auto* const original_log_buffer = std::clog.rdbuf();
 
-std::string FormatConsoleLine(std::string_view level, const std::string& elapsed, const std::string& message, bool color) {
+std::ofstream OpenLogFile(const std::filesystem::path& path) {
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    std::ofstream file(path, std::ios::app);
+    if (!file) throw std::runtime_error("Cannot open log file: " + path.u8string());
+    return file;
+}
+
+std::string FormatServerLine(std::string_view level, const std::string& elapsed, const std::string& message, bool color) {
     const bool highlight = level == "SUCCESS";
     const auto tag = "[" + std::string(highlight ? "INFO" : level) + "]";
     if (!color) return tag + " " + elapsed + " " + message + "\n";
@@ -45,7 +52,7 @@ void WriteConsoleLine(const char* level, const std::string& elapsed, const std::
         const bool color = GetEnvironmentVariableW(L"NO_COLOR", nullptr, 0) <= 1;
         const bool enabled = (mode & flags) == flags;
         const bool changed = color && !enabled && SetConsoleMode(handle, mode | flags);
-        const auto line = FormatConsoleLine(level, elapsed, message, color && (enabled || changed));
+        const auto line = FormatServerLine(level, elapsed, message, color && (enabled || changed));
         std::wstring wide(line.size(), L'\0');
         const int size = MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()),
                                              wide.data(), static_cast<int>(wide.size()));
@@ -59,7 +66,7 @@ void WriteConsoleLine(const char* level, const std::string& elapsed, const std::
     const char* no_color = std::getenv("NO_COLOR");
     const bool use_color = direct && (!no_color || !*no_color) && isatty(STDERR_FILENO);
 #endif
-    std::clog << FormatConsoleLine(level, elapsed, message, use_color) << std::flush;
+    std::clog << FormatServerLine(level, elapsed, message, use_color) << std::flush;
 }
 
 } // namespace
@@ -71,9 +78,17 @@ Logger::Logger(const std::string& file_path)
     }
 }
 
-void Logger::use_console() {
+void Logger::configure_server(bool console, const std::filesystem::path& file_path) {
     std::lock_guard<std::mutex> lock(mutex_);
-    console_start_ = std::chrono::steady_clock::now();
+    // 先打开文件，路径无效时仍可用原来的终端报告启动错误。
+    file_ = file_path.empty() ? std::ofstream{} : OpenLogFile(file_path);
+    if (!server_start_) server_start_ = std::chrono::steady_clock::now();
+    console_ = console;
+}
+
+bool Logger::has_server_output() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return server_start_ && (console_ || file_.is_open());
 }
 
 void Logger::progress(const std::string& message) {
@@ -96,25 +111,25 @@ void Logger::error(const std::string& message) {
     write("ERROR", message);
 }
 
-void Logger::write(const char* level, const std::string& message, bool console_only) {
+void Logger::write(const char* level, const std::string& message, bool server_only) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (console_start_) {
-        const auto elapsed = std::chrono::steady_clock::now() - *console_start_;
+    if (server_start_) {
+        if (!console_ && !file_.is_open()) return;
+        const auto elapsed = std::chrono::steady_clock::now() - *server_start_;
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
-        WriteConsoleLine(level, "[+" + std::to_string(ms) + " ms]", message);
+        const auto stamp = "[+" + std::to_string(ms) + " ms]";
+        if (console_) WriteConsoleLine(level, stamp, message);
+        if (file_.is_open()) {
+            file_ << FormatServerLine(level, stamp, message, false) << std::flush;
+            if (!file_) {
+                file_.close();
+                std::cerr << "[ERROR] Server log write failed; file logging disabled\n";
+            }
+        }
         return;
     }
-    if (console_only) return;
-    if (!file_.is_open()) {
-        const std::filesystem::path path(file_path_);
-        if (path.has_parent_path()) {
-            std::filesystem::create_directories(path.parent_path());
-        }
-        file_.open(path, std::ios::app);
-        if (!file_) {
-            throw std::runtime_error("Cannot open log file: " + file_path_);
-        }
-    }
+    if (server_only) return;
+    if (!file_.is_open()) file_ = OpenLogFile(file_path_);
     file_ << '[' << level << "] " << message << std::endl;
     if (!file_) {
         throw std::runtime_error("Logger output failed");

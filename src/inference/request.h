@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -42,6 +43,9 @@ private:
     std::vector<BlockId> block_ids_; // 按 token 顺序记录请求实际持有的 KV 块号。
     std::size_t prompt_len_;
     std::size_t num_computed_tokens_ = 0;
+#ifdef ENABLE_METRICS
+    std::chrono::steady_clock::time_point last_token_time_; // 首个 token 生成前保存调度入队时间。
+#endif
 };
 
 } // namespace mtensor

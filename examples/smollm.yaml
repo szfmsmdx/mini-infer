@@ -13,6 +13,7 @@ setting:
       kv_cache_ratio: 0.5
 
 benchmark: "../benchmarks/benchmark.yaml"
+profile: "../profile/profile.yaml"
 
 compare:
   llama_cpp:

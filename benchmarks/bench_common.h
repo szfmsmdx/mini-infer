@@ -16,6 +16,7 @@ namespace mtensor::bench {
 using Json = nlohmann::json;
 
 struct Config {
+    bool profiling = false;
     InferenceConfig inference;
     ModelConfig model;
     int warmup = 1;

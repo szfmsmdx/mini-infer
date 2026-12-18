@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "mini_infer/ops/reduction.h"
+#include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "core/tensor/check.h"
 #include "mini_infer/core/autograd/autograd.h"
@@ -15,6 +16,7 @@
 namespace mtensor {
 
 Tensor sum(const Tensor& input) {
+    profile::Scope trace(profile::Tag::Sum);
     CheckNotEmpty(input, "sum: input must not be empty");
     const bool floating = CheckGradDtype(input.dtype());
     Tensor result(/*shape=*/std::vector<int>{},
@@ -31,6 +33,7 @@ Tensor sum(const Tensor& input) {
 }
 
 Tensor sum(const Tensor& input, int dim, bool keepdim) {
+    profile::Scope trace(profile::Tag::Sum);
     CheckNotEmpty(input, "sum: input must not be empty");
     if (dim < 0) dim += input.dim();
     CheckDim(dim, input.shape().size(), "sum: dim out of range");
@@ -108,10 +111,12 @@ Tensor ReduceMean(const Tensor& input, std::optional<int> dim, bool keepdim) {
 }  // namespace
 
 Tensor mean(const Tensor& input) {
+    profile::Scope trace(profile::Tag::Mean);
     return ReduceMean(input, std::nullopt, false);
 }
 
 Tensor mean(const Tensor& input, int dim, bool keepdim) {
+    profile::Scope trace(profile::Tag::Mean);
     return ReduceMean(input, dim, keepdim);
 }
 
@@ -175,18 +180,22 @@ Tensor ReduceExtrema(const Tensor& input, std::optional<int> dim, bool keepdim, 
 }  // namespace
 
 Tensor max(const Tensor& input) {
+    profile::Scope trace(profile::Tag::Max);
     return ReduceExtrema(input, std::nullopt, false, true);
 }
 
 Tensor max(const Tensor& input, int dim, bool keepdim) {
+    profile::Scope trace(profile::Tag::Max);
     return ReduceExtrema(input, dim, keepdim, true);
 }
 
 Tensor min(const Tensor& input) {
+    profile::Scope trace(profile::Tag::Min);
     return ReduceExtrema(input, std::nullopt, false, false);
 }
 
 Tensor min(const Tensor& input, int dim, bool keepdim) {
+    profile::Scope trace(profile::Tag::Min);
     return ReduceExtrema(input, dim, keepdim, false);
 }
 

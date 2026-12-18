@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "mini_infer/ops/attention.h"
+#include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "core/runtime/memory.h"
 #include "inference/block_manager.h"
@@ -141,6 +142,7 @@ void CheckCache(const Tensor& q, const AttentionCache& cache, int num_tokens, in
 
 Tensor causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                         AttentionCache& cache) {
+    profile::Scope trace(profile::Tag::CausalAttention);
     CheckFloatMatrix(q, "causal_attention Q must be a nonempty floating-point matrix", kAttentionDtypes);
     CheckNotEmpty(k, "causal_attention K must not be empty");
     CheckNotEmpty(v, "causal_attention V must not be empty");
@@ -189,6 +191,7 @@ Tensor causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int h
 
 Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                               const ModelInput& input, int layer) {
+    profile::Scope trace(profile::Tag::PagedCausalAttention);
     CheckFloatMatrix(q, "paged_causal_attention Q must be a nonempty floating-point matrix", kAttentionDtypes);
     CheckFloatMatrix(k, "paged_causal_attention K must be a nonempty floating-point matrix", kAttentionDtypes);
     CheckSameDtype(q, k, "paged_causal_attention K and Q must have the same dtype");

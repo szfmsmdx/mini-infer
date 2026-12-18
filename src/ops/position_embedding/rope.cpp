@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "mini_infer/ops/position_embedding.h"
+#include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "ops/common/attention_shape.h"
@@ -78,6 +79,7 @@ int CheckRoPE(const Tensor& x, int heads, float base) {
 } // namespace
 
 Tensor rope(const Tensor& x, int heads, float base, int pos_offset) {
+    profile::Scope trace(profile::Tag::Rope);
     const int head_width = CheckRoPE(x, heads, base);
     if (pos_offset < 0) {
         throw std::invalid_argument("rope: pos_offset must be nonnegative");
@@ -96,6 +98,7 @@ Tensor rope(const Tensor& x, int heads, float base, int pos_offset) {
 
 Tensor packed_rope(const Tensor& x, int heads, const std::vector<int>& cu_seqlens,
                    const std::vector<int>& position_offsets, float base, bool interleaved) {
+    profile::Scope trace(profile::Tag::PackedRope);
     const int head_width = CheckRoPE(x, heads, base);
     if (cu_seqlens.size() != position_offsets.size() + 1 || cu_seqlens.front() != 0 ||
         cu_seqlens.back() != x.size(0)) {

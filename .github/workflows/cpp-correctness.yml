@@ -87,7 +87,7 @@ jobs:
       - run: pipx install gcovr==8.3
       - name: Build instrumented CPU library, examples and native tests with GCC
         run: |
-          cmake -S . -B build/cov -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON \
+          cmake -S . -B build/cov -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DENABLE_METRICS=ON \
             -DCMAKE_CXX_FLAGS="--coverage -fprofile-update=atomic" -DCMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit=ON \
             -DCMAKE_DISABLE_FIND_PACKAGE_Python3=ON
           cmake --build build/cov --target all train_gpt chat_gpt --parallel "$(nproc)"

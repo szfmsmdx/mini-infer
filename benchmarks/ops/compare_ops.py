@@ -1,6 +1,6 @@
 """Compare two ops_cpu_bench or ops_cuda_bench CSVs: old / new mini-infer median.
 
-    python tests/benchmarks/compare_ops.py old.csv new.csv > speedup.csv
+    python benchmarks/ops/compare_ops.py old.csv new.csv > speedup.csv
 
 A speedup above 1 means the new run was faster. Unsupported rows have no speedup.
 """

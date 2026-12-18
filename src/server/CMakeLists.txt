@@ -10,7 +10,7 @@ FetchContent_Declare(httplib
 )
 FetchContent_MakeAvailable(httplib)
 
-add_library(mini_infer_http STATIC server.cpp)
+add_library(mini_infer_http STATIC server.cpp stats_log.cpp)
 target_include_directories(mini_infer_http PUBLIC ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(mini_infer_http PUBLIC mini_infer httplib::httplib)
 

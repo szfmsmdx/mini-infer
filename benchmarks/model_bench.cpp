@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "bench_common.h"
+#include "core/profiler/profiler.h"
 #include "inference/block_manager.h"
 #include "inference/worker.h"
 #include "mini_infer/core/runtime/synchronize.h"
@@ -72,6 +73,7 @@ ModelResult Measure(const Config& config, const ModelCase& test, bool fixed, Wor
         else
             Synchronize(device);
 
+        profile::Scope range(round < 0 ? profile::Tag::Warmup : profile::Tag::Measure);
         auto start = Clock::now();
         if (test.prefill) {
             const auto prompt = tokens(test.prefill);

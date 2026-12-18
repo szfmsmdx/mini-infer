@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "mini_infer/ops/activation.h"
+#include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "core/tensor/check.h"
@@ -45,6 +46,7 @@ std::vector<Tensor> SiluNode::backward(const Tensor& output_grad) {
 }  // namespace
 
 Tensor sigmoid(const Tensor& x) {
+    profile::Scope trace(profile::Tag::Sigmoid);
     // sigmoid(x) = 1 / (1 + e^(-x))
     CheckNotEmpty(x, "sigmoid: empty input");
     const bool floating = CheckGradDtype(x.dtype());
@@ -61,6 +63,7 @@ Tensor sigmoid(const Tensor& x) {
 }
 
 Tensor silu(const Tensor& x) {
+    profile::Scope trace(profile::Tag::Silu);
     // silu(x) = x / (1 + e^(-x))
     CheckNotEmpty(x, "silu: empty input");
     const bool floating = CheckGradDtype(x.dtype());

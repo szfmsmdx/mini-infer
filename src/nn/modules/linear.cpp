@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "mini_infer/nn/modules/linear.h"
+#include "core/profiler/profiler.h"
 #include "mini_infer/nn/modules/weight_init.h"
 
 namespace mtensor {
@@ -61,6 +62,7 @@ void Linear::register_parameters() {
 }
 
 Tensor Linear::forward(const Tensor& x) {
+    profile::Scope trace(profile::Tag::Linear);
     Tensor y = x.matmul(weight_.transpose(0, 1));
     if (bias_) return y + *bias_;
     return y;

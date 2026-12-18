@@ -42,6 +42,8 @@ std::string Label(const ModelCase& test) {
 
 void Latency(const Config& config) {
     const auto results = RunModelBench(config, LatencyCases(config.workload), false);
+    if (results.empty()) throw std::runtime_error("No runnable cases for latency");
+    if (config.profiling) return;
     const auto metadata = Metadata(config);
     Json rows = Json::array();
     std::ostringstream table;

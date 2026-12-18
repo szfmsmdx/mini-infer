@@ -11,12 +11,14 @@
 #include "mini_infer/config/inference_config/scheduler_config.h"
 #include "mini_infer/inference/model_input.h"
 #include "mini_infer/inference/model_output.h"
+#include "core/profiler/metrics.h"
 
 namespace mtensor {
 
 class Scheduler {
 public:
-    Scheduler(const SchedulerConfig& scheduler_config, const BlockManagerConfig& block_manager_config);
+    Scheduler(const SchedulerConfig& scheduler_config, const BlockManagerConfig& block_manager_config,
+              profile::Metrics* metrics = nullptr);
 
     // 提交 prompt 时按 KV 总容量限制生成长度，然后创建请求并入队。
     RequestResult add_request(std::vector<std::int32_t> prompt, std::size_t max_new_token);
@@ -34,7 +36,9 @@ public:
 private:
     RequestResult cancel_request(Request& request);
     RequestResult preempt();
+    void publish_metrics() const;
 
+    profile::SchedulerMetrics metrics_;
     SchedulerConfig config_;
     std::optional<CacheManager> cache_manager_;
     std::deque<Request> waiting_queue_; // 等待首次处理或恢复的请求。

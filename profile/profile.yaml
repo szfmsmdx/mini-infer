@@ -1,0 +1,35 @@
+# 从主 YAML 引用本文件。命令行 --mode 和 --tool 可覆盖这两项。
+mode: online                         # online / offline / operator
+tool: nsys                           # nsys / ncu（仅 offline、operator）
+output_dir: "../build/profile/results"
+
+# all = 全部，[] = 关闭，[名称, ...] = 仅指定项；只影响 NVTX 标签。
+instrumentation:
+  system: all
+  model: [layer, attention, mlp, lm_head]
+  operator: []                       # 例如 [matmul, paged_causal_attention]
+  phase: all                         # 例如 [prefill, mixed]
+  layers: all                        # 例如 [0, 12]，从 0 开始
+
+nsys:
+  duration: null                     # 在线：服务就绪后采集的秒数，null 表示 Ctrl+C 结束
+
+ncu:
+  set: basic
+  kernel_name: null                  # 可用 regex:... 筛选 CUDA kernel
+  launch_skip: 0
+  launch_count: null                 # 匹配的 kernel 次数，不是算子次数
+
+offline:
+  target: latency                    # latency / throughput，负载来自主 YAML 的 benchmark
+  mode: continuous                   # 仅 throughput：fixed / continuous
+
+operator:
+  name: matmul
+  dtype: bf16
+  shape: [128, 576, 1536]            # matmul: M, K, N
+  warmup: 5
+  repeat: 2
+
+metrics:
+  enabled: false

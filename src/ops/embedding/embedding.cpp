@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "mini_infer/ops/embedding.h"
+#include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "ops/common/input_checks.h"
@@ -32,6 +33,7 @@ public:
 }  // namespace
 
 Tensor embedding(const Tensor& weight, const Tensor& indices) {
+    profile::Scope trace(profile::Tag::EmbeddingOp);
     CheckFloatMatrix(weight, "embedding weight must be a nonempty floating-point matrix",
                      {Dtype::kFloat32, Dtype::kFloat16, Dtype::kBFloat16});
     const Tensor ids = CheckAndPackIndices(indices, weight, weight.size(0));

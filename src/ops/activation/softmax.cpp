@@ -2,6 +2,7 @@
 #include <vector>
 
 #include "mini_infer/ops/activation.h"
+#include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "core/tensor/check.h"
@@ -28,6 +29,7 @@ public:
 }  // namespace
 
 Tensor softmax(const Tensor& x, int dim) {
+    profile::Scope trace(profile::Tag::Softmax);
     CheckNotEmpty(x, "softmax: input must not be empty");
     if (dim < 0) dim += x.dim();
     CheckDim(dim, x.shape().size(), "softmax: dim out of range");

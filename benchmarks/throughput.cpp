@@ -116,6 +116,8 @@ void Throughput(const Config& config) {
     if (fixed.empty() && continuous.empty()) throw std::invalid_argument("No matching throughput workload");
     const auto batches = RunModelBench(config, fixed, true);
     const auto streams = RunContinuous(config, continuous);
+    if (batches.empty() && streams.empty()) throw std::runtime_error("No runnable cases for throughput");
+    if (config.profiling) return;
     const auto metadata = Metadata(config);
     Json rows = Json::array();
     std::ostringstream table;

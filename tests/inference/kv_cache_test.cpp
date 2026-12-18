@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "inference/block_manager.h"
+#include "core/profiler/metrics.h"
 #include "inference/cache_manager.h"
 #include "inference/request.h"
 #include "inference/scheduler.h"
@@ -454,6 +456,7 @@ void CheckSchedulerPreemptsCurrentTail() {
         const auto input = scheduler.schedule(results);
         Check(input.batches().size() == 2, "both requests fit before the tail needs another block");
         scheduler.update_from_output(input, ModelOutput{{{first_id, {}, 31 + step}, {second_id, {}, 41 + step}}}, results);
+        if (step == 0) Check(results.back().cached_prompt_tokens == 0, "First prefill reports a cache miss");
     }
 
     const auto decode = scheduler.schedule(results);
@@ -468,8 +471,49 @@ void CheckSchedulerPreemptsCurrentTail() {
               *static_cast<const std::int32_t*>(item.input_ids().data_ptr()) == 42,
           "replay reuses a cached block that includes a generated token");
     scheduler.update_from_output(replay, ModelOutput{{{second_id, {}, 43}}}, results);
+    Check(!results.back().cached_prompt_tokens, "Replaying a generated prefix must not change the first hit count");
     CheckPoolReusable(scheduler, 3);
 }
+
+#ifdef ENABLE_SERVER_STATS
+void CheckMetricPublication() {
+    BlockManager blocks(MakeBlockManagerConfig(8));
+    profile::Metrics metrics(true);
+    profile::SchedulerMetrics writer(&metrics);
+    writer.publish(1, 0, blocks);
+
+    // 在两个发布点之间读一次：计数与队列必须还停留在上一轮。
+    writer.prefill(14, 16);
+    const auto before = metrics.snapshot();
+    Check(before.waiting == 1 && before.running == 0 && before.prefill == 0 && before.prefix_hits == 0,
+          "No change should leak before the batch is published");
+    writer.scheduled(writer.now(), 1, {});
+    writer.publish(0, 1, blocks);
+    const auto scheduled = metrics.snapshot();
+    Check(scheduled.running == 1 && scheduled.batch_size == 1 && scheduled.prefill == 14 && scheduled.prefix_hits == 16,
+          "The 30-token prompt and its 16 hits must land in the same window");
+
+    // 模拟回填中途失败，尚未发布的 token 和延迟不能混入最后一次有效快照。
+    writer.generated();
+#ifdef ENABLE_METRICS
+    writer.latency(std::chrono::milliseconds(2), true);
+#endif
+    metrics.stopped(/*failed=*/true, 0);
+    const auto stopped = metrics.snapshot();
+    Check(!stopped.engine_up && stopped.engine_failures == 1 && !stopped.running && !stopped.waiting &&
+              !stopped.batch_size && !stopped.generated && stopped.prefill == 14 && stopped.prefix_hits == 16,
+          "A failed engine must retain committed counters but not live requests or partial output");
+#ifdef ENABLE_METRICS
+    const auto report = metrics.render_prometheus();
+    Check(report.find("mini_infer_engine_up 0\n") != std::string::npos &&
+              report.find("mini_infer_engine_failures_total 1\n") != std::string::npos &&
+              report.find("mini_infer_ttft_seconds_count 0\n") != std::string::npos &&
+              report.find("mini_infer_ttft_seconds_sum 0\n") != std::string::npos &&
+              report.find("mini_infer_kv_blocks_used") == std::string::npos,
+          "Failed engines must not export stale KV usage or incomplete histogram samples");
+#endif
+}
+#endif
 
 void CheckSchedulerLimitsDecodeToPoolCapacity() {
     Scheduler scheduler(SchedulerConfig{1}, MakeBlockManagerConfig(1));
@@ -514,6 +558,9 @@ int main() {
         CheckSchedulerReservesFirstDecodeSlot();
         CheckSchedulerPreemptsAndReplays();
         CheckSchedulerPreemptsCurrentTail();
+#ifdef ENABLE_SERVER_STATS
+        CheckMetricPublication();
+#endif
         CheckSchedulerLimitsDecodeToPoolCapacity();
         CheckSchedulerSubmissionLimit();
     } catch (const std::exception& error) {

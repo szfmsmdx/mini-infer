@@ -5,6 +5,7 @@
 #include <string>
 
 #include "mini_infer/nn/models/gpt.h"
+#include "core/profiler/profiler.h"
 #include "mini_infer/nn/modules/weight_init.h"
 #include "mini_infer/core/tensor/tensor.h"
 
@@ -39,10 +40,13 @@ GPT::GPT(GPTConfig config, Device device, std::mt19937 rng)
 }
 
 Tensor GPT::forward(const ModelInput& model_input) {
+    profile::Scope trace(profile::Tag::Forward);
     const auto device = token_embedding_->weight().device();
     Tensor x = token_embedding_->forward(model_input.pack_ids(device, config_.context_length));
     for (const auto& layer : decoder_layers_) x = layer->forward(x, model_input);
-    return final_norm_->forward(x).matmul(token_embedding_->weight().transpose(0, 1));
+    const auto normalized = final_norm_->forward(x);
+    profile::Scope head(profile::Tag::LMHead);
+    return normalized.matmul(token_embedding_->weight().transpose(0, 1));
 }
 
 }  // namespace mtensor

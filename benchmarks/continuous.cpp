@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "bench_common.h"
+#include "core/profiler/profiler.h"
 #include "mini_infer/core/runtime/synchronize.h"
 #include "mini_infer/inference/engine.h"
 
@@ -117,6 +118,7 @@ std::vector<ContinuousResult> RunContinuous(const Config& config, const std::vec
             for (std::size_t i = 0; i < test.num_requests; ++i) {
                 requests.push_back({make_prompt(input_length(lengths)), output_length(lengths)});
             }
+            profile::Scope range(round < 0 ? profile::Tag::Warmup : profile::Tag::Measure);
             const auto sample = Measure(engine, inference.device, requests, test.ignore_eos);
             if (round >= 0) result.samples.push_back(sample);
         }

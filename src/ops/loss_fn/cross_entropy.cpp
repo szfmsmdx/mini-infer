@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "mini_infer/ops/loss_fn.h"
+#include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "ops/common/input_checks.h"
@@ -35,6 +36,7 @@ public:
 }  // namespace
 
 Tensor cross_entropy(const Tensor& logits, const Tensor& targets) {
+    profile::Scope trace(profile::Tag::CrossEntropy);
     CheckFloatMatrix(logits, "cross_entropy logits must be a nonempty FP32 matrix");
     const Tensor ids = CheckAndPackIndices(targets, logits, logits.size(1));
     if (ids.size(0) != logits.size(0)) {

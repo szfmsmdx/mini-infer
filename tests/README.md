@@ -1,6 +1,6 @@
 # 测试
 
-正确性测试在 `tests/CMakeLists.txt` 注册到 CTest。与 ggml 对比的性能程序由 `tests/benchmarks/CMakeLists.txt` 按需构建。
+正确性测试在 `tests/CMakeLists.txt` 注册到 CTest。与 ggml 对比的性能程序由 `benchmarks/ops/CMakeLists.txt` 按需构建。
 
 | 目录 | 内容 |
 | --- | --- |
@@ -15,9 +15,9 @@
 | `optim/` | SGD、Adam 和训练回归 |
 | `utils/` | 日志 |
 | `precision/` | 算子精度样本、共享判定规则、PyTorch 对照脚本和测试依赖 |
-| `benchmarks/` | 与 ggml 的性能对比 |
+| `../benchmarks/ops/` | 与 ggml 的性能对比 |
 
-三个 benchmark 源文件共用 `tests/benchmarks/bench_common.h` 中的计时、均值、中位数、预热和交替采样函数，各程序通过自己的执行回调确定计时范围。
+三个 benchmark 源文件共用 `benchmarks/ops/bench_common.h` 中的计时、均值、中位数、预热和交替采样函数，各程序通过自己的执行回调确定计时范围。
 
 需要支持 C++17 的编译器和 CMake 3.18+。从仓库根目录运行：
 
@@ -260,7 +260,7 @@ cmake -S . -B build/bench -DBUILD_BENCHMARKS=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build/bench --config Release --target matmul_cpu_bench
 ```
 
-运行 `build/bench/tests/benchmarks/matmul_cpu_bench`。Visual Studio 生成器的可执行文件在该目录下的 `Release/` 中。
+运行 `build/bench/benchmarks/ops/matmul_cpu_bench`。Visual Studio 生成器的可执行文件在该目录下的 `Release/` 中。
 
 ### 依赖版本
 
@@ -319,11 +319,11 @@ CPU 的 mini-infer 使用当前单线程实现，ggml 默认线程配置为 4，
 ```powershell
 cmake -S . -B build/ops-bench -DBUILD_BENCHMARKS=ON -DBUILD_CUDA_BENCHMARKS=ON -DCMAKE_CUDA_ARCHITECTURES=89
 cmake --build build/ops-bench --config Release --target ops_cpu_bench ops_cuda_bench --parallel 4
-build/ops-bench/tests/benchmarks/Release/ops_cpu_bench.exe --samples 20 --warmups 5 | Set-Content -Encoding UTF8 build/ops-bench/ops-cpu.csv
-build/ops-bench/tests/benchmarks/Release/ops_cuda_bench.exe --samples 20 --warmups 5 | Set-Content -Encoding UTF8 build/ops-bench/ops-cuda.csv
+build/ops-bench/benchmarks/ops/Release/ops_cpu_bench.exe --samples 20 --warmups 5 | Set-Content -Encoding UTF8 build/ops-bench/ops-cpu.csv
+build/ops-bench/benchmarks/ops/Release/ops_cuda_bench.exe --samples 20 --warmups 5 | Set-Content -Encoding UTF8 build/ops-bench/ops-cuda.csv
 ```
 
-CPU 单独构建时使用 `-DBUILD_CUDA_BENCHMARKS=OFF` 并仅指定 `ops_cpu_bench` 目标。Linux 单配置构建使用 `-DCMAKE_BUILD_TYPE=Release`，程序位于构建目录的 `tests/benchmarks/`。
+CPU 单独构建时使用 `-DBUILD_CUDA_BENCHMARKS=OFF` 并仅指定 `ops_cpu_bench` 目标。Linux 单配置构建使用 `-DCMAKE_BUILD_TYPE=Release`，程序位于构建目录的 `benchmarks/ops/`。
 
 可用 `--op rmsnorm --rows 32 --cols 4096` 单独运行指定算子和形状。其余算子名称见 CSV 的 `op` 字段，默认 `--op all`、3 次预热、10 次采样。`--cols` 同时指定矩阵乘的 K 和 N。
 

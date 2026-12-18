@@ -11,7 +11,7 @@ examples/smollm.yaml                  模型目录、设备和资源预算
               └── continuous          一次提交所有请求 → Engine 逐轮调度、采样、补位
 ```
 
-单序列与固定批量使用合成 token、独立 KV 页，直接调用 `Worker::execute()`。连续批处理走正常的 `Engine::submit()` 和 `step()`。模型加载、显存试跑、预热、分词和文本解码不计入结果。算子级测试仍在 `tests/benchmarks/`。
+单序列与固定批量使用合成 token、独立 KV 页，直接调用 `Worker::execute()`。连续批处理走正常的 `Engine::submit()` 和 `step()`。模型加载、显存试跑、预热、分词和文本解码不计入结果。算子级基准在 `benchmarks/ops/`。
 
 ## 第一次运行
 
