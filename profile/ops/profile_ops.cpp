@@ -145,10 +145,8 @@ void Run(const Config& config) {
     NoGradGuard no_grad;
     if (config.name == "packed_rope") return PackedRoPE(config);
     if (config.name == "paged_causal_attention") return PagedAttention(config);
-    std::string_view name = config.name;
-    if (name == "rms_norm") name = "rmsnorm";
     for (const auto& op : benchmark::kOperators) {
-        if (name != op.name) continue;
+        if (config.name != op.name) continue;
         const bool matrix = op.op == benchmark::Op::Matmul || op.op == benchmark::Op::Linear;
         const auto& shape = config.shape;
         if (shape.size() != (matrix ? 3u : 2u)) {

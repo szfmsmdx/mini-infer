@@ -2,10 +2,14 @@
 #include <array>
 #include <filesystem>
 #include <iterator>
-#include <nvtx3/nvToolsExt.h>
 #include <string>
 #include <string_view>
 #include <vector>
+#if defined(_WIN32) && !defined(NOMINMAX)
+// NVTX 间接包含 windows.h，避免 min/max 宏覆盖 Tensor 的同名方法。
+#define NOMINMAX
+#endif
+#include <nvtx3/nvToolsExt.h>
 
 #include "core/profiler/profiler.h"
 #include "mini_infer/config/config_parser.h"
@@ -21,7 +25,7 @@ constexpr const char* names[] = {
     "step", "schedule", "execute", "update", "sample", "prefill", "decode", "mixed",
     "forward", "layer", "attention", "mlp", "lm_head", "linear", "rms_norm_layer", "embedding_layer",
     "add", "sub", "mul", "div", "neg", "sqrt", "rsqrt", "exp", "log", "sigmoid", "silu", "softmax",
-    "matmul", "rms_norm", "embedding", "rope", "packed_rope", "causal_attention", "paged_causal_attention",
+    "matmul", "rmsnorm", "embedding", "rope", "packed_rope", "causal_attention", "paged_causal_attention",
     "greedy_sample", "sum", "mean", "min", "max", "cross_entropy", "cast"};
 static_assert(std::size(names) == static_cast<unsigned>(Tag::Count) && std::size(names) < 64);
 

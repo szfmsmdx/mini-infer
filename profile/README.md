@@ -90,7 +90,7 @@ throughput:
 instrumentation:
   system: all
   model: [forward, layer, attention, mlp, lm_head]
-  operator: [matmul, packed_rope, paged_causal_attention, rms_norm, silu, greedy_sample]
+  operator: [matmul, packed_rope, paged_causal_attention, rmsnorm, silu, greedy_sample]
   phase: all
   layers: all
 ```
@@ -130,7 +130,7 @@ instrumentation:
 |---|---|
 | `system` | `kv_probe`、`warmup`、`measure`、`tokenize`、`enqueue`、`wait_requests`、`dispatch`、`wait_response`、`send_response`、`step`、`schedule`、`execute`、`update`、`sample`、`prefill`、`decode`、`mixed` |
 | `model` | `forward`、`layer`、`attention`、`mlp`、`lm_head`、`linear`、`rms_norm_layer`、`embedding_layer` |
-| `operator` | `matmul`、`rms_norm`、`embedding`、`rope`、`packed_rope`、`causal_attention`、`paged_causal_attention`、`greedy_sample`、`add`、`sub`、`mul`、`div`、`neg`、`sqrt`、`rsqrt`、`exp`、`log`、`sigmoid`、`silu`、`softmax`、`sum`、`mean`、`min`、`max`、`cross_entropy`、`cast` |
+| `operator` | `matmul`、`rmsnorm`、`embedding`、`rope`、`packed_rope`、`causal_attention`、`paged_causal_attention`、`greedy_sample`、`add`、`sub`、`mul`、`div`、`neg`、`sqrt`、`rsqrt`、`exp`、`log`、`sigmoid`、`silu`、`softmax`、`sum`、`mean`、`min`、`max`、`cross_entropy`、`cast` |
 | `phase` | `prefill`、`decode`、`mixed`，三种互斥；`[decode]` 不含混合批 |
 | `layers` | 非负层号，如 `[0, 12]` |
 
@@ -154,7 +154,7 @@ operator:
 | `matmul`、`linear` | `[M, K, N]`，Linear 含偏置 |
 | `packed_rope` | `[batch, tokens_per_seq, heads, head_dim]`，head_dim 为偶数 |
 | `paged_causal_attention` | `[batch, tokens_per_seq, kv_len, heads, kv_heads, head_dim]`，历史长度可为 0，使用框架的分页 KV |
-| `add`、`sub`、`mul`、`div`、`neg`、`sqrt`、`rsqrt`、`exp`、`sigmoid`、`silu`、`rms_norm`、`sum_all`、`sum_last`、`mean_all`、`mean_last` | `[rows, cols]`；归约的标签为 `sum` 或 `mean` |
+| `add`、`sub`、`mul`、`div`、`neg`、`sqrt`、`rsqrt`、`exp`、`sigmoid`、`silu`、`rmsnorm`、`sum_all`、`sum_last`、`mean_all`、`mean_last` | `[rows, cols]`；归约的标签为 `sum` 或 `mean` |
 
 ncu 使用 `--nvtx --nvtx-include "mini_infer@measure/"` 选正式执行区间，因此在 ncu 模式下即使关闭 System 标签也会保留 `measure`。默认 `ncu.set: basic`，按需设置 `kernel_name`、`launch_skip`、`launch_count`。后两项按匹配的 **Kernel 启动次数**计数，而不是按逻辑算子计数。例如分页 Attention 会先写 KV，再算 Attention；设为 1 可能只抓到写 KV。
 
