@@ -31,6 +31,8 @@ void EngineLog::poll(const profile::Metrics& metrics, bool flush) {
     const double seconds = std::chrono::duration<double>(now - last_).count();
     if (seconds <= 0) return;
     const auto current = metrics.snapshot();
+    // 前向失败时只保留历史累计值，不能继续用退出前的队列和 KV 占用计算周期日志。
+    if (!current.engine_up && (!flush || current.engine_failures)) return;
     const auto prefill = current.prefill - previous_.prefill;
     const auto generated = current.generated - previous_.generated;
     const auto hits = current.prefix_hits - previous_.prefix_hits;

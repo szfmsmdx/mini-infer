@@ -16,6 +16,7 @@
 #endif
 
 #include "server/server.h"
+#include "core/profiler/metrics.h"
 #include "core/runtime/memory.h"
 #include "mini_infer/config/config_parser.h"
 #include "mini_infer/core/autograd/autograd.h"
@@ -53,7 +54,8 @@ fs::path WriteCheckpoint(const fs::path& directory, Device device) {
     ByteTokenizer("\nabcde\xc2\xa2").save(directory / "tokenizer");
     const auto config_path = directory / "server.yaml";
     const auto ratio = 1048576.0 / static_cast<double>(AvailableDeviceMemoryBytes(device));
-    std::ofstream(config_path) << "server: {port: 0}\n"
+    std::ofstream(directory / "profile.yaml") << "metrics: {enabled: true}\n";
+    std::ofstream(config_path) << "server: {port: 0}\nprofile: profile.yaml\n"
                                << "model_spec:\n  base_model: {model_dir: model, tokenizer_dir: tokenizer}\n"
                                << "setting:\n  device: " << (device == Device::kCUDA ? "cuda" : "cpu") << "\n"
                                << "  generation: {max_new_token: 3}\n"
@@ -71,11 +73,11 @@ std::vector<RequestResult> ReadAll(const std::shared_ptr<Response>& response) {
     }
 }
 
-void CheckAsyncEngine(const fs::path& config_path) {
+void CheckAsyncEngine(const fs::path& config_path, profile::Metrics& metrics) {
     const auto root = ReadYamlConfig(config_path);
     const auto inference_config = LoadInferenceConfig(GetNode(root, "setting"));
     const auto model_config = LoadModelConfig(GetNode(root, "model_spec"), config_path);
-    AsyncEngine engine(inference_config, model_config);
+    AsyncEngine engine(inference_config, model_config, &metrics);
     Check(engine.is_running(), "Engine ready for requests after startup");
     const auto slow = engine.submit({1}, 3);
     const auto other = ReadAll(engine.submit({2}, 1));
@@ -91,6 +93,10 @@ void CheckAsyncEngine(const fs::path& config_path) {
     Check(rejected.size() == 1 && !rejected.front().req_id && rejected.front().status == RequestStatus::kError &&
               !rejected.front().error_message.empty(),
           "Admission failure without a request ID");
+    const auto stats = metrics.snapshot();
+    Check(stats.engine_up && stats.completed == 2 && stats.generated == 4 && stats.rejected == 1 &&
+              !stats.scheduling_failures && !stats.engine_failures,
+          "Admission errors must be distinct from scheduling and engine failures");
 
     const auto cancelled = engine.submit({1}, 4095);
     engine.cancel(cancelled);
@@ -150,17 +156,43 @@ std::string Generate(int port, const std::string& body) {
     return text;
 }
 
+void CheckOnlineMetrics(Server& server, int port) {
+    // 先缓存 16 个 token，再提交共享前缀的 30 个 token。第二条只计算 14 个，生成 3 个。
+    const std::string prefix(16, 'a');
+    const auto warmup = nlohmann::json{{"prompt", prefix}, {"max_new_token", 0}}.dump();
+    Check(Generate(port, warmup).empty(), "Expected prefill only");
+    server.log_stats(true);
+    const auto request = nlohmann::json{{"prompt", prefix + std::string(14, 'b')}}.dump();
+    Check(Generate(port, request) == "bbb", "Prefix reuse must preserve sampled output");
+    server.log_stats(true);
+
+    httplib::Client client("127.0.0.1", port);
+    const auto response = client.Get("/metrics");
+#ifdef ENABLE_METRICS
+    Check(response && response->status == 200, "Metrics endpoint must be available when enabled");
+    // 两次日志刷新都不能清零 Prometheus：实际 Prefill 为 16 + 14，首个输出 token 来自 Prefill。
+    for (const auto* sample : {"engine_up 1", "requests_completed_total 2", "requests_running 0", "requests_waiting 0",
+                               "kv_blocks_used 0", "prefill_tokens_total 30", "prefix_hit_tokens_total 16",
+                               "decode_tokens_total 2", "generated_tokens_total 3", "ttft_seconds_count 1",
+                               "itl_seconds_count 2", "ttft_seconds_bucket{le=\"+Inf\"} 1", "itl_seconds_bucket{le=\"+Inf\"} 2"}) {
+        Check(response->body.find(std::string("\nmini_infer_") + sample + "\n") != std::string::npos, sample);
+    }
+#else
+    Check(response && response->status == 404, "A build without metrics must not register /metrics");
+#endif
+}
+
 int CheckServer(const fs::path& config_path) {
     Server server(config_path);
     const int port = server.bind();
     Check(port > 0, "Cannot bind loopback port");
     auto listener = std::async(std::launch::async, [&] { return server.listen(); });
     try {
+        CheckOnlineMetrics(server, port);
         auto a = std::async(std::launch::async, Generate, port, R"({"prompt":"a"})");
         auto b = std::async(std::launch::async, Generate, port, R"({"prompt":"b","max_new_token":2})");
         Check(a.get() == "aaa" && b.get() == "bb", "Concurrent streams and generation limits");
         Check(Generate(port, R"({"prompt":"c"})").empty(), "EOS must end the stream without text");
-        Check(Generate(port, R"({"prompt":"a","max_new_token":0})").empty(), "Prefill-only request");
         Check(Generate(port, R"({"prompt":"d","max_new_token":2})") == "\xc2\xa2", "UTF-8 across tokens");
         Check(Generate(port, R"({"prompt":"d","max_new_token":1})") == "\xef\xbf\xbd", "Incomplete UTF-8 at end");
         Check(Generate(port, R"({"prompt":"\n","max_new_token":1})") == "\n", "SSE must escape newlines");
@@ -240,9 +272,11 @@ void CheckStartup(const fs::path& config_path, Device device) {
               "Log invalid request reasons");
         Check(output.find("private-query") == std::string::npos && output.find("private-prompt") == std::string::npos,
               "Request contents must stay out of access logs");
-        Check(output.find("tokens=3 | done") != std::string::npos &&
-                  output.find("tokens=0 | Prompt exceeds the context limit") != std::string::npos,
-              "Log stream outcomes separately from the HTTP status");
+        Check(output.find("tokens=0 | Prompt exceeds the context limit") != std::string::npos,
+              "Log the stream error separately from the HTTP status");
+        Check(output.find("prompt=30 cached=16 hit=53.3% tokens=3 | done") != std::string::npos &&
+                  output.find("KV usage: 0.0% | Prefix hit: 53.3%") != std::string::npos,
+              "Request and engine logs must agree on the isolated prefix-hit window");
     } catch (...) {
         std::clog.rdbuf(previous);
         throw;
@@ -270,9 +304,14 @@ int main(int argc, char* argv[]) {
     if (!fs::create_directory(directory)) return 1;
     int result = 0;
     try {
-        logger.use_console();
+        logger.configure_server(true, {});
         const auto config_path = WriteCheckpoint(directory, device);
-        CheckAsyncEngine(config_path);
+        profile::Metrics metrics(true);
+        CheckAsyncEngine(config_path, metrics);
+        const auto stopped = metrics.snapshot();
+        Check(!stopped.engine_up && !stopped.engine_failures && !stopped.running && !stopped.waiting &&
+                  stopped.cancelled == 4,
+              "Normal shutdown must publish all cancellations once and mark the engine down");
         CheckStartup(config_path, device);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -28,19 +28,22 @@ void AddToBatch(std::vector<ModelInputItem>& batches, const Request& request, co
 
 } // namespace
 
-void Scheduler::update_queue_metrics() const {
-    metrics_.queues(waiting_queue_.size(), running_queue_.size(), cache_manager_->block_manager());
+void Scheduler::publish_metrics() const {
+    metrics_.publish(waiting_queue_.size(), running_queue_.size(), cache_manager_->block_manager());
 }
 
-Scheduler::Scheduler(const SchedulerConfig& scheduler_config, const BlockManagerConfig& block_manager_config)
-    : config_(scheduler_config) {
+Scheduler::Scheduler(const SchedulerConfig& scheduler_config, const BlockManagerConfig& block_manager_config,
+                     profile::Metrics* metrics)
+    : metrics_(metrics), config_(scheduler_config) {
     config_.validate();
     cache_manager_.emplace(block_manager_config);
-    update_queue_metrics();
-    const auto& blocks = cache_manager_->block_manager();
-    logger.progress("KV cache | " + std::to_string(blocks.num_blocks()) + " blocks x " +
-                    std::to_string(blocks.block_size()) + " tokens = " +
-                    std::to_string(blocks.num_blocks() * blocks.block_size()) + " tokens");
+    publish_metrics();
+    if (logger.has_server_output()) {
+        const auto& blocks = cache_manager_->block_manager();
+        logger.progress("KV cache | " + std::to_string(blocks.num_blocks()) + " blocks x " +
+                        std::to_string(blocks.block_size()) + " tokens = " +
+                        std::to_string(blocks.num_blocks() * blocks.block_size()) + " tokens");
+    }
 }
 
 RequestResult Scheduler::add_request(std::vector<std::int32_t> prompt, std::size_t max_new_token) {
@@ -51,8 +54,10 @@ RequestResult Scheduler::add_request(std::vector<std::int32_t> prompt, std::size
     // 最后一个生成的 token 直接返回，无需为它写 KV。
     const auto limit = std::min(max_new_token, capacity - prompt.size() + 1);
     auto& request = waiting_queue_.emplace_back(std::move(prompt), limit);
-    metrics_.enqueued(request);
-    update_queue_metrics();
+#ifdef ENABLE_METRICS
+    request.last_token_time_ = metrics_.now();
+#endif
+    publish_metrics();
     return {request.req_id(), request.status_, std::nullopt, {}};
 }
 
@@ -70,7 +75,7 @@ std::optional<RequestResult> Scheduler::cancel(RequestId req_id) {
         if (it == queue->end()) continue;
         auto result = cancel_request(*it);
         queue->erase(it);
-        update_queue_metrics();
+        publish_metrics();
         return result;
     }
     return std::nullopt;
@@ -100,7 +105,7 @@ std::vector<RequestResult> Scheduler::cancel(const std::vector<RequestId>& req_i
         queue->erase(write, queue->end());
         if (results.size() == ids.size()) break;
     }
-    update_queue_metrics();
+    publish_metrics();
     return results;
 }
 
@@ -143,6 +148,7 @@ ModelInput Scheduler::schedule(std::vector<RequestResult>& results) {
             continue;
         }
         AddToBatch(batches, request, block_manager, end_pos, true);
+        metrics_.decode(scheduled_tokens);
         remaining_tokens -= scheduled_tokens;
         ++i;
     }
@@ -169,6 +175,8 @@ ModelInput Scheduler::schedule(std::vector<RequestResult>& results) {
         if (!cache_manager_->try_prepare_prefill(request, prefix_hits)) break;
 
         AddToBatch(batches, request, block_manager, request.token_ids().size(), false);
+        // 只计真正入批的后缀与命中前缀，抢占恢复时也按本轮实际工作量统计。
+        metrics_.prefill(scheduled_tokens, cached_tokens);
         remaining_tokens -= scheduled_tokens;
         request.status_ = RequestStatus::kRunning;
         running_queue_.push_back(std::move(request));
@@ -176,14 +184,16 @@ ModelInput Scheduler::schedule(std::vector<RequestResult>& results) {
     }
 
     ModelInput input(std::move(batches));
-    metrics_.scheduled(start, input.batches(), results);
-    update_queue_metrics();
+    metrics_.scheduled(start, input.batches().size(), results);
+    publish_metrics();
     return input;
 }
 
 void Scheduler::update_from_output(const ModelInput& input, const ModelOutput& output, std::vector<RequestResult>& results) {
+#ifdef ENABLE_METRICS
     // 按整批结果返回的时点计时，避免按 SSE 合并后的文本块估算 token 间隔。
     const auto now = metrics_.now();
+#endif
     // 按 req_id 对齐本轮输入和 Worker 输出，不依赖两边的批次顺序相同。
     const auto& input_batches = input.batches();
     if (output.batches.size() != input_batches.size()) {
@@ -216,7 +226,11 @@ void Scheduler::update_from_output(const ModelInput& input, const ModelOutput& o
         const auto token = result.is_eos ? std::nullopt : result.sample_token;
         if (token) {
             request->append_token(*token);
-            metrics_.token(*request, now);
+            metrics_.generated();
+#ifdef ENABLE_METRICS
+            metrics_.latency(now - request->last_token_time_, request->num_generated_tokens() == 1);
+            request->last_token_time_ = now;
+#endif
         }
 
         // 命中 EOS 或达到生成上限时，当轮归还 KV 并出队。
@@ -233,7 +247,7 @@ void Scheduler::update_from_output(const ModelInput& input, const ModelOutput& o
             ++request;
         }
     }
-    update_queue_metrics();
+    publish_metrics();
 }
 
 } // namespace mtensor

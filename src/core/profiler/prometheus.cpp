@@ -7,7 +7,6 @@
 namespace mtensor::profile {
 
 std::string Metrics::render_prometheus() const {
-    constexpr auto relaxed = std::memory_order_relaxed;
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out.precision(15);
@@ -16,20 +15,24 @@ std::string Metrics::render_prometheus() const {
             << "mini_infer_" << name << ' ' << value << '\n';
     };
     const auto stats = snapshot();
-    sample("requests_completed_total", "counter", completed_.load(relaxed));
-    sample("requests_cancelled_total", "counter", cancelled_.load(relaxed));
-    sample("scheduling_failures_total", "counter", failed_.load(relaxed));
+    sample("engine_up", "gauge", stats.engine_up);
+    sample("engine_failures_total", "counter", stats.engine_failures);
+    sample("requests_completed_total", "counter", stats.completed);
+    sample("requests_cancelled_total", "counter", stats.cancelled);
+    sample("requests_rejected_total", "counter", stats.rejected);
+    sample("scheduling_failures_total", "counter", stats.scheduling_failures);
     sample("requests_waiting", "gauge", stats.waiting);
     sample("requests_running", "gauge", stats.running);
-    sample("batch_size", "gauge", batch_size_.load(relaxed));
-    sample("schedule_steps_total", "counter", steps_.load(relaxed));
-    sample("schedule_seconds_total", "counter", schedule_ns_.load(relaxed) / 1e9);
-    sample("preemptions_total", "counter", preemptions_.load(relaxed));
+    sample("batch_size", "gauge", stats.batch_size);
+    sample("schedule_steps_total", "counter", stats.steps);
+    sample("schedule_seconds_total", "counter", stats.schedule_ns / 1e9);
+    sample("preemptions_total", "counter", stats.preemptions);
     sample("prefill_tokens_total", "counter", stats.prefill);
-    sample("decode_tokens_total", "counter", decode_.load(relaxed));
+    sample("decode_tokens_total", "counter", stats.decode);
     sample("generated_tokens_total", "counter", stats.generated);
     sample("prefix_hit_tokens_total", "counter", stats.prefix_hits);
-    sample("kv_blocks_used", "gauge", stats.kv_used);
+    // 异常退出时 KV 可能只写了一部分，旧快照不能代表当前占用。
+    if (stats.engine_up) sample("kv_blocks_used", "gauge", stats.kv_used);
     sample("kv_blocks_capacity", "gauge", stats.kv_capacity);
     const auto cpu = GetCPUMemoryStats();
     sample("cpu_pool_allocated_bytes", "gauge", cpu.allocated_bytes);
@@ -44,16 +47,16 @@ std::string Metrics::render_prometheus() const {
         out << "# TYPE " << name << " histogram\n";
         std::uint64_t count = 0;
         for (std::size_t i = 0; i < h.limits.size(); ++i) {
-            count += h.buckets[i].load(relaxed);
+            count += h.buckets[i];
             out << name << "_bucket{le=\"" << h.limits[i] << "\"} " << count << '\n';
         }
-        count += h.buckets.back().load(relaxed);
+        count += h.buckets.back();
         out << name << "_bucket{le=\"+Inf\"} " << count << '\n'
-            << name << "_sum " << h.sum_ns.load(relaxed) / 1e9 << '\n'
+            << name << "_sum " << h.sum_ns / 1e9 << '\n'
             << name << "_count " << count << '\n';
     };
-    histogram("mini_infer_ttft_seconds", ttft_);
-    histogram("mini_infer_itl_seconds", itl_);
+    histogram("mini_infer_ttft_seconds", stats.ttft);
+    histogram("mini_infer_itl_seconds", stats.itl);
     return out.str();
 }
 

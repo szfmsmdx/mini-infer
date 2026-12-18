@@ -11,16 +11,19 @@ import signal
 import subprocess
 import sys
 import threading
+from time import monotonic
 from urllib.parse import urlsplit
-
-try:
-    import yaml
-except ImportError:
-    sys.exit("run.py requires PyYAML: python -m pip install pyyaml")
 
 
 def read_yaml(path):
-    data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    try:
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError("run.py requires PyYAML: python -m pip install pyyaml") from exc
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"{path}: expected a YAML mapping")
     return data
@@ -83,9 +86,14 @@ def check_health(url):
         conn.close()
 
 
+def nsys_kill_option():
+    # Both profile and shutdown take a boolean on Windows, a signal on Linux.
+    return "--kill=true" if sys.platform == "win32" else "--kill=sigterm"
+
+
 def stop_session(process, session):
     # Stop flushes the report. Some versions keep the server alive until shutdown.
-    for action, timeout in ((["stop"], 1), (["shutdown", "--kill=sigterm"], 30)):
+    for action, timeout in ((["stop"], 1), (["shutdown", nsys_kill_option()], 30)):
         if process.poll() is not None:
             return
         subprocess.run(["nsys", *action, f"--session={session}"], check=False)
@@ -98,31 +106,50 @@ def stop_session(process, session):
     raise RuntimeError(f"nsys failed to close session {session}")
 
 
+def interruptible_wait(wait, timeout):
+    if sys.platform != "win32":
+        return wait(timeout=timeout)
+    # Windows can defer Python's Ctrl+C handler until a blocking wait returns.
+    interval = 0.25
+    deadline = math.inf if timeout is None else monotonic() + timeout
+    while True:
+        remaining = max(0, deadline - monotonic())
+        try:
+            return wait(timeout=min(interval, remaining))
+        except (StartupTimeout, subprocess.TimeoutExpired):
+            if remaining <= interval:
+                raise
+
+
 def online(command, env, duration, session):
     if duration is not None and (type(duration) not in (float, int) or not math.isfinite(duration) or duration <= 0):
         raise ValueError("nsys.duration must be null or a positive number of seconds")
     # Ctrl+C belongs to the launcher. Stop only this capture and let nsys finish its report.
-    with subprocess.Popen(command, env=env, start_new_session=True, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+    if sys.platform == "win32":
+        isolation = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    else:
+        isolation = {"start_new_session": True}
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace", **isolation) as process:
         address = Future()
         output = threading.Thread(target=relay, args=(process.stdout, address))
         output.start()
         try:
             try:
-                url = address.result(timeout=300)
+                url = interruptible_wait(address.result, 300)
             except StartupTimeout as exc:
                 raise RuntimeError("server did not report readiness within 300 seconds") from exc
             check_health(url)
             end = "Ctrl+C to stop" if duration is None else f"stopping in {duration} s"
             print(f"Ready for requests; {end}.", flush=True)
-            status = process.wait(timeout=duration)
+            status = interruptible_wait(process.wait, duration)
             raise RuntimeError(f"server exited during capture (exit {status})")
         except (KeyboardInterrupt, subprocess.TimeoutExpired):
             print("Stopping capture ...", flush=True)
         finally:
             stop_session(process, session)
             output.join()
-        if process.wait() != 0:
+        if process.returncode != 0:
             raise RuntimeError(f"nsys profile exited with status {process.returncode}")
 
 
@@ -133,7 +160,7 @@ def run(args):
     mode = args.mode or options["mode"]
     tool = args.tool or options["tool"]
     target = workload(mode, args.build_dir.resolve(), config, profile, options)
-    if os.name == "nt":
+    if sys.platform == "win32":
         exe = target[0].with_suffix(".exe")
         # Ninja writes directly to the target directory. Visual Studio adds the configuration.
         configs = ("", "Release", "RelWithDebInfo", "MinSizeRel", "Debug")
@@ -150,7 +177,7 @@ def run(args):
         command = ["nsys", "profile", "--sample=none", f"--trace={trace}"]
         if mode == "online":
             session = f"mini-{os.getpid()}-{stamp}"
-            command.extend([f"--session-new={session}", "--show-output=true", "--kill=sigterm"])
+            command.extend([f"--session-new={session}", "--show-output=true", nsys_kill_option()])
     elif tool == "ncu" and mode != "online":
         command = ["ncu", *ncu_options(options.get("ncu", {}))]
     else:
@@ -179,5 +206,5 @@ if __name__ == "__main__":
         run(parser.parse_args())
     except KeyError as exc:
         parser.error(f"missing configuration field: {exc}")
-    except (OSError, TypeError, ValueError, RuntimeError, HTTPException, yaml.YAMLError, subprocess.SubprocessError) as exc:
+    except (OSError, TypeError, ValueError, RuntimeError, HTTPException, subprocess.SubprocessError) as exc:
         parser.error(str(exc))

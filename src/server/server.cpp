@@ -100,29 +100,34 @@ Server::Server(const std::filesystem::path& config_path) {
     }
     if (host_.empty() || port_ < 0 || port_ > 65535) throw std::invalid_argument("Invalid server host or port");
     logger.configure_server(console, log_file);
-    logger.progress(kLogo);
-    logger.progress("Server | Reading configuration from " + config_path.u8string());
+    log_enabled_ = logger.has_server_output();
+    if (log_enabled_) {
+        logger.progress(kLogo);
+        logger.progress("Server | Reading configuration from " + config_path.u8string());
+    }
 
     const auto inference_config = LoadInferenceConfig(GetNode(root, "setting"));
     const auto model_spec = GetNode(root, "model_spec");
     const auto model_config = LoadModelConfig(model_spec, config_path);
     const auto common_model_config = GetCommonModelConfig(model_config);
-    std::ostringstream message;
-    message << "Model | " << common_model_config.model_type
-            << "  device=" << (inference_config.device == Device::kCUDA ? "cuda" : "cpu")
-            << "  dtype=" << dtype_name(common_model_config.dtype)
-            << "  layers=" << common_model_config.layers << "  vocab_size=" << common_model_config.vocab_size;
-    logger.progress(message.str());
+    if (log_enabled_) {
+        std::ostringstream message;
+        message << "Model | " << common_model_config.model_type
+                << "  device=" << (inference_config.device == Device::kCUDA ? "cuda" : "cpu")
+                << "  dtype=" << dtype_name(common_model_config.dtype)
+                << "  layers=" << common_model_config.layers << "  vocab_size=" << common_model_config.vocab_size;
+        logger.progress(message.str());
+    }
     const auto base = GetNode(model_spec, "base_model");
     const auto tokenizer_dir = base["tokenizer_dir"] ? ReadPath(base, "tokenizer_dir", config_path)
                                                      : common_model_config.model_dir;
-    logger.progress("Tokenizer | Loading from " + tokenizer_dir.u8string());
+    if (log_enabled_) logger.progress("Tokenizer | Loading from " + tokenizer_dir.u8string());
     tokenizer_ = LoadTokenizer(tokenizer_dir);
     if (tokenizer_->vocab_size() != common_model_config.vocab_size) {
         throw std::invalid_argument("Tokenizer vocabulary differs from model config");
     }
     max_new_token_ = inference_config.max_new_token;
-    const bool periodic_log = interval_s > 0 && (console || !log_file.empty());
+    const bool periodic_log = interval_s > 0 && log_enabled_;
     bool prometheus = false;
 #ifdef ENABLE_METRICS
     if (root["profile"]) {
@@ -137,23 +142,27 @@ Server::Server(const std::filesystem::path& config_path) {
     }
 #endif
     if (periodic_log || prometheus) metrics_ = std::make_unique<profile::Metrics>(prometheus);
-    {
-        profile::MetricsBinding binding(metrics_.get());
-        engine_ = std::make_unique<AsyncEngine>(inference_config, model_config);
-    }
+    engine_ = std::make_unique<AsyncEngine>(inference_config, model_config, metrics_.get());
     if (periodic_log) engine_log_.emplace(std::chrono::seconds(interval_s));
-    logger.progress("AsyncEngine | Inference thread started");
-    http_.set_logger(LogAccess);
-    http_.set_start_handler([this, console] {
-        if (!engine_->is_running()) return;
-        const auto host = host_.find(':') == std::string::npos ? host_ : "[" + host_ + "]";
-        const auto url = "http://" + host + ":" + std::to_string(port_);
-        logger.progress("Server | Ready at " + url + "  POST /generate (SSE)");
-        const auto ready = "HEALTHY | GET " + url + "/health";
-        logger.success(ready);
-        // 关闭终端日志时，启动器仍需得到实际绑定的端口（含 port: 0）。
-        if (!console && std::getenv("MINI_INFER_PROFILE")) std::cout << ready << std::endl;
-    });
+    if (log_enabled_) {
+        logger.progress("AsyncEngine | Inference thread started");
+        http_.set_logger(LogAccess);
+    }
+    // 关闭终端日志时，启动器仍需得到实际绑定的端口（含 port: 0）。
+    const bool notify_launcher = !console && std::getenv("MINI_INFER_PROFILE");
+    if (log_enabled_ || notify_launcher) {
+        http_.set_start_handler([this, notify_launcher] {
+            if (!engine_->is_running()) return;
+            const auto host = host_.find(':') == std::string::npos ? host_ : "[" + host_ + "]";
+            const auto url = "http://" + host + ":" + std::to_string(port_);
+            const auto ready = "HEALTHY | GET " + url + "/health";
+            if (log_enabled_) {
+                logger.progress("Server | Ready at " + url + "  POST /generate (SSE)");
+                logger.success(ready);
+            }
+            if (notify_launcher) std::cout << ready << std::endl;
+        });
+    }
     http_.Get("/health", [this](const httplib::Request&, httplib::Response& response) {
         const bool healthy = engine_->is_running();
         response.status = healthy ? 200 : 503;
@@ -166,7 +175,7 @@ Server::Server(const std::filesystem::path& config_path) {
 }
 
 int Server::bind() {
-    logger.progress("Server | Binding host=" + host_ + " port=" + std::to_string(port_));
+    if (log_enabled_) logger.progress("Server | Binding host=" + host_ + " port=" + std::to_string(port_));
     if (port_ == 0) {
         port_ = http_.bind_to_any_port(host_);
     } else if (!http_.bind_to_port(host_, port_)) {
@@ -226,7 +235,7 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
     response.set_header("Cache-Control", "no-cache");
     response.set_header("X-Accel-Buffering", "no");
     // HTTP 状态在开始写流前已经确定，生成结果另记一次。
-    const auto client = ClientAddress(request);
+    const auto client = log_enabled_ ? ClientAddress(request) : std::string{};
     response.set_chunked_content_provider(
         "text/event-stream",
         // httplib 反复调用此回调。等待超时只检查连接，不限制推理时长。
@@ -240,7 +249,7 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
             // 一次可能取到多轮结果，按生成顺序合并解码。
             std::vector<std::int32_t> tokens;
             for (const auto& result : results) {
-                stats.record(result);
+                if (log_enabled_) stats.record(result);
                 if (result.token_id) tokens.push_back(*result.token_id);
             }
             if (!tokens.empty()) text += tokenizer_->decode(tokens);
@@ -255,16 +264,18 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
             if (!last.is_finished()) return true;
 
             // 终态可能携带最后一个 token，发完文本后再发送 done 或 error。
-            std::string summary = "SSE | " + client + " POST /generate";
-            if (last.req_id) summary += " req_id=" + std::to_string(*last.req_id);
-            summary += " " + stats.summary();
+            const auto summary = [&] {
+                std::string line = "SSE | " + client + " POST /generate";
+                if (last.req_id) line += " req_id=" + std::to_string(*last.req_id);
+                return line + " " + stats.summary();
+            };
             if (last.status == RequestStatus::kSuccess) {
                 if (!SendEvent(sink, "done", Json::object())) return false;
-                logger.info(summary + " | done");
+                if (log_enabled_) logger.info(summary() + " | done");
             } else {
                 const auto message = last.status == RequestStatus::kCancelled ? "Request cancelled" : last.error_message;
                 if (!SendEvent(sink, "error", {{"error", message}})) return false;
-                logger.warn(summary + " | " + message);
+                if (log_enabled_) logger.warn(summary() + " | " + message);
             }
             sink.done();
             return true;
@@ -273,7 +284,7 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
         [this, stream, client](bool success) {
             if (!success) {
                 engine_->cancel(stream);
-                logger.warn("SSE | " + client + " POST /generate | stream interrupted");
+                if (log_enabled_) logger.warn("SSE | " + client + " POST /generate | stream interrupted");
             }
         });
 }

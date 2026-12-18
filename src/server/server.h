@@ -28,6 +28,7 @@ private:
 
     std::string host_ = "127.0.0.1";
     int port_ = 8080;
+    bool log_enabled_ = true;
     std::size_t max_new_token_ = 0;
     std::unique_ptr<Tokenizer> tokenizer_;
     std::unique_ptr<profile::Metrics> metrics_; // 生命周期覆盖 HTTP 回调和推理线程。

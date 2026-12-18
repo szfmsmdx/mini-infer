@@ -22,7 +22,7 @@ void RequestStop(int) {
 } // namespace
 
 int main(int argc, char** argv) {
-    mtensor::logger.use_console();
+    mtensor::logger.configure_server(true, {});
     if (argc != 3 || std::string_view(argv[1]) != "--config" || argv[2][0] == '\0') {
         mtensor::logger.error(std::string("Usage: ") + argv[0] + " --config <config.yaml>");
         return 1;
@@ -44,6 +44,8 @@ int main(int argc, char** argv) {
         server.log_stats(true);
         mtensor::logger.info("Server | HTTP listener stopped");
     } catch (const std::exception& error) {
+        // 关闭常规日志时，启动失败仍要把原因写到 stderr。
+        if (!mtensor::logger.has_server_output()) mtensor::logger.configure_server(true, {});
         mtensor::logger.error(std::string("Server | ") + error.what());
         return 1;
     }

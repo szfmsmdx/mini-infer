@@ -11,10 +11,6 @@
 
 namespace mtensor {
 
-namespace profile {
-class SchedulerMetrics;
-}
-
 class Request {
 public:
     explicit Request(std::vector<std::int32_t> prompt, std::size_t max_new_token = 0);
@@ -38,7 +34,6 @@ public:
 private:
     friend class CacheManager;
     friend class Scheduler;
-    friend class profile::SchedulerMetrics;
 
     inline static RequestId next_id_ = 0;
     RequestId req_id_;

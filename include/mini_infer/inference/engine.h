@@ -15,10 +15,14 @@ namespace mtensor {
 
 class Scheduler;
 class Worker;
+namespace profile {
+class Metrics;
+}
 
 class Engine {
 public:
-    Engine(const InferenceConfig& inference_config, const ModelConfig& model_config);
+    // 可选的服务端计数器由调用方持有，生命周期须覆盖 Engine。
+    Engine(const InferenceConfig& inference_config, const ModelConfig& model_config, profile::Metrics* metrics = nullptr);
     ~Engine();
 
     // 接收已分词的 prompt：成功返回 Waiting 和请求 ID，拒绝则返回 Error 和原因。

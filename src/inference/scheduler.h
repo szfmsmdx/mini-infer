@@ -17,7 +17,8 @@ namespace mtensor {
 
 class Scheduler {
 public:
-    Scheduler(const SchedulerConfig& scheduler_config, const BlockManagerConfig& block_manager_config);
+    Scheduler(const SchedulerConfig& scheduler_config, const BlockManagerConfig& block_manager_config,
+              profile::Metrics* metrics = nullptr);
 
     // 提交 prompt 时按 KV 总容量限制生成长度，然后创建请求并入队。
     RequestResult add_request(std::vector<std::int32_t> prompt, std::size_t max_new_token);
@@ -35,7 +36,7 @@ public:
 private:
     RequestResult cancel_request(Request& request);
     RequestResult preempt();
-    void update_queue_metrics() const;
+    void publish_metrics() const;
 
     profile::SchedulerMetrics metrics_;
     SchedulerConfig config_;

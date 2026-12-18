@@ -5,61 +5,74 @@
 
 namespace mtensor::profile {
 namespace {
-constexpr auto relaxed = std::memory_order_relaxed;
-
 std::uint64_t Nanoseconds(Metrics::Clock::duration duration) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
 }
 } // namespace
 
 Metrics::Snapshot Metrics::snapshot() const {
-    return {waiting_.load(relaxed), running_.load(relaxed), kv_used_.load(relaxed), kv_capacity_.load(relaxed),
-            prefill_.load(relaxed), prefix_hits_.load(relaxed), generated_.load(relaxed)};
+    std::lock_guard<std::mutex> lock(mutex_);
+    return published_;
 }
 
-void Metrics::queues(std::size_t waiting, std::size_t running, const BlockManager& blocks) {
-    waiting_.store(waiting, relaxed);
-    running_.store(running, relaxed);
-    kv_used_.store(blocks.num_blocks() - blocks.num_free_blocks(), relaxed);
-    kv_capacity_.store(blocks.num_blocks(), relaxed);
+void Metrics::publish() {
+    // 锁只保护整份快照的复制。逐 token 更新、日志格式化和 HTTP 输出都不持锁。
+    std::lock_guard<std::mutex> lock(mutex_);
+    published_ = pending_;
 }
 
-void Metrics::scheduled(Clock::time_point start, const std::vector<ModelInputItem>& batch,
-                        const std::vector<RequestResult>& results) {
-    if (detailed_) {
-        schedule_ns_.fetch_add(Nanoseconds(Clock::now() - start), relaxed);
-        steps_.fetch_add(1, relaxed);
-        batch_size_.store(batch.size(), relaxed);
-        for (const auto& result : results) {
-            if (result.status == RequestStatus::kWaiting) preemptions_.fetch_add(1, relaxed);
-            if (result.status == RequestStatus::kError) failed_.fetch_add(1, relaxed);
-        }
+void Metrics::not_admitted(RequestStatus status) {
+    if (!detailed_) return;
+    if (status == RequestStatus::kCancelled) ++pending_.cancelled;
+    if (status == RequestStatus::kError) ++pending_.rejected;
+    publish();
+}
+
+void Metrics::stopped(bool failed, std::size_t pending_requests) {
+    // 异常可能发生在更新一批结果的中途。保留最后一次完整发布的累计值，不提交半批数据。
+    std::lock_guard<std::mutex> lock(mutex_);
+    published_.engine_up = false;
+    published_.waiting = 0;
+    published_.running = 0;
+    published_.batch_size = 0;
+    if (failed) {
+        ++published_.engine_failures;
+    } else {
+        // 已入队的取消由 Scheduler 统计，这里只补尚未分配 ID 的请求。
+        published_.cancelled += pending_requests;
     }
-    // 只统计本轮真正入批的 token。恢复被抢占的请求时，命中与重算也按本轮计。
-    std::size_t prefill = 0, decode = 0, hits = 0;
-    for (const auto& item : batch) {
-        if (item.is_decode()) {
-            decode += item.num_input_tokens();
-        } else {
-            prefill += item.num_input_tokens();
-            hits += item.kv_len();
-        }
-    }
-    if (prefill) prefill_.fetch_add(prefill, relaxed);
-    if (hits) prefix_hits_.fetch_add(hits, relaxed);
-    if (detailed_ && decode) decode_.fetch_add(decode, relaxed);
 }
 
+void SchedulerMetrics::publish(std::size_t waiting, std::size_t running, const BlockManager& blocks) const {
+    if (!metrics_) return;
+    auto& stats = metrics_->pending_;
+    stats.waiting = waiting;
+    stats.running = running;
+    stats.kv_used = blocks.num_blocks() - blocks.num_free_blocks();
+    stats.kv_capacity = blocks.num_blocks();
+    metrics_->publish();
+}
+
+void SchedulerMetrics::scheduled(Clock::time_point start, std::size_t batch_size,
+                                 const std::vector<RequestResult>& results) const {
+    if (!detailed()) return;
+    auto& stats = metrics_->pending_;
+    stats.schedule_ns += Nanoseconds(Clock::now() - start);
+    ++stats.steps;
+    stats.batch_size = batch_size;
+    for (const auto& result : results) {
+        if (result.status == RequestStatus::kWaiting) ++stats.preemptions;
+        if (result.status == RequestStatus::kError) ++stats.scheduling_failures;
+    }
+}
+
+#ifdef ENABLE_METRICS
 void Metrics::Histogram::observe(Clock::duration latency) {
     const auto seconds = std::chrono::duration<double>(latency).count();
     const auto index = std::lower_bound(limits.begin(), limits.end(), seconds) - limits.begin();
-    buckets[index].fetch_add(1, relaxed);
-    sum_ns.fetch_add(Nanoseconds(latency), relaxed);
+    ++buckets[index];
+    sum_ns += Nanoseconds(latency);
 }
-
-void Metrics::token(Clock::time_point& previous, Clock::time_point now, bool first) {
-    (first ? ttft_ : itl_).observe(now - previous);
-    previous = now;
-}
+#endif
 
 } // namespace mtensor::profile

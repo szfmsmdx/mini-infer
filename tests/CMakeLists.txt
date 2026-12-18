@@ -154,6 +154,7 @@ if(NOT Python3_EXECUTABLE)
 endif()
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
+    add_test(NAME profile_launcher_test COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/profile/test_run.py")
     add_executable(reduction_precision precision/reduction_precision.cpp)
     target_link_libraries(reduction_precision PRIVATE mini_infer nlohmann_json::nlohmann_json)
     add_test(NAME reduction_precision_cpu_test

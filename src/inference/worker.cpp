@@ -76,11 +76,13 @@ std::size_t Worker::compute_kv_cache_budget() {
     const auto available = AvailableDeviceMemoryBytes(inference_config_.device);
     const auto ratio = inference_config_.cache_config.kv_cache_ratio;
     const auto budget = ComputeKVCacheBudget(available, peak, ratio);
-    constexpr double mib = 1024.0 * 1024.0;
-    std::ostringstream message;
-    message << "Memory | available=" << available / mib << " MiB  prefill_peak=" << peak / mib
-            << " MiB  kv_cache_ratio=" << ratio << "  kv_budget=" << budget / mib << " MiB";
-    logger.progress(message.str());
+    if (logger.has_server_output()) {
+        constexpr double mib = 1024.0 * 1024.0;
+        std::ostringstream message;
+        message << "Memory | available=" << available / mib << " MiB  prefill_peak=" << peak / mib
+                << " MiB  kv_cache_ratio=" << ratio << "  kv_budget=" << budget / mib << " MiB";
+        logger.progress(message.str());
+    }
     return budget;
 }
 

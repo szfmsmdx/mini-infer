@@ -78,19 +78,17 @@ Logger::Logger(const std::string& file_path)
     }
 }
 
-void Logger::use_console() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (file_.is_open()) file_.close();
-    server_start_ = std::chrono::steady_clock::now();
-    console_ = true;
-}
-
 void Logger::configure_server(bool console, const std::filesystem::path& file_path) {
     std::lock_guard<std::mutex> lock(mutex_);
     // 先打开文件，路径无效时仍可用原来的终端报告启动错误。
     file_ = file_path.empty() ? std::ofstream{} : OpenLogFile(file_path);
     if (!server_start_) server_start_ = std::chrono::steady_clock::now();
     console_ = console;
+}
+
+bool Logger::has_server_output() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return server_start_ && (console_ || file_.is_open());
 }
 
 void Logger::progress(const std::string& message) {

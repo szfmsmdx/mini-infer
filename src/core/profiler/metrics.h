@@ -1,16 +1,13 @@
 #pragma once
 
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
-#include <utility>
 #include <vector>
 
-#include "inference/request.h"
-#include "mini_infer/inference/model_input.h"
 #include "mini_infer/inference/request_result.h"
 
 namespace mtensor {
@@ -19,106 +16,103 @@ class BlockManager;
 namespace profile {
 
 #ifdef ENABLE_SERVER_STATS
-// 每个 Server 一份。日志和 /metrics 只读计数，不访问调度队列和块表。
+// 每个 Server 持有一份。启动后只有推理线程写，HTTP 和日志只读已发布的快照。
 class Metrics {
 public:
     using Clock = std::chrono::steady_clock;
+
+#ifdef ENABLE_METRICS
+    struct Histogram {
+        inline static constexpr std::array<double, 12> limits{
+            .0005, .001, .002, .005, .01, .02, .05, .1, .25, .5, 1., 5.};
+        std::array<std::uint64_t, limits.size() + 1> buckets{};
+        std::uint64_t sum_ns = 0;
+        void observe(Clock::duration latency);
+    };
+#endif
+
     struct Snapshot {
-        std::uint64_t waiting, running, kv_used, kv_capacity;
-        std::uint64_t prefill, prefix_hits, generated;
+        bool engine_up = true;
+        std::uint64_t waiting = 0, running = 0, kv_used = 0, kv_capacity = 0;
+        std::uint64_t prefill = 0, prefix_hits = 0, generated = 0;
+        std::uint64_t completed = 0, cancelled = 0, rejected = 0, decode = 0;
+        std::uint64_t steps = 0, schedule_ns = 0, batch_size = 0, preemptions = 0;
+        std::uint64_t scheduling_failures = 0, engine_failures = 0;
+#ifdef ENABLE_METRICS
+        Histogram ttft, itl;
+#endif
     };
 
     explicit Metrics(bool detailed)
         : detailed_(detailed) {}
     Snapshot snapshot() const;
+    // AsyncEngine 在调度器之外处理的终态：未入队就结束的请求，以及推理线程退出。
+    void not_admitted(RequestStatus status);
+    void stopped(bool failed, std::size_t pending_requests);
 #ifdef ENABLE_METRICS
     std::string render_prometheus() const;
 #endif
 
 private:
     friend class SchedulerMetrics;
-
-    void queues(std::size_t waiting, std::size_t running, const BlockManager& blocks);
-    void scheduled(Clock::time_point start, const std::vector<ModelInputItem>& batch,
-                   const std::vector<RequestResult>& results);
-    void token(Clock::time_point& previous, Clock::time_point now, bool first);
+    void publish();
 
     const bool detailed_;
-    std::atomic_uint64_t waiting_{0}, running_{0}, kv_used_{0}, kv_capacity_{0};
-    std::atomic_uint64_t prefill_{0}, prefix_hits_{0}, generated_{0};
-
-    struct Histogram {
-        inline static constexpr std::array<double, 12> limits{
-            .0005, .001, .002, .005, .01, .02, .05, .1, .25, .5, 1., 5.};
-        std::array<std::atomic_uint64_t, limits.size() + 1> buckets{};
-        std::atomic_uint64_t sum_ns{0};
-        void observe(Clock::duration latency);
-    };
-    Histogram ttft_, itl_;
-    std::atomic_uint64_t completed_{0}, cancelled_{0}, decode_{0};
-    std::atomic_uint64_t steps_{0}, schedule_ns_{0}, batch_size_{0}, preemptions_{0}, failed_{0};
+    Snapshot pending_; // 仅推理线程更新；调度结束和整批结果回填后各发布一次。
+    mutable std::mutex mutex_;
+    Snapshot published_;
 };
 
-// Server 与 Scheduler 在同一线程构造。只在构造期间传递借用指针，避免改动 Engine 接口。
-struct MetricsBinding {
-    explicit MetricsBinding(Metrics* metrics)
-        : previous(std::exchange(current, metrics)) {}
-    ~MetricsBinding() { current = previous; }
-    MetricsBinding(const MetricsBinding&) = delete;
-    MetricsBinding& operator=(const MetricsBinding&) = delete;
-
-    inline static thread_local Metrics* current = nullptr;
-    Metrics* previous;
-};
-
-// 只在构造时借用 Server 的计数器。未启用监控时不读时钟、不遍历批次。
+// 只借用 Server 的计数器。周期日志与 Prometheus 都关闭时，不读时钟、不收集统计。
 class SchedulerMetrics {
     using Clock = Metrics::Clock;
 
 public:
+    explicit SchedulerMetrics(Metrics* metrics)
+        : metrics_(metrics) {}
     Clock::time_point now() const { return detailed() ? Clock::now() : Clock::time_point{}; }
-    void scheduled(Clock::time_point start, const std::vector<ModelInputItem>& batch,
-                   const std::vector<RequestResult>& results) const {
-        if (metrics_) metrics_->scheduled(start, batch, results);
+    void prefill(std::size_t tokens, std::size_t hits) const {
+        if (!metrics_) return;
+        metrics_->pending_.prefill += tokens;
+        metrics_->pending_.prefix_hits += hits;
     }
-    void queues(std::size_t waiting, std::size_t running, const BlockManager& blocks) const {
-        if (metrics_) metrics_->queues(waiting, running, blocks);
+    void decode(std::size_t tokens) const {
+        if (detailed()) metrics_->pending_.decode += tokens;
     }
+    void scheduled(Clock::time_point start, std::size_t batch_size, const std::vector<RequestResult>& results) const;
+    void publish(std::size_t waiting, std::size_t running, const BlockManager& blocks) const;
     void completed() const {
-        if (detailed()) metrics_->completed_.fetch_add(1, std::memory_order_relaxed);
+        if (detailed()) ++metrics_->pending_.completed;
     }
     void cancelled() const {
-        if (detailed()) metrics_->cancelled_.fetch_add(1, std::memory_order_relaxed);
+        if (detailed()) ++metrics_->pending_.cancelled;
+    }
+    void generated() const {
+        if (metrics_) ++metrics_->pending_.generated;
     }
 #ifdef ENABLE_METRICS
-    void enqueued(Request& request) const {
-        if (detailed()) request.last_token_time_ = Clock::now();
+    void latency(Clock::duration elapsed, bool first) const {
+        if (detailed()) (first ? metrics_->pending_.ttft : metrics_->pending_.itl).observe(elapsed);
     }
-#else
-    void enqueued(Request&) const {}
 #endif
-    void token([[maybe_unused]] Request& request, [[maybe_unused]] Clock::time_point now) const {
-        if (!metrics_) return;
-        metrics_->generated_.fetch_add(1, std::memory_order_relaxed);
-#ifdef ENABLE_METRICS
-        if (metrics_->detailed_) metrics_->token(request.last_token_time_, now, request.num_generated_tokens() == 1);
-#endif
-    }
 
 private:
     bool detailed() const { return metrics_ && metrics_->detailed_; }
-    Metrics* metrics_ = MetricsBinding::current;
+    Metrics* metrics_;
 };
 #else
+class Metrics;
 class SchedulerMetrics {
     using Clock = std::chrono::steady_clock;
 
 public:
+    explicit SchedulerMetrics(Metrics*) {}
     Clock::time_point now() const { return {}; }
-    void enqueued(Request&) const {}
-    void scheduled(Clock::time_point, const std::vector<ModelInputItem>&, const std::vector<RequestResult>&) const {}
-    void queues(std::size_t, std::size_t, const BlockManager&) const {}
-    void token(Request&, Clock::time_point) const {}
+    void prefill(std::size_t, std::size_t) const {}
+    void decode(std::size_t) const {}
+    void scheduled(Clock::time_point, std::size_t, const std::vector<RequestResult>&) const {}
+    void publish(std::size_t, std::size_t, const BlockManager&) const {}
+    void generated() const {}
     void completed() const {}
     void cancelled() const {}
 };

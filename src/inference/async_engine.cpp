@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "mini_infer/inference/async_engine.h"
+#include "core/profiler/metrics.h"
 #include "core/profiler/profiler.h"
 
 namespace mtensor {
@@ -25,8 +26,9 @@ void Response::publish(RequestResult result) {
     if (wake) ready_.notify_one();
 }
 
-AsyncEngine::AsyncEngine(const InferenceConfig& inference_config, const ModelConfig& model_config)
-    : engine_(inference_config, model_config), thread_(&AsyncEngine::run, this) {}
+AsyncEngine::AsyncEngine(const InferenceConfig& inference_config, const ModelConfig& model_config,
+                         profile::Metrics* metrics)
+    : engine_(inference_config, model_config, metrics), thread_(&AsyncEngine::run, this, metrics) {}
 
 AsyncEngine::~AsyncEngine() {
     stop();
@@ -69,7 +71,7 @@ void AsyncEngine::stop() {
     work_.notify_one();
 }
 
-void AsyncEngine::run() {
+void AsyncEngine::run([[maybe_unused]] profile::Metrics* metrics) {
     std::unordered_map<RequestId, std::shared_ptr<Response>> responses;
     // 按 req_id 将推理和批量取消的结果分发给对应的 Response，发出终态后移除映射。
     const auto dispatch = [&responses](std::vector<RequestResult> results) {
@@ -113,14 +115,17 @@ void AsyncEngine::run() {
 
             for (auto& request : pending) {
                 auto& response = request.response;
-                if (response->cancel_requested_) {
-                    response->publish({std::nullopt, RequestStatus::kCancelled, std::nullopt, {}});
-                } else {
-                    auto result = engine_.submit(std::move(request.prompt), request.max_new_token);
+                auto result = response->cancel_requested_
+                                  ? RequestResult{std::nullopt, RequestStatus::kCancelled, std::nullopt, {}}
+                                  : engine_.submit(std::move(request.prompt), request.max_new_token);
+                if (result.req_id) {
                     response->req_id_ = result.req_id;
-                    if (result.req_id) responses.emplace(*result.req_id, response);
-                    response->publish(std::move(result));
+                    responses.emplace(*result.req_id, response);
                 }
+#ifdef ENABLE_SERVER_STATS
+                if (metrics && !result.req_id) metrics->not_admitted(result.status);
+#endif
+                response->publish(std::move(result));
                 // 清掉 pending 中已处理的引用，避免后续请求抛异常时在清理阶段重复回传终态。
                 response.reset();
             }
@@ -139,7 +144,10 @@ void AsyncEngine::run() {
         stop();
     }
 
-    // stopping_ 已阻止生产者继续入队，唤醒所有尚在等待的消费者。
+    // 停止接收请求后，先发布引擎终态，再唤醒仍在等待结果的消费者。
+#ifdef ENABLE_SERVER_STATS
+    if (metrics) metrics->stopped(status == RequestStatus::kError, pending_.size());
+#endif
     for (auto& [id, response] : responses) {
         response->publish({id, status, std::nullopt, failure});
     }

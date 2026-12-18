@@ -34,7 +34,9 @@ private:
 
 class AsyncEngine {
 public:
-    AsyncEngine(const InferenceConfig& inference_config, const ModelConfig& model_config);
+    // 仅借用计数器；调用方须等推理线程退出后再销毁它。
+    AsyncEngine(const InferenceConfig& inference_config, const ModelConfig& model_config,
+                profile::Metrics* metrics = nullptr);
     ~AsyncEngine();
 
     // 入队后立即返回。Engine 接受时首条结果为 kWaiting，拒绝时为 kError。
@@ -53,7 +55,7 @@ private:
         std::shared_ptr<Response> response;
     };
 
-    void run();
+    void run(profile::Metrics* metrics);
 
     Engine engine_;
     mutable std::mutex mutex_;

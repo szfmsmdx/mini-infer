@@ -9,7 +9,8 @@ class ModelInput;
 
 namespace profile {
 
-// 内部标签与 YAML 名称一一对应。每个执行点只使用编译期常量。
+// 枚举值既是掩码的位号，也是 profiler.cpp 中 names 的下标。新增标签时两处顺序要一致。
+// 各组连续排列：system [Measure, Forward)、model [Forward, Add)、operator [Add, Count)。
 enum class Tag : unsigned {
     Measure,
     Warmup,
@@ -25,6 +26,7 @@ enum class Tag : unsigned {
     Execute,
     Update,
     Sample,
+    // phase 是 system 末尾的子集 [Prefill, Forward)。
     Prefill,
     Decode,
     Mixed,
@@ -74,14 +76,15 @@ namespace detail {
 constexpr std::uint64_t Bit(Tag tag) {
     return std::uint64_t{1} << static_cast<unsigned>(tag);
 }
+// Scope 只合并全局掩码与当前线程的 visible，不直接查询阶段和层号。
 extern std::uint64_t enabled;
 struct Selection {
-    std::uint64_t visible = 0;
-    std::uint64_t in_layer = 0;
-    unsigned label_row = 0;
+    std::uint64_t visible = 0;  // 当前上下文额外开放的 model 和 operator 标签。
+    std::uint64_t in_layer = 0; // 已通过阶段筛选，进入选中层后可用的标签。
+    unsigned label_row = 0;     // 预注册名称表的行号，0 表示不补阶段或层号。
 };
 inline thread_local Selection current;
-void Push(Tag tag, int layer);
+void Push(Tag tag, int layer = -1);
 void Pop();
 } // namespace detail
 #else
@@ -95,9 +98,9 @@ inline void RegisterLayers(int) {}
 class Scope {
 public:
 #ifdef ENABLE_PROFILING
-    explicit Scope(Tag tag, int layer = -1)
+    explicit Scope(Tag tag)
         : active_(((detail::enabled | detail::current.visible) & detail::Bit(tag)) != 0) {
-        if (active_) detail::Push(tag, layer);
+        if (active_) detail::Push(tag);
     }
     ~Scope() { finish(); }
     void finish() {
@@ -107,7 +110,7 @@ public:
         }
     }
 #else
-    explicit Scope(Tag, int = -1) {}
+    explicit Scope(Tag) {}
     void finish() {}
 #endif
     Scope(const Scope&) = delete;
@@ -119,7 +122,8 @@ private:
 #endif
 };
 
-// 阶段、层号只是过滤条件，关闭上层标签不影响下层。析构时恢复调用方上下文。
+// Worker 按批次设置阶段，Decoder 层在其内设置层号。即使父区间不显示，筛选条件仍生效。
+// 退出层时恢复批次的掩码和名称行，退出批次时再恢复调用方的上下文。
 class Context {
 public:
 #ifdef ENABLE_PROFILING
