@@ -15,6 +15,7 @@ namespace mtensor {
 namespace {
 
 std::size_t BlockBytes(const BlockManagerConfig& config) {
+    // 计算单个物理块存放所有层 KV 所需的字节数。
     if (config.block_size == 0 || config.num_layers <= 0 || config.kv_width <= 0) {
         throw std::invalid_argument("Invalid KV block dimensions");
     }
@@ -30,8 +31,11 @@ std::size_t BlockBytes(const BlockManagerConfig& config) {
     return bytes;
 }
 
-std::int64_t HashBlock(std::int64_t prefix_hash, const std::vector<std::int32_t>& block_token_ids) {
-    // 固定小端编码：先写 8 字节前驱哈希，再按顺序写每个 4 字节 token ID。
+} // namespace
+
+// ----------------------------- Block -----------------------------
+BlockHash Block::hash(BlockHash prefix_hash, const std::int32_t* tokens) {
+    // 用前驱哈希和本块的 token ID 计算前缀哈希。
     picosha2::hash256_one_by_one hash;
     auto write_le = [&hash](auto word) {
         std::array<std::uint8_t, sizeof(word)> bytes;
@@ -41,11 +45,12 @@ std::int64_t HashBlock(std::int64_t prefix_hash, const std::vector<std::int32_t>
         }
         hash.process(bytes.begin(), bytes.end());
     };
+    // 统一用小端编码：先写 8 字节的前驱哈希，再写每个 4 字节的 token ID。
     write_le(static_cast<std::uint64_t>(prefix_hash));
-    for (auto id : block_token_ids) write_le(static_cast<std::uint32_t>(id));
+    for (std::size_t i = 0; i < block_size_; ++i) write_le(static_cast<std::uint32_t>(tokens[i]));
     hash.finish();
 
-    // 沿用前驱字段的 int64_t 类型：取摘要的前 63 位，-1 始终保留给根。
+    // 取摘要的前 63 位，-1 保留给根。
     std::array<std::uint8_t, 8> digest;
     hash.get_hash_bytes(digest.begin(), digest.end());
     std::uint64_t key = 0;
@@ -53,21 +58,8 @@ std::int64_t HashBlock(std::int64_t prefix_hash, const std::vector<std::int32_t>
     return static_cast<std::int64_t>(key >> 1);
 }
 
-} // namespace
-
-// ----------------------------- Block -----------------------------
-std::int64_t Block::get_hash() const {
-    if (!is_full()) throw std::logic_error("Cannot hash a block before it is full");
-    return HashBlock(prefix_block_hash_, token_ids_);
-}
-
 bool Block::is_pinned() const noexcept {
     return ref_count_ > 0;
-}
-
-void Block::reset() noexcept {
-    token_ids_.clear();
-    prefix_block_hash_ = -1;
 }
 
 // ----------------------------- Block Manager -----------------------------
@@ -84,11 +76,8 @@ BlockManager::BlockManager(const BlockManagerConfig& config)
     }
     const auto count = config.budget_bytes / block_stride_bytes_;
     if (count == 0) throw std::invalid_argument("KV cache budget must cover at least one block");
-    blocks_.reserve(count);
-    for (BlockId id = 0; id < count; ++id) {
-        blocks_.emplace_back(id);
-        free_blocks.push_back(id);
-    }
+    blocks_.resize(count);
+    for (BlockId id = 0; id < count; ++id) free_blocks.push_back(id);
     storage_ = GetAllocator(device_).allocate(count * block_stride_bytes_);
     if (Block::block_size() == 0) Block::block_size_ = config.block_size;
 }
@@ -99,13 +88,15 @@ std::size_t BlockManager::block_size() const noexcept {
 
 std::vector<float*> BlockManager::block_addresses(const std::vector<BlockId>& block_ids,
                                                   std::size_t kv_len) const {
+    // 按 block_ids 的顺序返回各物理块的 KV 地址。
     const auto history_blocks = kv_len / block_size();
     std::vector<float*> addresses;
     addresses.reserve(block_ids.size());
     for (const auto id : block_ids) {
         const auto& block = blocks_.at(id);
         if (!block.is_pinned()) throw std::invalid_argument("KV cache block is not pinned");
-        if (addresses.size() >= history_blocks && (block.is_full() || block.ref_count_ != 1)) {
+        // 历史整块只读。其余块可能写入 KV，取址时必须独占且未发布。
+        if (addresses.size() >= history_blocks && (block.published_ || block.ref_count_ != 1)) {
             throw std::invalid_argument("Cannot write to a published or shared KV cache block");
         }
         auto* page = static_cast<std::byte*>(storage_.get()) + id * block_stride_bytes_;
@@ -132,22 +123,24 @@ bool BlockManager::can_allocate(std::size_t needed_blocks) const noexcept {
 }
 
 std::optional<std::vector<BlockId>> BlockManager::allocate_block(std::size_t num_blocks) {
-    // 只从已建好的池中领取块号并登记占用，不重新分配或写入 K/V 存储。
+    // 从 free_blocks 分配 num_blocks 个物理块，返回块号列表。
     if (!can_allocate(num_blocks)) return std::nullopt;
 
     std::vector<BlockId> allocated_block_ids;
     allocated_block_ids.reserve(num_blocks);
     while (allocated_block_ids.size() < num_blocks) {
+        // CUDA 上复用物理块时，新的读写必须排在此前的访问之后。
         const BlockId id = free_blocks.front();
         Block& block = blocks_[id];
-        // 相同前缀可能有多个物理副本，只删指向当前块号的映射。
-        if (!hash_to_id.empty() && block.is_full()) {
-            const auto cached = hash_to_id.find(block.get_hash());
-            if (cached != hash_to_id.end() && cached->second == id) {
-                hash_to_id.erase(cached);
-            }
+        // 同一前缀可能有多个副本。只移除当前块的映射。
+        if (block.published_) {
+            const auto [first, last] = hash_to_id.equal_range(block.hash_);
+            const auto it = std::find_if(first, last, [id](const auto& entry) { return entry.second == id; });
+            if (it == last) throw std::logic_error("Missing published KV block");
+            hash_to_id.erase(it);
+            block.published_ = false;
         }
-        block.reset();
+        block.hash_ = -1;
         ++block.ref_count_;
         free_blocks.pop_front();
         allocated_block_ids.push_back(id);
@@ -156,11 +149,12 @@ std::optional<std::vector<BlockId>> BlockManager::allocate_block(std::size_t num
 }
 
 void BlockManager::pin_block(const std::vector<BlockId>& prefix_hits) {
-    // 保住请求命中的前缀 KV，不领新块，也不改前缀索引。
+    // 为 prefix_hits 中的每个块增加一次引用。
     bool has_free_hit = false;
     for (BlockId id : prefix_hits) {
         const Block& block = blocks_.at(id);
-        if (!block.is_full()) {
+        // 同批登记的块已有哈希，但要等前向成功后才会发布。
+        if (block.hash_ == -1) {
             throw std::invalid_argument("Expected full KV blocks for the cached prefix");
         }
         if (!block.is_pinned()) has_free_hit = true;
@@ -168,55 +162,67 @@ void BlockManager::pin_block(const std::vector<BlockId>& prefix_hits) {
     for (BlockId id : prefix_hits) ++blocks_[id].ref_count_;
 
     if (!has_free_hit) return;
-    // 空闲队列原本只含零引用的块；扫一次就能移走刚加了引用的块。
+    // 一次扫描就能从 free_blocks 中移除所有刚被引用的块。
     const auto end = std::remove_if(free_blocks.begin(), free_blocks.end(),
                                     [this](BlockId id) { return blocks_[id].is_pinned(); });
     free_blocks.erase(end, free_blocks.end());
 }
 
 void BlockManager::release_block(BlockId id) {
+    // 释放一次引用，引用计数归零时将块号放回 free_blocks。
     Block& block = blocks_.at(id);
     if (!block.is_pinned()) {
         throw std::logic_error("Cannot release an unpinned KV block");
     }
     if (block.ref_count_ == 1) {
-        // allocate_block 从队头取块；放到队尾能让刚归还块里的前缀缓存保留更久。
+        // 分配时从队头取块，归还到队尾能让缓存多保留一段时间。
         free_blocks.push_back(id);
+        // 已发布的块在重新分配前仍可命中。
+        if (!block.published_) block.hash_ = -1;
     }
     --block.ref_count_;
 }
 
-void BlockManager::publish_block(BlockId id, std::optional<BlockId> previous_block_id,
-                                 const std::vector<std::int32_t>& block_token_ids) {
-    if (block_token_ids.size() != block_size()) {
-        throw std::invalid_argument("Expected one full block of token IDs");
-    }
+void BlockManager::stage_block(BlockId id, BlockHash hash, BatchPrefixes& batch) {
+    // 将本轮会写满的块登记到 batch，供同批后续请求复用。
     Block& block = blocks_.at(id);
-    if (!block.is_pinned()) {
-        throw std::logic_error("Cannot publish an unpinned KV block");
+    if (block.ref_count_ != 1 || block.hash_ != -1 || hash == -1) {
+        throw std::logic_error("Only an exclusive KV block can be staged");
     }
-
-    const std::int64_t prefix_hash = previous_block_id ? blocks_.at(*previous_block_id).get_hash() : -1;
-    if (!block.is_full()) {
-        block.token_ids_ = block_token_ids;
-        block.prefix_block_hash_ = prefix_hash;
-    } else if (block.prefix_block_hash_ != prefix_hash || block.token_ids_ != block_token_ids) {
-        throw std::logic_error("Cannot change the prefix of a published KV block");
-    }
-
-    // 同一前缀可能已有其他物理副本；保留现有映射。
-    hash_to_id.try_emplace(block.get_hash(), id);
+    // token 已凑满一块，但 KV 还没写入，暂不加入 hash_to_id。
+    block.hash_ = hash;
+    // 同一哈希只保留最先登记的块号。
+    batch.try_emplace(hash, id);
 }
 
-std::optional<BlockId> BlockManager::match_block(std::int64_t& prefix_hash,
-                                                 const std::vector<std::int32_t>& block_token_ids) const {
-    if (block_token_ids.size() != block_size()) throw std::invalid_argument("Expected one full block of token IDs");
-    const auto block_hash = HashBlock(prefix_hash, block_token_ids);
-    const auto it = hash_to_id.find(block_hash);
-    if (it == hash_to_id.end()) return std::nullopt;
+void BlockManager::publish_block(BlockId id, BlockHash hash) {
+    // 将已写满的 KV 块发布到 hash_to_id，供后续批次复用。
+    Block& block = blocks_.at(id);
+    if (!block.is_pinned()) throw std::logic_error("Cannot publish an unpinned KV block");
+    if (hash == -1 || (block.hash_ != -1 && block.hash_ != hash)) {
+        throw std::logic_error("Cannot change the prefix of a KV block");
+    }
+    // 同一前缀可以有多个物理副本，每个副本只发布一次。
+    if (block.published_) return;
+    hash_to_id.emplace(hash, id);
+    block.hash_ = hash;
+    block.published_ = true;
+}
 
-    prefix_hash = block_hash;
-    return it->second;
+bool BlockManager::is_published(BlockId id, BlockHash hash) const {
+    const auto& block = blocks_.at(id);
+    return block.published_ && block.hash_ == hash;
+}
+
+std::optional<BlockId> BlockManager::match_block(BlockHash hash) const {
+    // 按前缀哈希查找已发布的物理块，返回匹配的块号。
+    const auto [first, last] = hash_to_id.equal_range(hash);
+    if (first == last) return std::nullopt;
+    // 优先选仍有引用的副本，避免多占空闲块。
+    for (auto it = first; it != last; ++it) {
+        if (blocks_[it->second].is_pinned()) return it->second;
+    }
+    return first->second;
 }
 
 } // namespace mtensor

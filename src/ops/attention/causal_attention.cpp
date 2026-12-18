@@ -212,8 +212,9 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     const auto block_size = profile_block_size ? profile_block_size : Block::block_size();
     if (block_size == 0) throw std::logic_error("Initialize the KV block pool before paged attention");
     const auto layer_offset = static_cast<std::size_t>(layer) * 2 * block_size * k.size(1);
+    const bool record_grad = ShouldRecordGrad({&q, &k, &v}, q.dtype());
     if (!profile_block_size) {
-        std::unordered_map<float*, bool> block_uses;
+        std::unordered_map<float*, bool> readable;
         for (const auto& item : input.batches()) {
             const auto& block_addresses = item.block_addresses();
             const auto total_len = item.kv_len() + item.num_input_tokens();
@@ -222,14 +223,16 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                 throw std::out_of_range("KV block table does not cover the input tokens");
             }
 
-            // 本轮可能接着写半满块；只有完整的历史块可以共享。
+            // CPU 按入批顺序执行，CUDA 先写全批 KV 再读。推理时前序 prefill 写满的块
+            // 可供后续请求只读；半块不能共享，也不能先读后写或有多个写入者。
             const auto first_writable_block = item.kv_len() / block_size;
             for (std::size_t block = 0; block < needed_blocks; ++block) {
                 auto* block_address = block_addresses[block];
                 const bool writable = block >= first_writable_block;
-                const auto [previous, inserted] = block_uses.emplace(block_address, writable);
-                if (!inserted && (writable || previous->second)) {
-                    throw std::invalid_argument("Model input cannot share a writable KV block");
+                const bool shareable = !writable || (!record_grad && item.is_prefill() && block < total_len / block_size);
+                const auto [previous, inserted] = readable.emplace(block_address, shareable);
+                if (!inserted && (writable || !previous->second)) {
+                    throw std::invalid_argument("Invalid read/write order for a shared KV block");
                 }
             }
         }
@@ -241,7 +244,7 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     GetKernelTable().paged_causal_attention.call(q.device(), "paged_causal_attention",
                                                  packed_q, packed_k, packed_v, heads, input, block_size, layer_offset, output);
     output = output.to(q.dtype());
-    if (ShouldRecordGrad({&q, &k, &v}, output.dtype())) {
+    if (record_grad) {
         auto node = std::make_shared<PagedCausalAttentionNode>();
         node->record_inputs({q, k, v});
         node->heads = heads;

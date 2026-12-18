@@ -28,23 +28,22 @@ Engine::Engine(const InferenceConfig& inference_config, const ModelConfig& model
     const auto common_model_config = GetCommonModelConfig(model_config);
     max_seq_len_ = std::min<std::size_t>(inference_config.max_seq_len, common_model_config.context_length);
 
-    // 未支持分块 prefill 时，单轮预算必须能容纳一条完整序列，
-    // 保证请求被抢占后即使没有命中前缀缓存，也能重新计算。
-    if (inference_config.scheduler_config.max_batched_tokens < max_seq_len_) {
-        throw std::invalid_argument(
-            "max_batched_tokens must be at least max_seq_len");
+    const auto& scheduler_config = inference_config.scheduler_config;
+    // 关闭分块时，抢占恢复可能需要在一轮内重算整条序列。
+    if (scheduler_config.chunk_size == 0 && scheduler_config.max_batched_tokens < max_seq_len_) {
+        throw std::invalid_argument("max_batched_tokens must be at least max_seq_len");
     }
 
     vocab_size_ = common_model_config.vocab_size;
 
-    const auto& scheduler_config = inference_config.scheduler_config;
     if (logger.has_server_output()) {
         const auto token_budget = scheduler_config.max_batched_tokens == std::numeric_limits<std::size_t>::max()
                                       ? "unlimited"
                                       : std::to_string(scheduler_config.max_batched_tokens);
         logger.progress("Engine | max_seq_len=" + std::to_string(max_seq_len_) +
                         " max_batch_size=" + std::to_string(scheduler_config.max_batch_size) +
-                        " max_batched_tokens=" + token_budget);
+                        " max_batched_tokens=" + token_budget +
+                        " chunk_size=" + std::to_string(scheduler_config.chunk_size));
         logger.progress("Worker | Loading weights from " + common_model_config.model_dir.u8string());
     }
     worker_ = std::make_unique<Worker>(inference_config, model_config);

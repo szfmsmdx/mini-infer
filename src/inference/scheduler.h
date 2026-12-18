@@ -20,15 +20,14 @@ public:
     Scheduler(const SchedulerConfig& scheduler_config, const BlockManagerConfig& block_manager_config,
               profile::Metrics* metrics = nullptr);
 
-    // 提交 prompt 时按 KV 总容量限制生成长度，然后创建请求并入队。
+    // 按 KV 池容量限制生成长度，将新请求加入 waiting_queue_。
     RequestResult add_request(std::vector<std::int32_t> prompt, std::size_t max_new_token);
     // 在调度轮次之间取消请求并归还其 KV 块；请求不在队列时无操作。
     std::optional<RequestResult> cancel(RequestId req_id);
     std::vector<RequestResult> cancel(const std::vector<RequestId>& req_ids);
     bool has_unfinished_requests() const;
 
-    // 选定本轮请求和输入 token，并准备 KV 块；不把本轮待算的 token 计入计算进度。
-    // results 每轮清空后记录抢占和失败；CUDA 上复用块的读写须排在此前的访问之后。
+    // 构造本轮模型输入。清空 results 后，记录被抢占或调度失败的请求。
     ModelInput schedule(std::vector<RequestResult>& results);
     // 将执行结果追加到本轮的调度结果中。
     void update_from_output(const ModelInput& input, const ModelOutput& output, std::vector<RequestResult>& results);

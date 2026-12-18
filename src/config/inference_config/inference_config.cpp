@@ -15,6 +15,9 @@ InferenceConfig LoadInferenceConfig(const YAML::Node& setting) {
     if (const auto max_batched_tokens = scheduler["max_batched_tokens"]) {
         config.scheduler_config.max_batched_tokens = max_batched_tokens.as<std::size_t>();
     }
+    if (const auto chunk_size = scheduler["chunk_size"]) {
+        config.scheduler_config.chunk_size = chunk_size.as<std::size_t>();
+    }
     if (const auto generation = setting["generation"]) {
         if (const auto limit = generation["max_new_token"]) {
             config.max_new_token = limit.as<std::size_t>();

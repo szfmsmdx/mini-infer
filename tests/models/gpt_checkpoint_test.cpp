@@ -257,7 +257,26 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     Check(first.size() == 1 && first.front().req_id == id &&
               first.front().token_id == std::max_element(last, last + 16) - last,
           "Llama Engine prefill");
-    Check(engine.step().size() == 1 && !engine.has_unfinished_requests(), "Llama Engine decode");
+    const auto second = engine.step();
+    Check(second.size() == 1 && !engine.has_unfinished_requests(), "Llama Engine decode");
+
+    // 每轮预算为 2，小于 chunk_size 和上下文长度。第三轮才采样首个 token。
+    auto chunk_config = inference;
+    chunk_config.scheduler_config = {1, 2, 3};
+    Engine chunked(chunk_config, model_config);
+    const auto chunk_id = chunked.submit({1, 7, 2, 5, 3}, 2).req_id.value();
+    for (int i = 0; i < 2; ++i) {
+        const auto step = chunked.step();
+        Check(step.size() == 1 && step[0].req_id == chunk_id && step[0].status == RequestStatus::kRunning &&
+                  !step[0].token_id,
+              "intermediate prefill chunks must not sample");
+    }
+    const auto chunk_prefill = chunked.step();
+    const auto chunk_decode = chunked.step();
+    Check(chunk_prefill.size() == 1 && chunk_prefill[0].token_id == first[0].token_id &&
+              chunk_decode.size() == 1 && chunk_decode[0].token_id == second[0].token_id &&
+              !chunked.has_unfinished_requests(),
+          "Llama chunked prefill and decode must match one-shot generation");
 
     const auto cancelled = engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
     Check(engine.step().size() == 1, "Llama prefill before cancel");
@@ -266,6 +285,29 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     const auto next = engine.submit({5, 2, 4, 3, 1}, 1).req_id.value();
     const auto reused = engine.step();
     Check(reused.size() == 1 && reused.front().req_id == next, "Llama KV pages not reusable after cancel");
+
+    if (!tied) {
+        // 两条 9-token 请求只有共享前两个满块，才能在 12-token 预算内同轮完成 prefill（9 + 1）。
+        inference.scheduler_config = {2, 12};
+        inference.cache_config.kv_cache_ratio = 8.0 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
+        Engine batch(inference, model_config);
+        Engine single_a(inference, model_config);
+        Engine single_b(inference, model_config);
+        const std::vector<std::int32_t> a{1, 2, 3, 4, 5, 6, 7, 8, 9};
+        const std::vector<std::int32_t> b{1, 2, 3, 4, 5, 6, 7, 8, 10};
+        const auto a_id = batch.submit(a, 2).req_id.value();
+        const auto b_id = batch.submit(b, 2).req_id.value();
+        single_a.submit(a, 2);
+        single_b.submit(b, 2);
+        for (int i = 0; i < 2; ++i) {
+            const auto step = batch.step();
+            const auto expected_a = single_a.step().at(0).token_id.value();
+            const auto expected_b = single_b.step().at(0).token_id.value();
+            Check(step.size() == 2 && step[0].req_id == a_id && step[0].token_id == expected_a &&
+                      step[1].req_id == b_id && step[1].token_id == expected_b,
+                  "Llama shared prefill and decode must match independent runs");
+        }
+    }
 
     if (tied && dtype == Dtype::kFloat32) {
         // 用上面实际采出的 ID 作第二个 EOS，验证模型采样到 Engine 回流的完整路径。

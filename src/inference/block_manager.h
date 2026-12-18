@@ -10,6 +10,8 @@
 #include "mini_infer/core/tensor/allocator.h"
 #include "mini_infer/core/tensor/device.h"
 
+#define MINI_INFER_ROOT_HASH (-1)
+
 namespace mtensor {
 
 struct InferenceConfig;
@@ -28,28 +30,23 @@ struct BlockManagerConfig {
 };
 
 using BlockId = std::size_t;
+using BlockHash = std::int64_t;
+using BatchPrefixes = std::unordered_map<BlockHash, BlockId>;
 
 class Block {
 public:
-    explicit Block(BlockId id)
-        : id_(id) {}
-    BlockId id() const noexcept { return id_; }
-    std::size_t cur_token() const noexcept { return token_ids_.size(); }
     static std::size_t block_size() noexcept { return block_size_; }
-    bool is_full() const noexcept { return block_size_ != 0 && cur_token() == block_size_; }
-    // 用前驱哈希和本块的 token IDs 计算前缀哈希；未满块时报错。
-    std::int64_t get_hash() const;
+    // 用 prefix_hash 和一个整块的 token 计算前缀哈希。首块传 MINI_INFER_ROOT_HASH。
+    static BlockHash hash(BlockHash prefix_hash, const std::int32_t* tokens);
     bool is_pinned() const noexcept;
 
 private:
     friend class BlockManager;
-    void reset() noexcept;
 
     inline static std::size_t block_size_ = 0; // 每个块能存的 token 数，首个块池建好时设置。
-    const BlockId id_;
-    std::vector<std::int32_t> token_ids_; // 按写入顺序记录本块已有有效 K/V 的 token。
     std::size_t ref_count_ = 0;
-    std::int64_t prefix_block_hash_ = -1; // 前驱块的哈希；-1 表示前驱是逻辑根块。
+    BlockHash hash_ = -1; // -1 表示该物理块的哈希尚未确定。
+    bool published_ = false;
 };
 
 // 按预算创建并持有 K/V 块。
@@ -61,7 +58,7 @@ public:
 
     std::size_t block_size() const noexcept;
     Device device() const noexcept { return device_; }
-    // 借用已认领的 FP32 块。历史整块只读，之后的块必须可写。
+    // 按块表顺序返回请求持有的 FP32 KV 块地址。
     std::vector<float*> block_addresses(const std::vector<BlockId>& block_ids, std::size_t kv_len) const;
     std::size_t num_blocks() const noexcept;
     std::size_t num_free_blocks() const noexcept;
@@ -71,19 +68,17 @@ public:
     // 从池里领出 num_blocks 个块号；空闲块不足时不占用任何块。
     std::optional<std::vector<BlockId>> allocate_block(std::size_t num_blocks);
 
-    // prefix_hits 是不重复的已命中整块。给每块增加一次引用，把原本空闲的块移出队列。
+    // 引用 prefix_hits 中的整块，并从 free_blocks 中移除命中的空闲块。块号不得重复。
     void pin_block(const std::vector<BlockId>& prefix_hits);
 
     // 释放 id 的一次引用；引用计数归零时才归还块号。
     void release_block(BlockId id);
 
-    // 发布已写满且仍被请求持有的块；前驱须已发布，首块传 std::nullopt。
-    void publish_block(BlockId id, std::optional<BlockId> previous_block_id,
-                       const std::vector<std::int32_t>& block_token_ids);
-
-    // block_token_ids 是当前整块的 token；命中时更新 prefix_hash，未命中时保持不变。
-    std::optional<BlockId> match_block(std::int64_t& prefix_hash,
-                                       const std::vector<std::int32_t>& block_token_ids) const;
+    // 将本轮要写满的块登记到 batch，供同批后续请求复用。
+    void stage_block(BlockId id, BlockHash hash, BatchPrefixes& batch);
+    void publish_block(BlockId id, BlockHash hash);
+    bool is_published(BlockId id, BlockHash hash) const;
+    std::optional<BlockId> match_block(BlockHash hash) const;
 
 private:
     Device device_;
@@ -91,7 +86,13 @@ private:
     DataPtr storage_;           // 整个 KV 池只分配一次，页起点由块号和字节步长计算。
     std::vector<Block> blocks_; // BlockId 是块在池中的固定下标。
     std::deque<BlockId> free_blocks;
-    std::unordered_map<std::int64_t, BlockId> hash_to_id;
+
+    /**
+     * 同一前缀可能对应多个物理块：
+     * 1. Decode：前缀相同的请求追加相同的 token，分别写满各自的尾块。
+     * 2. Prefill：prompt 恰好整块对齐时，为获取 logits 需要重算最后一块。
+     */
+    std::unordered_multimap<BlockHash, BlockId> hash_to_id;
 };
 
 } // namespace mtensor
