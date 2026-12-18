@@ -287,6 +287,10 @@ void CheckStartup(const fs::path& config_path, Device device) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    if (argc == 3 && std::string(argv[1]) == "--write-checkpoint") {
+        WriteCheckpoint(argv[2], Device::kCPU);
+        return 0;
+    }
     Device device = Device::kCPU;
 #ifdef ENABLE_CUDA
     if (argc == 2 && std::string(argv[1]) == "cuda") {

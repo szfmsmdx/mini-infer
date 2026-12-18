@@ -206,6 +206,10 @@ if(ENABLE_CUDA)
 endif()
 
 target_compile_features(mini_infer PUBLIC cxx_std_17)
+
+add_executable(offline_inference examples/offline_inference.cpp)
+target_link_libraries(offline_inference PRIVATE mini_infer)
+
 add_executable(train_gpt EXCLUDE_FROM_ALL examples/nanogpt/train_gpt.cpp)
 target_link_libraries(train_gpt PRIVATE mini_infer)
 target_include_directories(train_gpt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
