@@ -15,6 +15,11 @@ target_link_libraries(gpt_checkpoint_test PRIVATE mini_infer nlohmann_json::nloh
 target_include_directories(gpt_checkpoint_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME gpt_checkpoint_test COMMAND gpt_checkpoint_test)
 
+add_executable(engine_failure_test inference/engine_failure_test.cpp)
+target_link_libraries(engine_failure_test PRIVATE mini_infer)
+target_include_directories(engine_failure_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME engine_failure_test COMMAND engine_failure_test)
+
 add_executable(gpt_generate_test models/gpt_generate_test.cpp)
 target_link_libraries(gpt_generate_test PRIVATE mini_infer)
 target_include_directories(gpt_generate_test PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/examples/nanogpt)

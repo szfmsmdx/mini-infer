@@ -34,7 +34,8 @@ public:
     bool has_unfinished_requests() const;
 
     // 返回本轮有进展的请求。即使没有生成 token，也返回抢占、完成或失败的状态。
-    std::vector<RequestResult> step();
+    // 请求错误通过 kError 返回。推理中的未处理异常会终止进程。
+    std::vector<RequestResult> step() noexcept;
 
 private:
     std::size_t max_seq_len_;

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -76,18 +77,27 @@ bool Engine::has_unfinished_requests() const {
     return scheduler_->has_unfinished_requests();
 }
 
-std::vector<RequestResult> Engine::step() {
-    profile::Scope step(profile::Tag::Step);
-    std::vector<RequestResult> results;
-    profile::Scope schedule(profile::Tag::Schedule);
-    const auto input = scheduler_->schedule(results);
-    schedule.finish();
-    if (!input.batches().empty()) {
+std::vector<RequestResult> Engine::step() noexcept {
+    try {
+        profile::Scope step(profile::Tag::Step);
+        std::vector<RequestResult> results;
+
+        profile::Scope schedule(profile::Tag::Schedule);
+        const auto input = scheduler_->schedule(results);
+        schedule.finish();
+        if (input.batches().empty()) return results;
+
         const auto output = worker_->execute(input);
         profile::Scope update(profile::Tag::Update);
         scheduler_->update_from_output(input, output, results);
+        return results;
+    } catch (const std::exception& error) {
+        logger.error(std::string("Engine | Step failed: ") + error.what());
+        std::terminate();
+    } catch (...) {
+        logger.error("Engine | Step failed: unknown exception");
+        std::terminate();
     }
-    return results;
 }
 
 } // namespace mtensor
