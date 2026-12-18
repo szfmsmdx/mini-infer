@@ -24,15 +24,17 @@ const std::vector<BlockHash>& CacheManager::block_hashes(Request& req) const {
     return hashes;
 }
 
-std::vector<BlockId> CacheManager::match_prefix(Request& req, const BatchPrefixes& batch) const {
-    // 查找请求可复用的最长前缀，按顺序返回命中的物理块号。
+std::vector<BlockId> CacheManager::match_prefix(Request& req, const BatchPrefixes& batch_prefixes) const {
+    const auto block_size = block_manager_.block_size();
+    // 尾块还没写满时，先在原块上续写。
+    if (req.num_computed_tokens() % block_size != 0) return {};
     const auto& hashes = block_hashes(req);
     std::vector<BlockId> hits;
     // 最后一个 token 要参与前向，才能得到 logits。
-    const auto limit = req.token_ids().empty() ? 0 : (req.token_ids().size() - 1) / block_manager_.block_size();
-    for (std::size_t i = 0; i < limit; ++i) {
+    const auto limit = req.token_ids().empty() ? 0 : (req.token_ids().size() - 1) / block_size;
+    for (auto i = req.num_computed_tokens() / block_size; i < limit; ++i) {
         // 先查本批，再查已发布的缓存，避免多占空闲块。
-        if (const auto it = batch.find(hashes[i]); it != batch.end()) {
+        if (const auto it = batch_prefixes.find(hashes[i]); it != batch_prefixes.end()) {
             hits.push_back(it->second);
         } else {
             const auto id = block_manager_.match_block(hashes[i]);
@@ -43,37 +45,34 @@ std::vector<BlockId> CacheManager::match_prefix(Request& req, const BatchPrefixe
     return hits;
 }
 
-bool CacheManager::try_prepare_prefill(Request& req, const std::vector<BlockId>& prefix_hits, BatchPrefixes& batch) {
-    // 为 prefill 准备块表，并将可共享的新前缀登记到 batch。
-    if (req.num_blocks() != 0 || req.num_computed_tokens() != 0) {
-        throw std::invalid_argument("Prefill requires an empty request KV cache");
-    }
-    // 抢占恢复时，已生成的 token 也算在输入长度里。
-    const auto prefill_len = req.token_ids().size();
-    if (prefill_len == 0 || prefix_hits.size() > (prefill_len - 1) / block_manager_.block_size()) {
-        throw std::invalid_argument("Cached prefix must leave at least one token to compute");
+bool CacheManager::try_prepare_prefill(Request& req, const std::vector<BlockId>& prefix_hits,
+                                       std::size_t scheduled_tokens, BatchPrefixes& batch_prefixes) {
+    const auto block_size = block_manager_.block_size();
+    const auto hit_tokens = prefix_hits.size() * block_size;
+    const auto chunk_start = req.num_computed_tokens() + hit_tokens;
+    const auto chunk_end = chunk_start + scheduled_tokens;
+    if (scheduled_tokens == 0 || chunk_end > req.token_ids().size()) {
+        throw std::invalid_argument("Invalid prefill token range");
     }
 
-    // 采样后还要继续 decode，才需要给新 token 预留 KV。
-    const bool reserve_next_token = req.num_generated_tokens() + 1 < req.max_new_token();
-    const auto total_blocks = blocks_for_tokens(prefill_len + (reserve_next_token ? 1 : 0));
-    const auto new_blocks = total_blocks - prefix_hits.size();
-    // pin_block 会占用命中的空闲块，所以 free_hits 也要计入所需容量。
-    const auto free_hits = block_manager_.num_free_blocks(prefix_hits);
-    if (!block_manager_.can_allocate(new_blocks + free_hits)) return false;
+    // 只在最后一个 chunk 为后续 decode 预留位置。
+    const bool reserve_next_token = chunk_end == req.token_ids().size() && req.num_generated_tokens() + 1 < req.max_new_token();
+    if (!prefix_hits.empty()) {
+        const auto total_blocks = blocks_for_tokens(chunk_end + (reserve_next_token ? 1 : 0));
+        const auto new_blocks = total_blocks - req.num_blocks() - prefix_hits.size();
+        // 命中的空闲块也会占用容量，确认够用再 pin。
+        if (!block_manager_.can_allocate(new_blocks + block_manager_.num_free_blocks(prefix_hits))) return false;
 
-    req.block_ids_.reserve(total_blocks);
-    // 先引用 prefix_hits 中的块，避免分配新块时覆盖它们。
-    block_manager_.pin_block(prefix_hits);
-    req.block_ids_.insert(req.block_ids_.end(), prefix_hits.begin(), prefix_hits.end());
-    if (!allocate(req, prefill_len, reserve_next_token)) {
-        throw std::logic_error("KV block capacity changed while preparing prefill");
+        req.block_ids_.reserve(total_blocks);
+        block_manager_.pin_block(prefix_hits);
+        req.block_ids_.insert(req.block_ids_.end(), prefix_hits.begin(), prefix_hits.end());
     }
+    if (!allocate(req, hit_tokens + scheduled_tokens, reserve_next_token)) return false;
 
     const auto& hashes = block_hashes(req);
-    // 跳过已命中的前缀，只登记本轮会写满的新块。
-    for (auto i = prefix_hits.size(); i < hashes.size(); ++i) {
-        block_manager_.stage_block(req.block_ids_[i], hashes[i], batch);
+    // 只登记本轮写满的块，包括上个 chunk 留下的半块。
+    for (auto i = chunk_start / block_size; i < chunk_end / block_size; ++i) {
+        block_manager_.stage_block(req.block_ids_[i], hashes[i], batch_prefixes);
     }
     return true;
 }
@@ -104,8 +103,8 @@ void CacheManager::commit(Request& req, std::size_t kv_len, std::size_t count) {
     // 前向成功后，发布本轮新写满的 KV 块并更新请求的计算进度。
     const auto block_size = block_manager_.block_size();
     const auto previous = req.num_computed_tokens();
-    // 只有 prefill 能跳过尚未计入进度的前缀，而且只能跳过整块。
-    if (kv_len != previous && (previous != 0 || kv_len % block_size != 0)) {
+    // 两个 chunk 之间也可能命中新前缀。只能从块边界开始跳过整块。
+    if (kv_len < previous || (kv_len != previous && (previous % block_size != 0 || kv_len % block_size != 0))) {
         throw std::invalid_argument("KV length does not match the request progress");
     }
     if (kv_len > req.token_ids().size() || count > req.token_ids().size() - kv_len) {

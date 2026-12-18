@@ -17,13 +17,13 @@ namespace mtensor {
 namespace {
 
 void AddToBatch(std::vector<ModelInputItem>& batches, const Request& request, const BlockManager& block_manager,
-                std::size_t kv_len, bool is_decode) {
-    // 为当前请求构造 ModelInputItem，追加到 batches。
-    const auto scheduled_tokens = request.token_ids().size() - kv_len;
-    const bool need_sample = request.num_generated_tokens() < request.max_new_token();
+                std::size_t kv_len, std::size_t scheduled_tokens) {
+    // 中间 chunk 只写 KV，处理完全部已知 token 后才采样。
+    const bool need_sample = kv_len + scheduled_tokens == request.token_ids().size() &&
+                             request.num_generated_tokens() < request.max_new_token();
     // 跳过前 kv_len 个 token，但仍要传完整块表，供 attention 读取前缀 KV。
     batches.emplace_back(request.input_tokens(kv_len, scheduled_tokens, block_manager.device()), kv_len,
-                         block_manager.block_addresses(request.block_ids(), kv_len), is_decode,
+                         block_manager.block_addresses(request.block_ids(), kv_len), !request.is_prefill(),
                          request.req_id(), need_sample);
 }
 
@@ -138,57 +138,67 @@ ModelInput Scheduler::schedule(std::vector<RequestResult>& results) {
     std::vector<ModelInputItem> batches;
     auto remaining_tokens = config_.max_batched_tokens;
 
-    // 优先调度 decode，剩余名额和 token 预算留给 prefill。
+    // 1. 调整 running_queue_：decode 在前，chunk prefill 在后，组内顺序不变。
+    if (config_.chunk_size > 0) {
+        std::stable_partition(running_queue_.begin(), running_queue_.end(),
+                              [](const Request& req) { return !req.is_prefill(); });
+    }
+
+    BatchPrefixes batch_prefixes;
     bool preempted = false;
-    for (std::size_t i = 0; i < running_queue_.size() && batches.size() < config_.max_batch_size;) {
-        auto& request = running_queue_[i];
-        const auto scheduled_tokens = request.token_ids().size() - request.num_computed_tokens();
-        if (scheduled_tokens == 0) {
-            ++i;
+    std::size_t cur_batch_size = 0;
+    while (remaining_tokens > 0 && cur_batch_size < config_.max_batch_size) {
+        // 2. 先从 running_queue_ 取请求，再从 waiting_queue_ 取队首。
+        const bool from_waiting = cur_batch_size == running_queue_.size();
+        if (from_waiting && (preempted || waiting_queue_.empty())) break;
+        auto& request = from_waiting ? waiting_queue_.front() : running_queue_[cur_batch_size];
+
+        // 3. 匹配前缀，确定本轮要计算的 token 范围。
+        const bool prefill = request.is_prefill();
+        const auto prefix_hits = prefill ? cache_manager_->match_prefix(request, batch_prefixes) : std::vector<BlockId>{};
+        const auto hit_tokens = prefix_hits.size() * block_manager.block_size();
+        const auto kv_len = request.num_computed_tokens() + hit_tokens;
+
+        auto scheduled_tokens = request.token_ids().size() - kv_len;
+        if (config_.chunk_size > 0) {
+            scheduled_tokens = std::min({scheduled_tokens, config_.chunk_size, remaining_tokens});
+        } else if (scheduled_tokens > remaining_tokens) {
+            if (!batches.empty()) break; // 下轮重新匹配前缀。
+            // 关闭分块时，整轮预算也放不下的请求无法执行。
+            results.push_back(RequestResult::error("Prefill needs " + std::to_string(scheduled_tokens) +
+                                                       " tokens, max_batched_tokens is " + std::to_string(config_.max_batched_tokens),
+                                                   request.req_id()));
+            waiting_queue_.pop_front();
             continue;
         }
-        if (scheduled_tokens > remaining_tokens) break;
-        if (!cache_manager_->allocate(request, scheduled_tokens)) {
-            // 队尾还没入批，抢占它不会影响已选请求。
+
+        // 4. 分配 KV 块。容量不足时，根据请求来源决定等待还是抢占。
+        const bool ready = prefill ? cache_manager_->try_prepare_prefill(request, prefix_hits, scheduled_tokens, batch_prefixes)
+                                   : cache_manager_->allocate(request, scheduled_tokens);
+        if (!ready) {
+            if (from_waiting) break;
+            // 抢占队尾，重试当前请求。
             results.push_back(preempt());
             preempted = true;
             continue;
         }
-        AddToBatch(batches, request, block_manager, request.num_computed_tokens(), true);
-        metrics_.decode(scheduled_tokens);
-        remaining_tokens -= scheduled_tokens;
-        ++i;
-    }
 
-    // prefill：batch_prefixes 只记录本轮将写满的块，供同批后续请求复用。
-    BatchPrefixes batch_prefixes;
-    // 本轮发生过抢占，就把 prefill 留到下一轮。
-    while (!preempted && remaining_tokens > 0 && batches.size() < config_.max_batch_size && !waiting_queue_.empty()) {
-        auto& request = waiting_queue_.front();
-        const auto prefix_hits = cache_manager_->match_prefix(request, batch_prefixes);
-        // 命中的前缀不占本轮 token 预算。
-        const auto cached_tokens = prefix_hits.size() * block_manager.block_size();
-        const auto scheduled_tokens = request.token_ids().size() - cached_tokens;
-        if (scheduled_tokens > remaining_tokens) {
-            if (!batches.empty()) break; // 先执行已选请求，下轮重新查前缀。
-            // 整轮预算也不够。当前不支持拆分 prefill，只能拒绝该请求。
-            auto failure = RequestResult::error("Prefill needs " + std::to_string(scheduled_tokens) +
-                                                    " tokens, max_batched_tokens is " + std::to_string(config_.max_batched_tokens),
-                                                request.req_id());
-            request.status_ = failure.status;
-            results.push_back(std::move(failure));
-            waiting_queue_.pop_front();
-            continue;
+        // 5. 将请求加入 batch，扣除本轮实际计算的 token 数。
+        AddToBatch(batches, request, block_manager, kv_len, scheduled_tokens);
+        if (prefill) {
+            metrics_.prefill(scheduled_tokens, hit_tokens);
+        } else {
+            metrics_.decode(scheduled_tokens);
         }
-        if (!cache_manager_->try_prepare_prefill(request, prefix_hits, batch_prefixes)) break;
-
-        AddToBatch(batches, request, block_manager, cached_tokens, false);
-        // 只计真正入批的后缀与命中前缀，抢占恢复时也按本轮实际工作量统计。
-        metrics_.prefill(scheduled_tokens, cached_tokens);
         remaining_tokens -= scheduled_tokens;
-        request.status_ = RequestStatus::kRunning;
-        running_queue_.push_back(std::move(request));
-        waiting_queue_.pop_front();
+        ++cur_batch_size;
+
+        // 6. 将首次入批或抢占恢复的请求移入 running_queue_。
+        if (from_waiting) {
+            request.status_ = RequestStatus::kRunning;
+            running_queue_.push_back(std::move(request));
+            waiting_queue_.pop_front();
+        }
     }
 
     ModelInput input(std::move(batches));
@@ -220,16 +230,16 @@ void Scheduler::update_from_output(const ModelInput& input, const ModelOutput& o
         request = std::find_if(request, running_queue_.end(), [req_id](const Request& queued) {
             return queued.req_id() == req_id;
         });
-        if (request == running_queue_.end() || item.kv_len() + item.num_input_tokens() != request->token_ids().size()) {
+        if (request == running_queue_.end()) {
             throw std::invalid_argument("Model input does not match the running request");
         }
         if (result.sample_token.has_value() != item.need_sample()) {
             throw std::invalid_argument("Worker sample does not match the model input");
         }
 
-        const bool first_prefill = item.is_prefill() && request->num_generated_tokens() == 0;
         // 刚采出的 token 还没有 KV，不计入本轮进度。
         cache_manager_->commit(*request, item.kv_len(), item.num_input_tokens());
+        const bool finished_input = request->num_computed_tokens() == request->token_ids().size();
         // EOS 只用于判停，不追加到请求，也不返回给调用方。
         const auto token = result.is_eos ? std::nullopt : result.sample_token;
         if (token) {
@@ -241,11 +251,15 @@ void Scheduler::update_from_output(const ModelInput& input, const ModelOutput& o
 #endif
         }
 
-        if (result.is_eos || request->num_generated_tokens() >= request->max_new_token()) {
+        // max_new_token 为 0 时也要算完最后一个 chunk。
+        if (finished_input && (result.is_eos || request->num_generated_tokens() >= request->max_new_token())) {
             request->status_ = RequestStatus::kSuccess;
         }
         results.push_back({req_id, request->status_, token, {}});
-        if (first_prefill) results.back().cached_prompt_tokens = item.kv_len();
+        if (!request->reported_prompt_cache_) {
+            results.back().cached_prompt_tokens = item.kv_len();
+            request->reported_prompt_cache_ = true;
+        }
         if (request->status_ == RequestStatus::kSuccess) {
             cache_manager_->release(*request);
             request = running_queue_.erase(request);

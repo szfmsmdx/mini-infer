@@ -15,10 +15,11 @@ public:
     explicit CacheManager(const BlockManagerConfig& config);
     const BlockManager& block_manager() const noexcept { return block_manager_; }
 
-    // 查找已发布或本轮前序请求会写满的连续前缀，查询时不占块。
-    std::vector<BlockId> match_prefix(Request& req, const BatchPrefixes& batch) const;
-    // 复用 prefix_hits，补齐 prefill 所需的块，并向 batch 登记新前缀。
-    bool try_prepare_prefill(Request& req, const std::vector<BlockId>& prefix_hits, BatchPrefixes& batch);
+    // 从当前进度起匹配可复用的整块，查询时不占块。
+    std::vector<BlockId> match_prefix(Request& req, const BatchPrefixes& batch_prefixes) const;
+    // 准备 prefill 块表，把本轮会写满的块登记到 batch_prefixes。
+    bool try_prepare_prefill(Request& req, const std::vector<BlockId>& prefix_hits,
+                             std::size_t scheduled_tokens, BatchPrefixes& batch_prefixes);
 
     // 为本轮 token 补块，可多留一个位置；容量不足时返回 false，不改变请求或块池。
     bool allocate(Request& req, std::size_t scheduled_tokens, bool reserve_next_token = false);

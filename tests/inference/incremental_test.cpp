@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 #include <yaml-cpp/yaml.h>
@@ -136,16 +137,20 @@ void CheckConfig(const std::filesystem::path& path) {
     const auto inference = LoadInferenceConfig(GetNode(root, "setting"));
     Check(inference.device == Device::kCPU && inference.max_new_token == 16 && !inference.ignore_eos &&
               inference.scheduler_config.max_batch_size == 4 && inference.scheduler_config.max_batched_tokens == 64 &&
-              inference.cache_config.block_size == 8 && inference.cache_config.kv_cache_ratio == 0.25,
+              inference.scheduler_config.chunk_size == 13 && inference.cache_config.block_size == 8 &&
+              inference.cache_config.kv_cache_ratio == 0.25,
           "YAML inference options");
 
     const auto setting = YAML::Load("{scheduler: {max_batch_size: 1}}");
     const auto defaults = LoadInferenceConfig(setting);
     Check(defaults.scheduler_config.max_batched_tokens == std::numeric_limits<std::size_t>::max(), "optional step token budget");
+    Check(defaults.scheduler_config.chunk_size == 0, "prefill chunking defaults to off");
     Check(defaults.max_seq_len == std::numeric_limits<std::size_t>::max() && defaults.max_new_token == 0 &&
               defaults.cache_config.block_size == 16 && defaults.cache_config.kv_cache_ratio == 0.9,
           "inference defaults");
     auto custom = YAML::Clone(setting);
+    custom["scheduler"]["chunk_size"] = 0;
+    Check(LoadInferenceConfig(custom).scheduler_config.chunk_size == 0, "zero disables prefill chunking");
     custom["max_seq_len"] = 32;
     Check(LoadInferenceConfig(custom).max_seq_len == 32, "engine sequence length cap");
     custom["generation"]["ignore_eos"] = true;
@@ -154,6 +159,9 @@ void CheckConfig(const std::filesystem::path& path) {
     auto invalid_budget = YAML::Clone(setting);
     invalid_budget["scheduler"]["max_batched_tokens"] = 0;
     CheckThrows<std::invalid_argument>([&] { LoadInferenceConfig(invalid_budget); }, "zero step token budget");
+    auto invalid_chunk = YAML::Clone(setting);
+    invalid_chunk["scheduler"]["chunk_size"] = -1;
+    CheckThrows<YAML::BadConversion>([&] { LoadInferenceConfig(invalid_chunk); }, "negative prefill chunk size");
     custom["scheduler"]["block_manager"]["block_size"] = 8;
     custom["scheduler"]["block_manager"]["kv_cache_ratio"] = 0.75;
     const auto custom_config = LoadInferenceConfig(custom);
@@ -295,6 +303,21 @@ void CheckPagedBatchForward(Device device) {
     const auto expected_prefill = full_forward(prefill);
     const auto expected_decode = full_forward(decode).narrow(0, 4, 1);
     for (BlockId page : *reference_pages) reference_blocks.release_block(page);
+
+    // 块大小为 4。第二轮从第一个块的最后一格续写，再跨入第二个块。
+    Scheduler chunked({1, 4, 3}, MakeBlockManagerConfig(config, 2, device));
+    const auto chunk_id = chunked.add_request(prefill, 0).req_id.value();
+    int offset = 0;
+    for (int count : {3, 3, 2}) {
+        const auto chunk = chunked.schedule(results);
+        Check(chunk.cu_seqlens_q() == std::vector<int>{0, count} &&
+                  chunk.batches().front().kv_len() == static_cast<std::size_t>(offset),
+              "chunked prefill boundaries");
+        CheckNear(model.forward(chunk), expected_prefill.narrow(0, offset, count), "chunked prefill differs from one-shot forward");
+        chunked.update_from_output(chunk, ModelOutput{{{chunk_id, {}, std::nullopt}}}, results);
+        offset += count;
+    }
+    Check(!chunked.has_unfinished_requests(), "prefill-only request must finish after its last chunk");
 
     // 同轮 prefill：第一条写入公共页，第二条只算自己的第 5 个 token。
     Scheduler shared(scheduler_config, MakeBlockManagerConfig(config, 3, device));

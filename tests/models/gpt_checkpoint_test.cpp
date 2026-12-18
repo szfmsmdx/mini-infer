@@ -257,7 +257,26 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     Check(first.size() == 1 && first.front().req_id == id &&
               first.front().token_id == std::max_element(last, last + 16) - last,
           "Llama Engine prefill");
-    Check(engine.step().size() == 1 && !engine.has_unfinished_requests(), "Llama Engine decode");
+    const auto second = engine.step();
+    Check(second.size() == 1 && !engine.has_unfinished_requests(), "Llama Engine decode");
+
+    // 每轮预算为 2，小于 chunk_size 和上下文长度。第三轮才采样首个 token。
+    auto chunk_config = inference;
+    chunk_config.scheduler_config = {1, 2, 3};
+    Engine chunked(chunk_config, model_config);
+    const auto chunk_id = chunked.submit({1, 7, 2, 5, 3}, 2).req_id.value();
+    for (int i = 0; i < 2; ++i) {
+        const auto step = chunked.step();
+        Check(step.size() == 1 && step[0].req_id == chunk_id && step[0].status == RequestStatus::kRunning &&
+                  !step[0].token_id,
+              "intermediate prefill chunks must not sample");
+    }
+    const auto chunk_prefill = chunked.step();
+    const auto chunk_decode = chunked.step();
+    Check(chunk_prefill.size() == 1 && chunk_prefill[0].token_id == first[0].token_id &&
+              chunk_decode.size() == 1 && chunk_decode[0].token_id == second[0].token_id &&
+              !chunked.has_unfinished_requests(),
+          "Llama chunked prefill and decode must match one-shot generation");
 
     const auto cancelled = engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
     Check(engine.step().size() == 1, "Llama prefill before cancel");

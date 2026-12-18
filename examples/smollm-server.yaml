@@ -18,6 +18,7 @@ setting:
   scheduler:
     max_batch_size: 4
     max_batched_tokens: 512
+    # chunk_size: 128  # 每条请求每轮最多计算的 prefill token 数，默认关闭分块。
     block_manager:
       block_size: 16
       kv_cache_ratio: 0.05

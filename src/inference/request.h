@@ -24,6 +24,12 @@ public:
     std::size_t num_blocks() const noexcept { return block_ids_.size(); }
     const std::vector<BlockId>& block_ids() const noexcept { return block_ids_; }
 
+    bool is_prefill() const noexcept {
+        return num_computed_tokens_ < prompt_len_ ||
+               // 抢占恢复时，即使 prompt 已算完，仍可能有多个已生成的 token 需要重算 KV。
+               token_ids_.size() - num_computed_tokens_ > 1;
+    }
+
     // 本轮起点可跳过同批共享前缀，但前向成功前不推进计算进度。
     Tensor input_tokens(std::size_t start, std::size_t count, Device device = Device::kCPU) const;
     void reset_computed_tokens() noexcept { num_computed_tokens_ = 0; }
@@ -36,6 +42,7 @@ private:
     inline static RequestId next_id_ = 0;
     RequestId req_id_;
     RequestStatus status_ = RequestStatus::kWaiting;
+    bool reported_prompt_cache_ = false; // 抢占会重置计算进度，但不能重复上报首次命中数。
     std::size_t max_new_token_;
     std::vector<std::int32_t> token_ids_;
     std::vector<BlockId> block_ids_; // 按 token 顺序记录请求实际持有的 KV 块号。

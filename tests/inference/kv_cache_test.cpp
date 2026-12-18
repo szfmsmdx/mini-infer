@@ -171,7 +171,7 @@ void CheckRequestPrefixReuse() {
     Check(cache.match_prefix(exact_prefix, {}) == first_hit, "prefix lookup leaves the final prompt token to compute");
 
     BatchPrefixes batch;
-    Check(cache.try_prepare_prefill(b, prefix_hits, batch) && b.num_blocks() == 3 && blocks.num_free_blocks() == 0,
+    Check(cache.try_prepare_prefill(b, prefix_hits, 1, batch) && b.num_blocks() == 3 && blocks.num_free_blocks() == 0,
           "prefill pins the two cached blocks and allocates one new block");
     cache.commit(b, 8, 1);
     Check(b.num_computed_tokens() == 9, "commit counts both the cached prefix and the ninth token");
@@ -193,12 +193,12 @@ void CheckPrefillCapacity() {
     Request request({11, 12, 13, 14, 15, 16, 17, 18, 19});
     BatchPrefixes batch;
     const auto prefix_hits = cache.match_prefix(request, batch);
-    Check(!cache.try_prepare_prefill(request, prefix_hits, batch), "pinning a free prefix also consumes a free slot");
+    Check(!cache.try_prepare_prefill(request, prefix_hits, 5, batch), "pinning a free prefix also consumes a free slot");
     Check(request.num_blocks() == 0 && request.num_computed_tokens() == 0 && blocks.num_free_blocks() == 2 && batch.empty(),
           "insufficient prefill capacity leaves request and pool unchanged");
 
     cache.release(occupied);
-    Check(cache.try_prepare_prefill(request, prefix_hits, batch), "prefill fits once all three blocks are available");
+    Check(cache.try_prepare_prefill(request, prefix_hits, 5, batch), "prefill fits once all three blocks are available");
     Check(request.num_blocks() == 3 && request.block_ids().front() == prefix_block &&
               request.num_computed_tokens() == 0 && blocks.num_free_blocks() == 0 && batch.size() == 1,
           "prefill stages only the new full block without committing tokens");
@@ -295,15 +295,15 @@ void CheckUncommittedPrefix() {
     Request b({1, 2, 3, 4, 5, 6, 7, 8, 9});
     Request c({1, 2, 3, 4, 5, 6, 7, 8});
     BatchPrefixes batch;
-    Check(cache.try_prepare_prefill(a, {}, batch), "stage two complete blocks");
+    Check(cache.try_prepare_prefill(a, {}, 8, batch), "stage two complete blocks");
     const auto hits = cache.match_prefix(b, batch);
     Check(hits == a.block_ids() && cache.match_prefix(c, batch).size() == 1,
           "an exact multiple of the block size must still compute the last token");
-    Check(cache.try_prepare_prefill(b, hits, batch) && b.num_computed_tokens() == 0,
+    Check(cache.try_prepare_prefill(b, hits, 1, batch) && b.num_computed_tokens() == 0,
           "sharing a pending prefix must not commit it");
     Request d({11, 12, 13, 14});
     Request different_root({11, 12, 13, 14, 5, 6, 7, 8, 9});
-    Check(cache.try_prepare_prefill(d, {}, batch) && cache.match_prefix(different_root, batch) == d.block_ids(),
+    Check(cache.try_prepare_prefill(d, {}, 4, batch) && cache.match_prefix(different_root, batch) == d.block_ids(),
           "the same second block after a different first block must not match");
     Check(cache.match_prefix(c, {}).empty(), "other batches must not see pending blocks");
     bool rejected = false;
@@ -338,6 +338,144 @@ void CheckSchedulerTokenBudget() {
     Check(mixed.cu_seqlens_q() == std::vector<int>{0, 1, 4, 6} && mixed.batches()[0].req_id() == a &&
               mixed.batches()[1].req_id() == b && mixed.batches()[2].req_id() == c && mixed.batches()[2].kv_len() == 4,
           "decode and uncached prefill share the step token budget");
+}
+
+void CheckChunkedPrefillOrder() {
+    Scheduler scheduler(SchedulerConfig{3, 5, 3}, MakeBlockManagerConfig(4));
+    std::vector<RequestResult> results;
+    const auto a = scheduler.add_request({1, 2, 3, 4, 5, 6, 7}, 1).req_id.value();
+    const auto b = scheduler.add_request({11, 12}, 2).req_id.value();
+    const auto first = scheduler.schedule(results);
+    Check(first.cu_seqlens_q() == std::vector<int>{0, 3, 5} && !first.batches()[0].need_sample() &&
+              first.batches()[0].block_addresses().size() == 1 && first.batches()[1].need_sample(),
+          "allocate only the current chunk and sample only the finished prompt");
+    scheduler.update_from_output(first, ModelOutput{{{a, {}, std::nullopt}, {b, {}, 13}}}, results);
+
+    // B 先 decode，A 续算时写满首块。C 复用这块，只剩 1 个 token 的预算。
+    const auto c = scheduler.add_request({1, 2, 3, 4, 21, 22}, 0).req_id.value();
+    const auto mixed = scheduler.schedule(results);
+    const auto& batch = mixed.batches();
+    Check(mixed.cu_seqlens_q() == std::vector<int>{0, 1, 4, 5} && batch[0].req_id() == b && batch[0].is_decode() &&
+              batch[1].req_id() == a && batch[1].kv_len() == 3 && batch[2].req_id() == c && batch[2].kv_len() == 4 &&
+              batch[1].block_addresses().at(0) == batch[2].block_addresses().at(0),
+          "schedule decode, continuing prefill and new prefill in order within the token budget");
+    scheduler.update_from_output(mixed, ModelOutput{{{c, {}, std::nullopt}, {a, {}, std::nullopt}, {b, {}, 14}}}, results);
+    Check(results.size() == 3 && results[2].req_id == c && results[2].status == RequestStatus::kRunning &&
+              !results[2].token_id,
+          "a prefill-only request stays running after a partial chunk");
+    Check(!results[1].cached_prompt_tokens && results[2].cached_prompt_tokens == 4,
+          "only the new request reports the shared prefix");
+
+    const auto last = scheduler.schedule(results);
+    Check(last.cu_seqlens_q() == std::vector<int>{0, 1, 2} && last.batches()[0].is_prefill() &&
+              last.batches()[0].kv_len() == 6 && last.batches()[0].need_sample() && !last.batches()[1].need_sample(),
+          "the last prompt token is still prefill and only A needs a sample");
+    scheduler.update_from_output(last, ModelOutput{{{a, {}, 8}, {c, {}, std::nullopt}}}, results);
+    Check(!scheduler.has_unfinished_requests() && results.size() == 2 && results[0].token_id == 8 &&
+              results[1].status == RequestStatus::kSuccess && !results[1].token_id,
+          "both requests finish but only A returns a token");
+    Check(!results[1].cached_prompt_tokens, "the last chunk must not overwrite the first hit count");
+}
+
+void CheckChunkedPrefixSharing() {
+    Scheduler scheduler(SchedulerConfig{2, 9, 5}, MakeBlockManagerConfig(3));
+    std::vector<RequestResult> results;
+    const auto a = scheduler.add_request({1, 2, 3, 4, 5, 6, 7, 8, 9}, 1).req_id.value();
+    const auto b = scheduler.add_request({1, 2, 3, 4, 5, 6, 7, 8, 10}, 1).req_id.value();
+
+    // A 只算前 5 个 token。第二块虽然已有哈希，但本轮写不满，B 不能命中。
+    const auto first = scheduler.schedule(results);
+    Check(first.cu_seqlens_q() == std::vector<int>{0, 5, 9} && first.batches()[1].kv_len() == 4 &&
+              first.batches()[0].block_addresses().at(1) != first.batches()[1].block_addresses().at(1),
+          "only the first full block can be shared");
+    scheduler.update_from_output(first, ModelOutput{{{a, {}, std::nullopt}, {b, {}, std::nullopt}}}, results);
+
+    // 池中 3 块已全部占用。取消 A 后，B 仍持有首块，并能拿到最后一块。
+    scheduler.cancel(a);
+    const auto last = scheduler.schedule(results);
+    Check(last.batches().size() == 1 && last.batches()[0].req_id() == b && last.batches()[0].kv_len() == 8 &&
+              last.batches()[0].block_addresses().size() == 3 && last.batches()[0].need_sample() &&
+              last.batches()[0].block_addresses()[0] == first.batches()[1].block_addresses().at(0),
+          "cancelling the writer must release its private block without losing the shared prefix");
+    scheduler.update_from_output(last, ModelOutput{{{b, {}, 11}}}, results);
+    Check(!scheduler.has_unfinished_requests(), "the surviving reader completes normally");
+}
+
+void CheckPrefixHitBetweenChunks() {
+    Scheduler scheduler(SchedulerConfig{2, 8, 4}, MakeBlockManagerConfig(4));
+    std::vector<RequestResult> results;
+    const auto a = scheduler.add_request({1, 2, 3, 4, 5, 6, 7, 8, 9}, 1).req_id.value();
+    const auto b = scheduler.add_request({1, 2, 3, 4, 5, 6, 7, 8, 10}, 1).req_id.value();
+
+    // 首轮 A 写第一块，B 复用第一块并写第二块。
+    const auto first = scheduler.schedule(results);
+    Check(first.cu_seqlens_q() == std::vector<int>{0, 4, 8} && first.batches()[1].kv_len() == 4,
+          "B can spend its full chunk on the second block");
+    scheduler.update_from_output(first, ModelOutput{{{a, {}, std::nullopt}, {b, {}, std::nullopt}}}, results);
+
+    // 次轮 A 命中 B 刚写完的第二块，两条请求都只算最后一个 token。
+    const auto last = scheduler.schedule(results);
+    const auto& batch = last.batches();
+    Check(last.cu_seqlens_q() == std::vector<int>{0, 1, 2} && batch[0].kv_len() == 8 && batch[1].kv_len() == 8 &&
+              batch[0].block_addresses().at(1) == batch[1].block_addresses().at(1),
+          "A reuses the second block published by B between chunks");
+    scheduler.update_from_output(last, ModelOutput{{{a, {}, 11}, {b, {}, 12}}}, results);
+    Check(!scheduler.has_unfinished_requests(), "both requests finish after their private tails");
+}
+
+void CheckChunkedReplay() {
+    Scheduler scheduler(SchedulerConfig{2, 6, 3}, MakeBlockManagerConfig(2));
+    std::vector<RequestResult> results;
+    const auto a = scheduler.add_request({1, 2, 3}, 3).req_id.value();
+    const auto b = scheduler.add_request({11, 12, 13}, 3).req_id.value();
+    scheduler.update_from_output(scheduler.schedule(results), ModelOutput{{{a, {}, 4}, {b, {}, 14}}}, results);
+    scheduler.update_from_output(scheduler.schedule(results), ModelOutput{{{a, {}, 5}, {b, {}, 15}}}, results);
+
+    // 两个块都已写满。A 需要新块，抢占 B 并覆盖它的前缀。
+    const auto decode = scheduler.schedule(results);
+    Check(results.size() == 1 && results[0].req_id == b && results[0].status == RequestStatus::kWaiting,
+          "A preempts B at the block boundary");
+    scheduler.update_from_output(decode, ModelOutput{{{a, {}, 6}}}, results);
+
+    const auto replay = scheduler.schedule(results);
+    Check(replay.cu_seqlens_q() == std::vector<int>{0, 3} && !replay.batches()[0].need_sample(),
+          "the original prompt alone does not complete replay");
+    scheduler.update_from_output(replay, ModelOutput{{{b, {}, std::nullopt}}}, results);
+    Check(results.size() == 1 && !results[0].token_id, "replay must not emit another token");
+    const auto tail = scheduler.schedule(results);
+    Check(tail.cu_seqlens_q() == std::vector<int>{0, 2} && tail.batches()[0].is_prefill() &&
+              tail.batches()[0].kv_len() == 3 && tail.batches()[0].need_sample(),
+          "recomputing multiple generated tokens is still prefill");
+    const auto* tokens = static_cast<const std::int32_t*>(tail.batches()[0].input_ids().data_ptr());
+    Check(tokens[0] == 14 && tokens[1] == 15, "replay must preserve the original generated tokens");
+    scheduler.update_from_output(tail, ModelOutput{{{b, {}, 16}}}, results);
+    Check(!scheduler.has_unfinished_requests() && results.size() == 1 && results.front().token_id == 16,
+          "replay must not extend the generation limit");
+}
+
+void CheckPreemptedPrefill() {
+    Scheduler scheduler(SchedulerConfig{2, 4, 3}, MakeBlockManagerConfig(2));
+    std::vector<RequestResult> results;
+    const auto a = scheduler.add_request({1, 2, 3}, 3).req_id.value();
+    scheduler.update_from_output(scheduler.schedule(results), ModelOutput{{{a, {}, 4}}}, results);
+
+    // B 只完成首个 chunk，尚未采样。下一轮 A 需要它的块。
+    const auto b = scheduler.add_request({11, 12, 13, 14, 15}, 0).req_id.value();
+    scheduler.update_from_output(scheduler.schedule(results), ModelOutput{{{a, {}, 5}, {b, {}, std::nullopt}}}, results);
+    Check(results.size() == 2 && results[1].req_id == b && !results[1].token_id, "B starts prefill without sampling");
+    Check(results[1].cached_prompt_tokens == 0, "B reports a cache miss on its first chunk");
+    const auto decode = scheduler.schedule(results);
+    Check(results.size() == 1 && results[0].req_id == b && results[0].status == RequestStatus::kWaiting,
+          "decode can preempt an unfinished prefill");
+    scheduler.update_from_output(decode, ModelOutput{{{a, {}, 6}}}, results);
+
+    const auto replay = scheduler.schedule(results);
+    Check(replay.cu_seqlens_q() == std::vector<int>{0, 3} && replay.batches()[0].kv_len() == 0,
+          "B restarts from the first chunk after losing its partial block");
+    scheduler.update_from_output(replay, ModelOutput{{{b, {}, std::nullopt}}}, results);
+    Check(!results.back().cached_prompt_tokens, "preemption before sampling must not report the prefix twice");
+    scheduler.update_from_output(scheduler.schedule(results), ModelOutput{{{b, {}, std::nullopt}}}, results);
+    Check(!scheduler.has_unfinished_requests(), "prefill-only replay must finish after the final chunk");
 }
 
 void CheckOversizedPrefill() {
@@ -648,6 +786,11 @@ int main() {
         CheckBatchPrefixPriority();
         CheckUncommittedPrefix();
         CheckSchedulerTokenBudget();
+        CheckChunkedPrefillOrder();
+        CheckChunkedPrefixSharing();
+        CheckPrefixHitBetweenChunks();
+        CheckChunkedReplay();
+        CheckPreemptedPrefill();
         CheckOversizedPrefill();
         CheckSchedulerUpdateFromOutput();
         CheckSchedulerEos();
