@@ -31,11 +31,10 @@ inline mtensor::BlockManagerConfig MakeGPTBlockManagerConfig(const mtensor::Infe
 }
 
 inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenizer& tokenizer,
-                                              const std::string& prompt, const mtensor::InferenceConfig& inference,
+                                              std::vector<mtensor::Tokenizer::TokenId> tokens, const mtensor::InferenceConfig& inference,
                                               const mtensor::SamplingConfig& sampling_config, std::mt19937& rng) {
     using namespace mtensor;
-    NogradNode no_grad;
-    auto tokens = tokenizer.encode(prompt);
+    NoGradGuard no_grad;
     const std::size_t prompt_length = tokens.size();
     if (prompt_length == 0) {
         std::cerr << "Enter a prompt\n";
@@ -72,6 +71,10 @@ inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mt
             }
             const auto& item = input.batches().front();
             const Tensor logits = model.forward(input);
+            if (!item.need_sample()) {
+                scheduler.update_from_output(input, ModelOutput{{{item.req_id().value(), {}, std::nullopt}}}, results);
+                continue;
+            }
             const Tensor last = logits[logits.size(0) - 1].to(Dtype::kFloat32).to(Device::kCPU);
             const auto* scores = static_cast<const float*>(last.data_ptr());
             const float max_score = *std::max_element(scores, scores + vocab);

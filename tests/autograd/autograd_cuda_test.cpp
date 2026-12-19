@@ -628,6 +628,16 @@ void TestTransfer(Device source, Device destination) {
     loss.backward();
     CheckScalarGradient(x, 6.0f);
     Check(EnableGrad(), "backward must restore gradient recording");
+    Tensor old_loss = x.mean();
+    x.to_(destination);
+    bool rejected = false;
+    try {
+        old_loss.backward();
+    } catch (const std::logic_error&) {
+        rejected = true;
+    }
+    Check(rejected && x.grad().device() == destination, "A transfer must invalidate the old backward graph");
+    CheckScalarGradient(x, 6.0f);
 }
 
 void TestTransferChain() {

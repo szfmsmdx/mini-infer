@@ -4,6 +4,8 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "gpt_cli.h"
 #include "gpt_generate.h"
@@ -34,35 +36,40 @@ int main(int argc, char** argv) {
         }
         auto model = LoadCausalLM(model_config, inference.device);
         std::mt19937 rng(1338);
-        if (!initial_prompt.empty()) {
-            const auto generated = GenerateGPT(*model, *tokenizer, initial_prompt, inference, sampling_config, rng);
-            if (!generated) return 1;
-            std::cout << *generated << '\n';
-            return 0;
-        }
-
         const auto context = std::min<std::size_t>(inference.max_seq_len, common_model_config.context_length);
-        std::string history;
-        std::cout << "Enter an English prompt. Type /quit to exit.\n";
+        std::vector<ChatMessage> history;
+        const auto reply = [&](const std::string& prompt) {
+            auto messages = history;
+            messages.push_back({"user", prompt});
+            // 超出窗口时按完整轮次移除历史，避免截断角色标记。
+            std::vector<Tokenizer::TokenId> tokens;
+            for (;;) {
+                tokens = tokenizer->encode(tokenizer->apply_chat_template(messages));
+                if (tokens.size() <= context) break;
+                if (messages.size() == 1) throw std::invalid_argument("Message exceeds the context limit");
+                messages.erase(messages.begin(), messages.begin() + 2);
+            }
+            const auto generated = GenerateGPT(*model, *tokenizer, std::move(tokens), inference, sampling_config, rng);
+            if (!generated) return false;
+            messages.push_back({"assistant", *generated});
+            history = std::move(messages);
+            std::cout << *generated << '\n';
+            return true;
+        };
+        if (!initial_prompt.empty()) return reply(initial_prompt) ? 0 : 1;
+
+        std::cout << "Enter a message. Type /quit to exit.\n";
         for (std::string prompt; std::cout << "> " && std::getline(std::cin, prompt);) {
             if (prompt == "/quit") break;
             if (prompt.empty()) continue;
             try {
-                const std::string input = history + prompt;
-                const auto generated = GenerateGPT(*model, *tokenizer, input, inference, sampling_config, rng);
-                if (!generated) continue;
-                history = input + *generated;
-                const auto ids = tokenizer->encode(history);
-                if (ids.size() > context) {
-                    history = tokenizer->decode({ids.end() - context, ids.end()});
-                }
-                std::cout << *generated << '\n';
+                reply(prompt);
             } catch (const std::invalid_argument& error) {
                 std::cerr << error.what() << '\n';
             }
         }
     } catch (const std::exception& error) {
-        std::cerr << "GPT generation failed: " << error.what() << '\n';
+        std::cerr << "Chat failed: " << error.what() << '\n';
         return 1;
     }
 }

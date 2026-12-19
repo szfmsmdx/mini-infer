@@ -534,6 +534,62 @@ void TestToDtype() {
     Check(threw, "Unsupported dtype conversion must throw std::invalid_argument");
 }
 
+void TestInPlaceTo() {
+    Tensor source = mtensor::full({2}, 3.0f, Dtype::kFloat32);
+    source.requires_grad_(true);
+    Tensor alias = source;
+    Tensor converted = source.to(Dtype::kBFloat16);
+    const auto node = converted.grad_node();
+    Check(node && !converted.shares_storage(source) && source.dtype() == Dtype::kFloat32,
+          "to must build a separate differentiable result");
+    bool threw = false;
+    try {
+        converted.to_(Dtype::kFloat32);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Check(threw && converted.grad_node() == node && converted.dtype() == Dtype::kBFloat16,
+          "A rejected non-leaf to_ must leave the graph intact");
+    converted.backward(mtensor::full({2}, 2.0f, Dtype::kBFloat16));
+
+    const auto version = source.version();
+    const auto* data = source.data_ptr();
+    Check(&source.to_(Device::kCPU) == &source && source.version() == version && source.data_ptr() == data,
+          "Same-device to_ must preserve the storage and version");
+    Tensor old_view = source.detach();
+    Tensor grad = source.grad();
+    Check(&source.to_(Device::kCPU, Dtype::kBFloat16) == &source && alias.shares_storage(source) &&
+              alias.dtype() == Dtype::kBFloat16 && alias.version() == version + 1,
+          "to_ must update shared handles exactly once");
+    Check(alias.requires_grad() && !alias.grad_node() && grad.dtype() == Dtype::kBFloat16 && grad.shares_storage(alias.grad()),
+          "to_ must convert the accumulated gradient without building a graph");
+    old_view.zero_();
+    Check(source.version() == version + 1, "Writes to old storage must not change the new version");
+    threw = false;
+    try {
+        source.to_(Dtype::kInt32);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Check(threw && source.version() == version + 1 && alias.dtype() == Dtype::kBFloat16 && grad.dtype() == Dtype::kBFloat16,
+          "A failed conversion must preserve the tensor and its gradient");
+    alias.to_(Dtype::kFloat16).to_(Dtype::kFloat32);
+    Check(source.dtype() == Dtype::kFloat32 && grad.dtype() == Dtype::kFloat32, "to_ round trip lost the dtype");
+    CheckValues<float>(source, {3, 3});
+    CheckValues<float>(grad, {2, 2});
+
+    const auto convert_empty = [](Tensor& tensor) {
+        tensor.to_(Dtype::kFloat16);
+        Check(tensor.empty() && tensor.dtype() == Dtype::kFloat16, "to_ must keep an empty Tensor empty");
+    };
+    Tensor empty;
+    convert_empty(empty);
+    Tensor owner(std::move(source));
+    convert_empty(source);
+    Check(owner.dtype() == Dtype::kFloat32, "Converting a moved-from Tensor must not affect its former data");
+    CheckValues<float>(owner, {3, 3});
+}
+
 void CheckPrinted16(Dtype dtype, std::uint16_t bits, double expected) {
     Tensor scalar(&bits, {}, dtype);
     // 用 double 解析，避免 BF16 很小的数在 stof 中触发下溢错误。
@@ -654,6 +710,7 @@ int main() {
         TestErrors();
         TestToCPU();
         TestToDtype();
+        TestInPlaceTo();
         TestPrintAndDecode();
         TestNarrow();
         std::cout << "Tensor CPU tests passed\n";

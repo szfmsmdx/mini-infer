@@ -112,6 +112,41 @@ Tensor Tensor::to(Dtype dtype) const {
     return result;
 }
 
+Tensor& Tensor::to_(Device device) {
+    return to_(device, dtype());
+}
+
+Tensor& Tensor::to_(Dtype dtype) {
+    return to_(device(), dtype);
+}
+
+Tensor& Tensor::to_(Device device, Dtype dtype) {
+    if (device == this->device() && dtype == this->dtype()) return *this;
+    if (grad_node()) throw std::invalid_argument("Tensor::to_ requires a leaf tensor");
+
+    NoGradGuard no_grad;
+    auto converted = to(device);
+    // 现有 cast 内核通过 FP32 在两种半精度之间转换。
+    if ((this->dtype() == Dtype::kFloat16 && dtype == Dtype::kBFloat16) ||
+        (this->dtype() == Dtype::kBFloat16 && dtype == Dtype::kFloat16)) {
+        converted = converted.to(Dtype::kFloat32);
+    }
+    if (converted.dtype() != dtype) converted = converted.to(dtype);
+    if (!impl_) {
+        // 移动后的空句柄没有共享的 TensorImpl。
+        *this = std::move(converted);
+        return *this;
+    }
+    if (has_grad()) grad().to_(device, dtype);
+
+    // 保留共享句柄的身份。旧视图的前向快照失效，新存储从此独立计数。
+    update_version();
+    *converted.impl_->version = version();
+    converted.impl_->autograd_meta = std::move(impl_->autograd_meta);
+    *impl_ = std::move(*converted.impl_);
+    return *this;
+}
+
 Tensor Tensor::clone() const {
     /*
     使用示例:

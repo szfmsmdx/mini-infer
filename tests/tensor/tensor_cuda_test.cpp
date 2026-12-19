@@ -438,6 +438,28 @@ void TestTo() {
     Check(empty.empty() && empty.device() == Device::kCPU, "Empty return to CPU failed");
 }
 
+void TestInPlaceTransfer() {
+    const float input[] = {1, -2, 3, 4};
+    Tensor tensor(input, {2, 2}, Dtype::kFloat32);
+    Tensor alias = tensor;
+    Tensor row = tensor[1];
+    Check(&tensor.to_(Device::kCUDA) == &tensor && alias.device() == Device::kCUDA &&
+              alias.dtype() == Dtype::kFloat32 && alias.shape() == std::vector<int>({2, 2}),
+          "In-place CUDA transfer must update copied handles");
+    CheckValues<float>(alias, {1, -2, 3, 4});
+    Check(&alias.to_(Dtype::kBFloat16) == &alias && tensor.dtype() == Dtype::kBFloat16 &&
+              tensor.device() == Device::kCUDA && tensor.shares_storage(alias),
+          "In-place cast through a copy must update the original CUDA Tensor");
+    Check(row.device() == Device::kCPU && row.dtype() == Dtype::kFloat32 &&
+              std::memcmp(row.data_ptr(), input + 2, 2 * sizeof(float)) == 0,
+          "Existing views must retain the original CPU storage");
+    row.zero_();
+    Check(&tensor.to_(Device::kCPU, Dtype::kFloat32) == &tensor && alias.device() == Device::kCPU &&
+              alias.dtype() == Dtype::kFloat32 && alias.shape() == std::vector<int>({2, 2}) &&
+              std::memcmp(alias.data_ptr(), input, sizeof(input)) == 0,
+          "Combined transfer and cast must preserve values independently of the old view");
+}
+
 void TestToViewsAndLifetime() {
     float input[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
     Tensor cpu(input, {2, 2, 3}, Dtype::kFloat32);
@@ -649,6 +671,7 @@ int main() {
         TestStridedOperations();
         TestPrint();
         TestTo();
+        TestInPlaceTransfer();
         TestToViewsAndLifetime();
         TestToEmptyMetadata();
         TestToRawValues();

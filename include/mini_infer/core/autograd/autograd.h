@@ -43,13 +43,18 @@ public:
     virtual std::vector<Tensor> backward(const Tensor& output_grad) = 0;
 
     std::vector<Tensor> inputs;   // 本次前向的输入
-    // 保存图的输入边，并记下每个输入在本次前向时是否需要梯度。
+    // 保存前向时的输入类型、设备和梯度需求。
     void record_inputs(std::vector<Tensor> values);
-    // 手动设置 inputs 的旧节点没有掩码时，默认保留全部输入梯度。
+    void check_inputs() const;
     bool needs_input_grad(std::size_t index) const;
 
 private:
-    std::vector<bool> input_needs_grad_;  // 与 inputs 一一对应
+    struct InputState {
+        Dtype dtype;
+        Device device;
+        bool needs_grad;
+    };
+    std::vector<InputState> input_states_;
 };
 
 // 检查当前 Autograd 是否支持该 dtype，支持时返回 true。

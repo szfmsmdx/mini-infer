@@ -198,7 +198,7 @@ void CheckBackwardEngine() {
         }
         Tensor malformed = MakeScalarTensor(1);
         auto node = std::make_shared<TestNode>();
-        node->inputs = {leaf};
+        node->record_inputs({leaf});
         malformed.set_grad_node(node);
         CheckThrows<std::logic_error>([&] { malformed.backward(); });
         if (!EnableGrad()) throw std::runtime_error("Exception failed to restore recording");
@@ -209,6 +209,17 @@ void TestInplaceVersions() {
     auto require = [](bool condition, const char* message) {
         if (!condition) throw std::runtime_error(message);
     };
+    {
+        Tensor input = full({2}, 1.0f, Dtype::kBFloat16);
+        input.requires_grad_(true);
+        Tensor loss = input.mean();
+        loss.requires_grad_(true);
+        input.to_(Dtype::kFloat32);
+        CheckThrows<std::logic_error>([&] { loss.backward(); });
+        require(!input.has_grad() && !loss.has_grad(), "A stale graph must fail before accumulating any gradient");
+        input.mean().backward();
+        CheckFloatValues(input.grad(), {0.5f, 0.5f});
+    }
     auto rejects_modified = [&require](Tensor loss) {
         bool rejected = false;
         try { loss.backward(); }

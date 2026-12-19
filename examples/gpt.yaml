@@ -1,31 +1,26 @@
 model_spec:
   base_model:
-    # 相对路径由启动调用方按本文件所在目录解析。
-    model_dir: "../build/gpt-bpe-run/gpt_final"
-    vocab_size: 2048  # 必须与 模型的实际词表大小一致。
-    context_length: 32
-    channels: 48
-    heads: 4
-    layers: 2
-    # 不指定时使用 模型目录内的 tokenizer。
-    # tokenizer_dir: "../models/gpt-tokenizer"
+    # 模型结构、权重和 Hugging Face 分词器均从此目录加载。
+    model_dir: "../build/models/SmolLM2-135M-Instruct"
 
 setting:
-  device: cpu
+  device: cuda
+  max_seq_len: 512
   scheduler:
-    max_batch_size: 4  # 一次前向最多处理的序列数。
-    max_batched_tokens: 64  # 一次前向的输入 token 总数上限，不含已缓存的前缀。
-    # chunk_size: 16  # 每条请求每轮最多计算的 prefill token 数，默认关闭分块。
+    max_batch_size: 1
+    max_batched_tokens: 512
     block_manager:
       block_size: 16  # 每个 KV 块容纳的 token 数。
-      kv_cache_ratio: 0.01  # 小模型 CPU 示例：扣除 prefill 峰值后的可用内存，取 1% 给 KV。
+      kv_cache_ratio: 0.05
   generation:
-    max_new_token: 16  # 请求没有指定时的默认值。
+    max_new_token: 64
 
 training:
   corpus: "../build/gpt-data/input.txt"
-  log: "../build/gpt-bpe-run/train_gpt.log"
-  steps: 20000
-  learning_rate: 0.001
+  output_dir: "../build/smollm-run/checkpoint"
+  log: "../build/smollm-run/train_gpt.log"
+  sequence_length: 32  # 训练窗口独立于模型的最大上下文。
+  steps: 10
+  learning_rate: 0.00001
   beta1: 0.9
   beta2: 0.99

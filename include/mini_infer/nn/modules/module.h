@@ -4,6 +4,7 @@
 #include <functional>
 #include <iosfwd>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -26,6 +27,11 @@ public:
     Tensor operator()(const Tensor& x) { return forward(x); }
     const std::string& name() const noexcept { return name_; }
     Dtype dtype() const noexcept { return dtype_; }
+
+    // 创建优化器前逐个迁移参数和已有梯度。中途失败时，已迁移的参数保留新状态。
+    Module& to_(Device device);
+    virtual Module& to_(Dtype dtype);
+    virtual Module& to_(Device device, Dtype dtype);
 
     // 只返回直接子模块，不包含参数。
     const std::vector<NamedChild>& named_children() const noexcept { return children_; }
@@ -60,6 +66,7 @@ protected:
     }
 
 private:
+    Module& convert(std::optional<Device> device, std::optional<Dtype> dtype);
     void register_child(std::string name, std::shared_ptr<Module> child);
     void check_registration_name(const std::string& name) const;
 

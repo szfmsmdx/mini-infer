@@ -19,12 +19,10 @@ public:
 
     // 按 cu_seqlens_q() 的顺序返回 [total_tokens, V]。
     Tensor forward(const ModelInput& input) override;
-    ModelConfig config() const override { return config_; }
 
 private:
     GPT(GPTConfig config, Device device, std::mt19937 rng);
 
-    GPTConfig config_;
     std::shared_ptr<Embedding> token_embedding_;
     std::vector<std::shared_ptr<SimpleDecoderLayer>> decoder_layers_;
     std::shared_ptr<RMSNorm> final_norm_;

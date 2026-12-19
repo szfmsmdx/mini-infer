@@ -1,5 +1,7 @@
 #include <memory>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "mini_infer/nn/models/llama.h"
@@ -66,9 +68,10 @@ private:
     std::shared_ptr<Linear> q_, k_, v_, o_, gate_, up_, down_;
 };
 
-Llama::Llama(LlamaConfig config, Device device)
-    : CausalLM("Llama", {}, config.dtype), config_(config) {
-    config_.validate();
+Llama::Llama(LlamaConfig model_config, Device device)
+    : CausalLM("Llama", std::move(model_config)) {
+    const auto& config = std::get<LlamaConfig>(this->config());
+    config.validate();
     auto model = register_module("model", std::make_shared<ModuleGroup>("LlamaModel", dtype()));
     embed_tokens_ = model->register_module("embed_tokens", std::make_shared<Embedding>(config.vocab_size, config.channels, device, dtype()));
     auto layers = model->register_module("layers", std::make_shared<ModuleGroup>("DecoderLayers", dtype()));
@@ -83,11 +86,12 @@ Llama::Llama(LlamaConfig config, Device device)
 
 Tensor Llama::forward(const ModelInput& input) {
     profile::Scope trace(profile::Tag::Forward);
-    auto x = embed_tokens_->forward(input.pack_ids(embed_tokens_->weight().device(), config_.context_length));
+    const auto& config = std::get<LlamaConfig>(this->config());
+    auto x = embed_tokens_->forward(input.pack_ids(embed_tokens_->weight().device(), config.context_length));
     std::vector<int> positions;
     positions.reserve(input.batches().size());
     for (const auto& batch : input.batches()) positions.push_back(static_cast<int>(batch.kv_len()));
-    for (const auto& layer : layers_) x = layer->forward(x, input, positions, config_);
+    for (const auto& layer : layers_) x = layer->forward(x, input, positions, config);
     x = norm_->forward(x);
     profile::Scope head(profile::Tag::LMHead);
     // TODO: 推理只需要每条序列的末行 logits 时，在 LM Head 前选行，避免投影整个 prompt。

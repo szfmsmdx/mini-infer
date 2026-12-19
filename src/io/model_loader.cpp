@@ -33,6 +33,10 @@ std::unique_ptr<CausalLM> LoadCausalLM(const ModelConfig& config, Device device)
     return model;
 }
 
+void Model::save(const fs::path& directory) const {
+    SaveModel(directory, *this);
+}
+
 void SaveModel(const fs::path& directory, const Model& model) {
     // 先写完整，再替换同名文件。其他仓库文件不属于本次导出。
     fs::create_directories(directory);

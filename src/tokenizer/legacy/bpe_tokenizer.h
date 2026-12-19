@@ -11,6 +11,7 @@
 
 namespace mtensor {
 
+// 保留早期按语料学习合并规则的实现，不参与库构建。
 class BPETokenizer final : public Tokenizer {
 public:
     using Merge = std::pair<TokenId, TokenId>;
