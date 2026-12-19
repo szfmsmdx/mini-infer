@@ -15,6 +15,11 @@ target_link_libraries(gpt_checkpoint_test PRIVATE mini_infer nlohmann_json::nloh
 target_include_directories(gpt_checkpoint_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME gpt_checkpoint_test COMMAND gpt_checkpoint_test)
 
+add_executable(engine_failure_test inference/engine_failure_test.cpp)
+target_link_libraries(engine_failure_test PRIVATE mini_infer)
+target_include_directories(engine_failure_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME engine_failure_test COMMAND engine_failure_test)
+
 add_executable(gpt_generate_test models/gpt_generate_test.cpp)
 target_link_libraries(gpt_generate_test PRIVATE mini_infer)
 target_include_directories(gpt_generate_test PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/examples/nanogpt)
@@ -25,6 +30,15 @@ if(BUILD_SERVER)
     target_link_libraries(online_inference_test PRIVATE mini_infer_http)
     add_test(NAME online_inference_test COMMAND online_inference_test)
     set_tests_properties(online_inference_test PROPERTIES TIMEOUT 60)
+
+    # 离线示例复用在线测试的小模型：a、b 重复自身，c 立即生成 EOS。
+    add_test(NAME offline_checkpoint COMMAND online_inference_test --write-checkpoint offline_model)
+    set_tests_properties(offline_checkpoint PROPERTIES FIXTURES_SETUP offline_model)
+    add_test(NAME offline_inference_test COMMAND offline_inference --config offline_model/server.yaml a bb c)
+    set_tests_properties(offline_inference_test PROPERTIES
+        FIXTURES_REQUIRED offline_model
+        PASS_REGULAR_EXPRESSION "Prompt: a[\r\n]+Generated: aaa[\r\n]+.*Prompt: bb[\r\n]+Generated: bbb[\r\n]+.*Prompt: c[\r\n]+Generated: [\r\n]")
+
     if(ENABLE_CUDA)
         add_test(NAME online_inference_cuda_test COMMAND online_inference_test cuda)
         set_tests_properties(online_inference_cuda_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)

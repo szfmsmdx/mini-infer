@@ -138,7 +138,7 @@ void AsyncEngine::run([[maybe_unused]] profile::Metrics* metrics) {
         for (const auto& entry : responses) cancel_ids.push_back(entry.first);
         dispatch(engine_.cancel(cancel_ids));
     } catch (const std::exception& error) {
-        // 前向失败后 KV 可能只写入了一部分，停止使用这个 Engine。
+        // 提交、取消或分发失败时，通知所有等待中的请求。
         status = RequestStatus::kError;
         failure = error.what();
         stop();
