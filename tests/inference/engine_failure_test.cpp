@@ -25,7 +25,7 @@ struct FailingGPT : GPT {
 
 // 仅本测试替换静态库中的模型加载函数。
 std::unique_ptr<CausalLM> LoadCausalLM(const ModelConfig& config, Device device) {
-    return std::make_unique<FailingGPT>(std::get<GPTConfig>(config), device);
+    return std::make_unique<FailingGPT>(dynamic_cast<const GPTConfig&>(config), device);
 }
 
 } // namespace mtensor

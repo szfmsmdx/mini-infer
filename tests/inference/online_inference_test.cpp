@@ -80,7 +80,7 @@ void CheckAsyncEngine(const fs::path& config_path, profile::Metrics& metrics) {
     const auto root = ReadYamlConfig(config_path);
     const auto inference_config = LoadInferenceConfig(GetNode(root, "setting"));
     const auto model_config = LoadModelConfig(GetNode(root, "model_spec"), config_path);
-    AsyncEngine engine(inference_config, model_config, &metrics);
+    AsyncEngine engine(inference_config, *model_config, &metrics);
     Check(engine.is_running(), "Engine ready for requests after startup");
     const auto slow = engine.submit({1}, 3);
     const auto other = ReadAll(engine.submit({2}, 1));

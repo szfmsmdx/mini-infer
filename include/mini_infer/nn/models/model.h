@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
 #include <string>
 
 #include "mini_infer/config/model_config/model_config.h"
@@ -12,7 +13,7 @@ namespace mtensor {
 class Model : public Module {
 public:
     // 模型持有配置，返回的只读引用随 to_() 同步反映当前精度。
-    const ModelConfig& config() const noexcept { return config_; }
+    const ModelConfig& config() const noexcept { return *config_; }
 
     using Module::to_;
     Model& to_(Dtype dtype) override;
@@ -23,10 +24,10 @@ public:
     void save(const std::filesystem::path& directory) const;
 
 protected:
-    Model(std::string name, ModelConfig config);
+    Model(std::string name, std::unique_ptr<ModelConfig> config);
 
 private:
-    ModelConfig config_;
+    std::unique_ptr<ModelConfig> config_;
 };
 
 class CausalLM : public Model {

@@ -9,7 +9,7 @@
 #include "inference/block_manager.h"
 #include "core/runtime/memory.h"
 #include "mini_infer/config/inference_config/inference_config.h"
-#include "mini_infer/config/model_config/common_model_config.h"
+#include "mini_infer/config/model_config/model_config.h"
 
 namespace mtensor {
 namespace {
@@ -63,10 +63,10 @@ bool Block::is_pinned() const noexcept {
 }
 
 // ----------------------------- Block Manager -----------------------------
-BlockManagerConfig::BlockManagerConfig(const InferenceConfig& inference_config, const CommonModelConfig& model_config,
+BlockManagerConfig::BlockManagerConfig(const InferenceConfig& inference_config, const ModelConfig& model_config,
                                        std::size_t budget_bytes)
     : block_size(inference_config.cache_config.block_size), budget_bytes(budget_bytes), num_layers(model_config.layers),
-      kv_width(model_config.num_key_value_heads * model_config.head_dim), device(inference_config.device) {}
+      kv_width(model_config.kv_width()), device(inference_config.device) {}
 
 BlockManager::BlockManager(const BlockManagerConfig& config)
     : device_(config.device), block_stride_bytes_(AlignBlockSize(device_, BlockBytes(config))),

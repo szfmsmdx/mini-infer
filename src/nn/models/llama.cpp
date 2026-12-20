@@ -1,7 +1,6 @@
 #include <memory>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "mini_infer/nn/models/llama.h"
@@ -29,7 +28,7 @@ public:
         : Module("LlamaDecoderLayer", {}, config.dtype), layer_(layer) {
         const int hidden = config.channels;
         const int q_dim = config.heads * config.head_dim;
-        const int kv_dim = config.num_key_value_heads * config.head_dim;
+        const int kv_dim = config.kv_width();
         const int intermediate = config.intermediate_size;
         input_norm_ = register_module("input_layernorm", std::make_shared<RMSNorm>(hidden, config.rms_norm_eps, device, dtype()));
         post_norm_ = register_module("post_attention_layernorm", std::make_shared<RMSNorm>(hidden, config.rms_norm_eps, device, dtype()));
@@ -69,9 +68,8 @@ private:
 };
 
 Llama::Llama(LlamaConfig model_config, Device device)
-    : CausalLM("Llama", std::move(model_config)) {
-    const auto& config = std::get<LlamaConfig>(this->config());
-    config.validate();
+    : CausalLM("Llama", std::make_unique<LlamaConfig>(std::move(model_config))) {
+    const auto& config = static_cast<const LlamaConfig&>(this->config());
     auto model = register_module("model", std::make_shared<ModuleGroup>("LlamaModel", dtype()));
     embed_tokens_ = model->register_module("embed_tokens", std::make_shared<Embedding>(config.vocab_size, config.channels, device, dtype()));
     auto layers = model->register_module("layers", std::make_shared<ModuleGroup>("DecoderLayers", dtype()));
@@ -86,7 +84,7 @@ Llama::Llama(LlamaConfig model_config, Device device)
 
 Tensor Llama::forward(const ModelInput& input) {
     profile::Scope trace(profile::Tag::Forward);
-    const auto& config = std::get<LlamaConfig>(this->config());
+    const auto& config = static_cast<const LlamaConfig&>(this->config());
     auto x = embed_tokens_->forward(input.pack_ids(embed_tokens_->weight().device(), config.context_length));
     std::vector<int> positions;
     positions.reserve(input.batches().size());

@@ -5,12 +5,12 @@
 #include <nlohmann/json.hpp>
 
 #include "mini_infer/config/inference_config/sampling_config.h"
-#include "mini_infer/config/model_config/common_model_config.h"
+#include "mini_infer/config/model_config/model_config.h"
 #include "config/model_config/config_json.h"
 
 namespace mtensor {
 
-SamplingConfig SamplingConfig::load_from_model(const CommonModelConfig& model_config) {
+SamplingConfig SamplingConfig::load_from_model(const ModelConfig& model_config) {
     SamplingConfig config{model_config.eos_token_ids};
     const auto path = model_config.model_dir / "generation_config.json";
     if (!std::filesystem::exists(path)) return config;

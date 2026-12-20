@@ -1,23 +1,23 @@
 #include <utility>
-#include <variant>
 
 #include "mini_infer/nn/models/model.h"
 
 namespace mtensor {
 
-Model::Model(std::string name, ModelConfig config)
-    : Module(std::move(name), {}, std::visit([](const auto& value) { return value.dtype; }, config)),
-      config_(std::move(config)) {}
+Model::Model(std::string name, std::unique_ptr<ModelConfig> config)
+    : Module(std::move(name), {}, config->dtype), config_(std::move(config)) {
+    config_->validate();
+}
 
 Model& Model::to_(Dtype dtype) {
     Module::to_(dtype);
-    std::visit([dtype](auto& config) { config.dtype = dtype; }, config_);
+    config_->dtype = dtype;
     return *this;
 }
 
 Model& Model::to_(Device device, Dtype dtype) {
     Module::to_(device, dtype);
-    std::visit([dtype](auto& config) { config.dtype = dtype; }, config_);
+    config_->dtype = dtype;
     return *this;
 }
 

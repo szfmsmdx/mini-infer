@@ -19,18 +19,17 @@ namespace mtensor {
 
 Worker::Worker(const InferenceConfig& inference_config, const ModelConfig& model_config)
     : inference_config_(inference_config) {
-    const auto common = GetCommonModelConfig(model_config);
-    sampling_config_ = SamplingConfig::load_from_model(common);
+    sampling_config_ = SamplingConfig::load_from_model(model_config);
     model_ = LoadCausalLM(model_config, inference_config.device);
-    logits_buffer_ = Tensor({static_cast<int>(inference_config.scheduler_config.max_batch_size), common.vocab_size},
+    logits_buffer_ = Tensor({static_cast<int>(inference_config.scheduler_config.max_batch_size), model_config.vocab_size},
                             Dtype::kFloat32, inference_config.device);
-    profile::RegisterLayers(common.layers);
+    profile::RegisterLayers(model_config.layers);
 }
 
 std::size_t Worker::profile_run() {
     profile::Scope probe(profile::Tag::KVProbe);
     // 先按满批估算：每条序列取有效上下文长度，试跑的总 token 数不能超过 ModelInput 的 int 范围。
-    const auto context_length = GetCommonModelConfig(model_->config()).context_length;
+    const auto context_length = model_->config().context_length;
     const auto prefill_len = std::min<std::size_t>(inference_config_.max_seq_len, context_length);
     const auto max_batch_size = logits_buffer_.size(0);
     const auto max_batched_tokens = inference_config_.scheduler_config.max_batched_tokens;

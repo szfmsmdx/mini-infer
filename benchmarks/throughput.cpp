@@ -111,7 +111,7 @@ void Throughput(const Config& config) {
     const auto& spec = config.workload;
     if (config.mode != "continuous" && spec["fixed"]) fixed = FixedCases(spec["fixed"]);
     if (config.mode != "fixed" && spec["continuous"]) {
-        continuous = ContinuousCases(spec["continuous"], config.inference.ignore_eos);
+        continuous = ContinuousCases(spec["continuous"], config.inference_config.ignore_eos);
     }
     if (fixed.empty() && continuous.empty()) throw std::invalid_argument("No matching throughput workload");
     const auto batches = RunModelBench(config, fixed, true);

@@ -23,20 +23,19 @@ int main(int argc, char** argv) {
         const auto root = ReadYamlConfig(config_path);
         const auto model_spec = GetNode(root, "model_spec");
         const auto base = GetNode(model_spec, "base_model");
-        const auto inference = LoadInferenceConfig(GetNode(root, "setting"));
+        const auto inference_config = LoadInferenceConfig(GetNode(root, "setting"));
         const auto model_config = LoadModelConfig(model_spec, config_path);
-        const auto common_model_config = GetCommonModelConfig(model_config);
-        const auto sampling_config = SamplingConfig::load_from_model(common_model_config);
+        const auto sampling_config = SamplingConfig::load_from_model(*model_config);
         const auto initial_prompt = root["prompt"].as<std::string>("");
         const auto tokenizer_path = base["tokenizer_dir"] ? ReadPath(base, "tokenizer_dir", config_path)
-                                                          : common_model_config.model_dir;
+                                                          : model_config->model_dir;
         auto tokenizer = LoadTokenizer(tokenizer_path);
-        if (tokenizer->vocab_size() != common_model_config.vocab_size) {
+        if (tokenizer->vocab_size() != model_config->vocab_size) {
             throw std::invalid_argument("Tokenizer vocabulary differs from model config");
         }
-        auto model = LoadCausalLM(model_config, inference.device);
+        auto model = LoadCausalLM(*model_config, inference_config.device);
         std::mt19937 rng(1338);
-        const auto context = std::min<std::size_t>(inference.max_seq_len, common_model_config.context_length);
+        const auto context = std::min<std::size_t>(inference_config.max_seq_len, model_config->context_length);
         std::vector<ChatMessage> history;
         const auto reply = [&](const std::string& prompt) {
             auto messages = history;
@@ -49,7 +48,7 @@ int main(int argc, char** argv) {
                 if (messages.size() == 1) throw std::invalid_argument("Message exceeds the context limit");
                 messages.erase(messages.begin(), messages.begin() + 2);
             }
-            const auto generated = GenerateGPT(*model, *tokenizer, std::move(tokens), inference, sampling_config, rng);
+            const auto generated = GenerateGPT(*model, *tokenizer, std::move(tokens), inference_config, sampling_config, rng);
             if (!generated) return false;
             messages.push_back({"assistant", *generated});
             history = std::move(messages);

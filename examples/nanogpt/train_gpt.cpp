@@ -46,7 +46,7 @@ Tensor BatchLoss(CausalLM& model, const TokenIds& tokens, const std::vector<std:
     }
     const Device device = inference_config.device;
     const auto blocks_per_sequence = (length - 1) / inference_config.cache_config.block_size + 1;
-    const auto model_config = GetCommonModelConfig(model.config());
+    const auto& model_config = model.config();
     BlockManager blocks(MakeGPTBlockManagerConfig(inference_config, model_config, blocks_per_sequence * starts.size()));
     std::vector<ModelInputItem> batches;
     TokenIds targets;
@@ -105,14 +105,14 @@ int main(int argc, char** argv) {
         const auto model_spec = GetNode(root, "model_spec");
         const auto base = GetNode(model_spec, "base_model");
         const auto model_config = LoadModelConfig(model_spec, config_path);
-        const auto config = GetCommonModelConfig(model_config);
+        const auto& config = *model_config;
         auto tokenizer_dir = base["tokenizer_dir"] ? ReadPath(base, "tokenizer_dir", config_path) : config.model_dir;
         if (tokenizer_dir.filename() == "tokenizer_config.json") tokenizer_dir = tokenizer_dir.parent_path();
-        const auto inference = LoadInferenceConfig(GetNode(root, "setting"));
-        const Device device = inference.device;
+        const auto inference_config = LoadInferenceConfig(GetNode(root, "setting"));
+        const Device device = inference_config.device;
         const char* backend = device == Device::kCUDA ? "cuda" : "cpu";
         const auto training = GetNode(root, "training");
-        const auto max_batch_size = inference.scheduler_config.max_batch_size;
+        const auto max_batch_size = inference_config.scheduler_config.max_batch_size;
         const int steps = ReadPositiveInt(training, "steps");
         const int length = ReadPositiveInt(training, "sequence_length");
         if (length > config.context_length) throw std::invalid_argument("Training sequence exceeds the model context");
@@ -144,7 +144,7 @@ int main(int argc, char** argv) {
         }
 
         // 先按 checkpoint 原精度加载。交叉熵和 Adam 使用 FP32。
-        auto model = LoadCausalLM(model_config, device);
+        auto model = LoadCausalLM(config, device);
         model->to_(Dtype::kFloat32);
         Adam optimizer(model->parameters(), GetNode(training, "learning_rate").as<float>(),
                        GetNode(training, "beta1").as<float>(), GetNode(training, "beta2").as<float>());
@@ -161,7 +161,7 @@ int main(int argc, char** argv) {
               << " train_tokens=" << train_end << " val_tokens=" << tokens.size() - train_end;
         training_log << "[INFO] " << start.str() << std::endl;
         std::cout << start.str() << '\n';
-        EvaluateAndLog(training_log, *model, tokens, train_end, length, inference, 0);
+        EvaluateAndLog(training_log, *model, tokens, train_end, length, inference_config, 0);
 
         std::mt19937 rng(1337);
         std::uniform_int_distribution<std::size_t> window(0, train_end - context - 1);
@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
             const auto begin = std::chrono::steady_clock::now();
             optimizer.zero_grad();
             for (auto& start : starts) start = window(rng);
-            Tensor loss = BatchLoss(*model, tokens, starts, length, inference);
+            Tensor loss = BatchLoss(*model, tokens, starts, length, inference_config);
             const float value = ReadLoss(loss);
             if (!std::isfinite(value)) throw std::runtime_error("Training loss is not finite");
             loss.backward();
@@ -185,7 +185,7 @@ int main(int argc, char** argv) {
             training_log << "[INFO] " << stats.str() << std::endl;
             if (step == 1 || step % 20 == 0 || step == steps) std::cout << stats.str() << '\n';
             if (step == steps || step % 200 == 0) {
-                EvaluateAndLog(training_log, *model, tokens, train_end, length, inference, step);
+                EvaluateAndLog(training_log, *model, tokens, train_end, length, inference_config, step);
             }
         }
         model->save(output_dir);
@@ -197,7 +197,7 @@ int main(int argc, char** argv) {
         const TokenIds prompt(tokens.begin(), tokens.begin() + std::min<std::size_t>(10, train_end));
         std::mt19937 sample_rng(1338);
         const auto sampling_config = SamplingConfig::load_from_model(config);
-        const auto generated = GenerateGPT(*model, *tokenizer, prompt, inference, sampling_config, sample_rng);
+        const auto generated = GenerateGPT(*model, *tokenizer, prompt, inference_config, sampling_config, sample_rng);
         if (!generated) return 1;
         const std::string sample = "[test input]: " + tokenizer->decode(prompt) + "\n[test output]: " + *generated;
         training_log << "[INFO] " << sample << std::endl;

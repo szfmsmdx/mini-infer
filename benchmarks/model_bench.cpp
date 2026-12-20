@@ -41,8 +41,8 @@ const char* SkipReason(const ModelCase& test, const InferenceConfig& config, std
 
 ModelResult Measure(const Config& config, const ModelCase& test, bool fixed, Worker& worker,
                     int vocab_size, const std::vector<float*>& pages, std::size_t pages_per_seq) {
-    const auto device = config.inference.device;
-    const auto block_size = config.inference.cache_config.block_size;
+    const auto device = config.inference_config.device;
+    const auto block_size = config.inference_config.cache_config.block_size;
     std::mt19937 rng(config.seed);
     std::uniform_int_distribution<std::int32_t> token(0, vocab_size - 1);
     const auto tokens = [&](std::size_t length) {
@@ -100,17 +100,17 @@ ModelResult Measure(const Config& config, const ModelCase& test, bool fixed, Wor
 
 std::vector<ModelResult> RunModelBench(const Config& config, const std::vector<ModelCase>& cases, bool fixed) {
     if (cases.empty()) return {};
-    const auto model = GetCommonModelConfig(config.model);
-    const auto context = std::min<std::size_t>(config.inference.max_seq_len, model.context_length);
-    Worker worker(config.inference, config.model);
-    BlockManager blocks({config.inference, model, worker.compute_kv_cache_budget()});
+    const auto& model_config = *config.model_config;
+    const auto context = std::min<std::size_t>(config.inference_config.max_seq_len, model_config.context_length);
+    Worker worker(config.inference_config, model_config);
+    BlockManager blocks({config.inference_config, model_config, worker.compute_kv_cache_budget()});
     std::vector<ModelResult> results;
     for (const auto& test : cases) {
         const auto skip = [&](const char* reason) {
             std::cerr << "Skipping prefill=" << test.prefill << " decode=" << test.decode
                       << " depth=" << test.depth << " batch_size=" << test.batch_size << ": " << reason << '\n';
         };
-        if (const auto* reason = SkipReason(test, config.inference, context)) {
+        if (const auto* reason = SkipReason(test, config.inference_config, context)) {
             skip(reason);
             continue;
         }
@@ -120,7 +120,7 @@ std::vector<ModelResult> RunModelBench(const Config& config, const std::vector<M
             skip("insufficient KV cache blocks");
             continue;
         }
-        results.push_back(Measure(config, test, fixed, worker, model.vocab_size,
+        results.push_back(Measure(config, test, fixed, worker, model_config.vocab_size,
                                   blocks.block_addresses(*ids, 0), pages_per_seq));
         for (const auto id : *ids) blocks.release_block(id);
     }

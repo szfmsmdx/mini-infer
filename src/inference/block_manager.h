@@ -15,11 +15,11 @@
 namespace mtensor {
 
 struct InferenceConfig;
-struct CommonModelConfig;
+struct ModelConfig;
 
 struct BlockManagerConfig {
     BlockManagerConfig() = default;
-    BlockManagerConfig(const InferenceConfig& inference_config, const CommonModelConfig& model_config,
+    BlockManagerConfig(const InferenceConfig& inference_config, const ModelConfig& model_config,
                        std::size_t budget_bytes);
 
     std::size_t block_size = 0;   // 每个块容纳的 token 数。
