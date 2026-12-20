@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-#include "mini_infer/tokenizer/bpe_tokenizer.h"
+#include "bpe_tokenizer.h"
 
 namespace mtensor {
 namespace {

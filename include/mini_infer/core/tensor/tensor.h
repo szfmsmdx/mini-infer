@@ -136,6 +136,10 @@ public:
     Tensor clone() const;
     Tensor to(Device device) const;
     Tensor to(Dtype dtype) const;
+    // 原地迁移叶子 Tensor 和已有梯度。拷贝的句柄同步更新，已有视图仍引用原存储。
+    Tensor& to_(Device device);
+    Tensor& to_(Dtype dtype);
+    Tensor& to_(Device device, Dtype dtype);
 
 private:
     friend struct TensorMetadataTestAccess;

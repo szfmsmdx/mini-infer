@@ -11,7 +11,7 @@
 
 namespace mtensor {
 
-// 按语料中出现的字节建词表，token ID 按无符号字节值排序。
+// 保留早期按语料字节建词表的实现，不参与库构建。
 class ByteTokenizer final : public Tokenizer {
 public:
     explicit ByteTokenizer(std::string_view corpus);

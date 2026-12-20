@@ -8,6 +8,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -21,8 +22,8 @@
 #include "mini_infer/config/config_parser.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/nn/models/gpt.h"
-#include "mini_infer/tokenizer/byte_tokenizer.h"
 #include "utils/logger.h"
+#include "../tokenizer/gpt2_fixture.h"
 
 namespace {
 
@@ -51,7 +52,9 @@ fs::path WriteCheckpoint(const fs::path& directory, Device device) {
         }
     }
     model.save(directory / "model");
-    ByteTokenizer("\nabcde\xc2\xa2").save(directory / "tokenizer");
+    // ByteLevel 用 Ċ 表示换行，¢ 和 Â 分别表示单字节 0xA2 和 0xC2。
+    const auto tokenizer = MakeGPT2Tokenizer({{"Ċ", 0}, {"a", 1}, {"b", 2}, {"c", 3}, {"d", 4}, {"e", 5}, {"¢", 6}, {"Â", 7}});
+    tokenizer.save(directory / "tokenizer");
     const auto config_path = directory / "server.yaml";
     const auto ratio = 1048576.0 / static_cast<double>(AvailableDeviceMemoryBytes(device));
     std::ofstream(directory / "profile.yaml") << "metrics: {enabled: true}\n";
@@ -132,9 +135,9 @@ void CheckAsyncEngine(const fs::path& config_path, profile::Metrics& metrics) {
     Check(refused, "A stopped engine cannot accept new requests");
 }
 
-std::string Generate(int port, const std::string& body) {
+std::string Generate(int port, const std::string& body, const char* path = "/generate") {
     httplib::Client client("127.0.0.1", port);
-    const auto response = client.Post("/generate", body, "application/json");
+    const auto response = client.Post(path, body, "application/json");
     Check(response && response->status == 200 && response->get_header_value("Content-Type") == "text/event-stream",
           "Expected a successful SSE response");
     std::istringstream stream(response->body);
@@ -154,6 +157,30 @@ std::string Generate(int port, const std::string& body) {
     }
     Check(done, "Missing done event");
     return text;
+}
+
+void CheckDisconnect(int port, const char* path, const std::string& body) {
+    std::string received;
+    const auto read_first = [&](const char* data, std::size_t length) {
+        received.append(data, length);
+        return received.find("\n\n") == std::string::npos;
+    };
+    const auto aborted = httplib::Client("127.0.0.1", port).Post(path, httplib::Headers{}, body, "application/json", read_first);
+    Check(aborted.error() == httplib::Error::Canceled && received.find("event: text\n") == 0,
+          "Client must cancel after the first complete event");
+    Check(Generate(port, R"({"prompt":"b"})") == "bbb", "Service remains available after errors and disconnects");
+#ifdef ENABLE_METRICS
+    // 单独连接查询，等待调度器处理断连并释放 KV。每个测试服务只中断一次。
+    httplib::Client client("127.0.0.1", port);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    do {
+        const auto metrics = client.Get("/metrics");
+        if (metrics && metrics->body.find("\nmini_infer_requests_cancelled_total 1\n") != std::string::npos &&
+            metrics->body.find("\nmini_infer_kv_blocks_used 0\n") != std::string::npos) return;
+        std::this_thread::sleep_for(10ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    throw std::runtime_error("Client disconnect did not cancel the request");
+#endif
 }
 
 void CheckOnlineMetrics(Server& server, int port) {
@@ -182,15 +209,27 @@ void CheckOnlineMetrics(Server& server, int port) {
 #endif
 }
 
-int CheckServer(const fs::path& config_path) {
+int CheckServer(const fs::path& config_path, void (*check)(Server&, int)) {
     Server server(config_path);
     const int port = server.bind();
     Check(port > 0, "Cannot bind loopback port");
     auto listener = std::async(std::launch::async, [&] { return server.listen(); });
     try {
+        check(server, port);
+    } catch (...) {
+        server.stop();
+        throw;
+    }
+    server.stop();
+    Check(listener.get(), "HTTP listener failed");
+    return port;
+}
+
+int CheckGenerate(const fs::path& config_path) {
+    return CheckServer(config_path, [](Server& server, int port) {
         CheckOnlineMetrics(server, port);
-        auto a = std::async(std::launch::async, Generate, port, R"({"prompt":"a"})");
-        auto b = std::async(std::launch::async, Generate, port, R"({"prompt":"b","max_new_token":2})");
+        auto a = std::async(std::launch::async, Generate, port, R"({"prompt":"a"})", "/generate");
+        auto b = std::async(std::launch::async, Generate, port, R"({"prompt":"b","max_new_token":2})", "/generate");
         Check(a.get() == "aaa" && b.get() == "bb", "Concurrent streams and generation limits");
         Check(Generate(port, R"({"prompt":"c"})").empty(), "EOS must end the stream without text");
         Check(Generate(port, R"({"prompt":"d","max_new_token":2})") == "\xc2\xa2", "UTF-8 across tokens");
@@ -203,7 +242,7 @@ int CheckServer(const fs::path& config_path) {
               "Health endpoint must report a running engine");
         const auto missing = client.Get("/missing");
         Check(missing && missing->status == 404, "Unregistered path must return HTTP 404");
-        for (const auto* body : {"{", "{}", R"({"prompt":""})", R"({"prompt":"z"})",
+        for (const auto* body : {"{", "{}", R"({"prompt":1})", R"({"prompt":""})", R"({"prompt":"z"})",
                                  R"({"prompt":"private-prompt","max_new_token":-1})", R"({"prompt":"a","max_new_token":1.5})"}) {
             const auto response = client.Post("/generate", body, "application/json");
             Check(response && response->status == 400 && nlohmann::json::parse(response->body).contains("error"),
@@ -214,22 +253,46 @@ int CheckServer(const fs::path& config_path) {
         Check(rejected && rejected->body.find("event: error\n") == 0 && rejected->body.find("event: done") == std::string::npos,
               "Engine admission error must terminate only its stream");
 
-        httplib::Client disconnect("127.0.0.1", port);
-        std::string received;
-        const auto aborted = disconnect.Post("/generate", httplib::Headers{}, R"({"prompt":"a","max_new_token":4095})",
-                                             "application/json", [&](const char* data, std::size_t length) {
-                                                 received.append(data, length);
-                                                 return received.find("\n\n") == std::string::npos;
-                                             });
-        Check(!aborted && received.find("event: text\n") == 0, "Client can stop reading after the first event");
-        Check(Generate(port, R"({"prompt":"b"})") == "bbb", "Service remains available after errors and disconnects");
-    } catch (...) {
-        server.stop();
-        throw;
-    }
-    server.stop();
-    Check(listener.get(), "HTTP listener failed");
-    return port;
+        const auto chat = client.Post("/chat", R"({"messages":[{"role":"user","content":"a"}]})", "application/json");
+        Check(chat && chat->status == 400 && nlohmann::json::parse(chat->body).contains("error"),
+              "Chat without a template must not fall back to raw generation");
+        CheckDisconnect(port, "/generate", R"({"prompt":"a","max_new_token":4095})");
+    });
+}
+
+void CheckChat(const fs::path& config_path) {
+    const auto path = config_path.parent_path() / "tokenizer" / "tokenizer_config.json";
+    auto config = nlohmann::json::parse(std::ifstream(path));
+    // 模型重复最后一个 token。用首条消息作为生成前缀，区分模板渲染与直接续写末条消息。
+    config["chat_template"] = "{% for message in messages %}{{ message['content'] }}{% endfor %}"
+                              "{% if add_generation_prompt %}{{ messages[0]['content'] }}{% endif %}";
+    std::ofstream(path) << config.dump();
+    CheckServer(config_path, [](Server&, int port) {
+        const auto body = R"({"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"b"}],"max_new_token":2})";
+        auto history = std::async(std::launch::async, Generate, port, body, "/chat");
+        auto eos = std::async(std::launch::async, Generate, port, R"({"messages":[{"role":"user","content":"c"}]})", "/chat");
+        Check(history.get() == "aa", "Chat must render the history and append the generation prompt");
+        Check(eos.get().empty(), "Chat must stop on EOS without emitting text");
+
+        httplib::Client client("127.0.0.1", port);
+        for (const auto* invalid : {R"({"prompt":"a"})", R"({"messages":{}})", R"({"messages":[]})",
+                                    R"({"messages":[{"content":"a"}]})", R"({"messages":[{"role":1,"content":"a"}]})",
+                                    R"({"messages":[{"role":"user"}]})", R"({"messages":[{"role":"user","content":1}]})",
+                                    R"({"messages":[{"role":"unknown","content":"a"}]})"}) {
+            const auto response = client.Post("/chat", invalid, "application/json");
+            Check(response && response->status == 400 && nlohmann::json::parse(response->body).contains("error"),
+                  "Invalid chat messages must fail before streaming");
+        }
+        // 原文只有 2049 个 token，模板渲染后有 4098 个，超过 4096 的上下文上限。
+        const nlohmann::json message{{"role", "user"}, {"content", std::string(2049, 'a')}};
+        const auto oversized = nlohmann::json{{"messages", {message}}}.dump();
+        const auto rejected = client.Post("/chat", oversized, "application/json");
+        Check(rejected && rejected->status == 200 && rejected->body.find("event: error\n") == 0 &&
+                  rejected->body.find("Prompt exceeds the context limit") != std::string::npos &&
+                  rejected->body.find("event: done") == std::string::npos,
+              "Context admission must count the rendered prompt");
+        CheckDisconnect(port, "/chat", R"({"messages":[{"role":"user","content":"a"}],"max_new_token":4094})");
+    });
 }
 
 void CheckStartup(const fs::path& config_path, Device device) {
@@ -247,7 +310,7 @@ void CheckStartup(const fs::path& config_path, Device device) {
         Check(rejected && log.str().find("Ready at") == std::string::npos && log.str().find("HEALTHY") == std::string::npos,
               "Invalid startup must not announce readiness");
         log.str("");
-        const auto port = CheckServer(config_path);
+        const auto port = CheckGenerate(config_path);
         const auto output = log.str();
         const auto ready = "Ready at http://127.0.0.1:" + std::to_string(port) + "  POST /generate";
         const auto health = "HEALTHY | GET http://127.0.0.1:" + std::to_string(port) + "/health";
@@ -317,6 +380,7 @@ int main(int argc, char* argv[]) {
                   stopped.cancelled == 4,
               "Normal shutdown must publish all cancellations once and mark the engine down");
         CheckStartup(config_path, device);
+        CheckChat(config_path);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         result = 1;

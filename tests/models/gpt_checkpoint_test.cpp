@@ -30,11 +30,12 @@
 #include "mini_infer/io/tokenizer_loader.h"
 #include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/nn/models/llama.h"
-#include "mini_infer/tokenizer/bpe_tokenizer.h"
-#include "mini_infer/tokenizer/byte_tokenizer.h"
+#include "mini_infer/ops/loss_fn.h"
+#include "mini_infer/optim/adam.h"
 #include "core/runtime/memory.h"
 #include "inference/block_manager.h"
 #include "inference/worker.h"
+#include "../tokenizer/gpt2_fixture.h"
 
 namespace {
 
@@ -191,8 +192,31 @@ void CheckConfigDispatch(const fs::path& path) {
     ExpectError("Unsupported model: unknown", [&] { (void)LoadModel(path, Device::kCPU); });
 }
 
+void CheckLlamaTrainingStep(const ModelConfig& config, const ModelInput& input, const Tensor& targets) {
+    auto model = LoadCausalLM(config, kLoadDevice);
+    model->to_(Dtype::kFloat32);
+    const auto parameters = model->parameters();
+    Adam optimizer(parameters);
+    const auto before = parameters.front().detach().clone();
+
+    auto loss = cross_entropy(model->forward(input), targets);
+    const auto host_loss = loss.detach().to(Device::kCPU);
+    Check(std::isfinite(*static_cast<const float*>(host_loss.data_ptr())), "Converted Llama training loss must be finite");
+    loss.backward();
+    for (const auto& parameter : parameters) {
+        const auto grad = parameter.grad();
+        Check(!grad.empty() && grad.dtype() == Dtype::kFloat32 && grad.device() == kLoadDevice,
+              "Llama backward must reach every converted parameter");
+    }
+
+    optimizer.step();
+    const auto delta = parameters.front().detach() - before;
+    const auto squared_norm = (delta * delta).sum().to(Device::kCPU);
+    const auto change = *static_cast<const float*>(squared_norm.data_ptr());
+    Check(std::isfinite(change) && change > 0.0f, "Adam must update the tied Llama embedding");
+}
+
 void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloat32) {
-    NoGradGuard no_grad;
     // 显式 head_dim = 4，不等于 hidden_size / heads = 6。
     const auto config = LlamaConfig::load_from_json({{"vocab_size", 16}, {"max_position_embeddings", 12}, {"hidden_size", 24}, {"num_hidden_layers", 2}, {"num_attention_heads", 4}, {"head_dim", 4}, {"num_key_value_heads", 2}, {"intermediate_size", 32}, {"tie_word_embeddings", tied}, {"torch_dtype", dtype_name(dtype)}});
     const auto common = GetCommonModelConfig(config);
@@ -233,6 +257,14 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
         return ModelInput({{Tensor(ids + start, {count}, Dtype::kInt32, kLoadDevice),
                             static_cast<std::size_t>(start), pages, start != 0}});
     };
+    const auto model_config = LoadModelConfig(directory / "config.json");
+    if (dtype == Dtype::kBFloat16) {
+        // 用同一段 token 错开一位做下一词预测，训练副本不影响后面的推理对照。
+        const Tensor targets(ids + 1, {4}, Dtype::kInt32, kLoadDevice);
+        CheckLlamaTrainingStep(model_config, input(0, 4, full_pages), targets);
+    }
+
+    NoGradGuard no_grad;
     const Tensor logits = model.forward(input(0, 5, full_pages));
     Check(logits.dtype() == dtype, "Llama logits dtype differs from config");
     const Tensor full = logits.to(Dtype::kFloat32).to(Device::kCPU);
@@ -249,7 +281,6 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
 
     // 以 2.5 个 GQA 页为目标，给两次设备内存采样之间的波动留出余量。
     inference.cache_config.kv_cache_ratio = 2.5 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
-    const auto model_config = LoadModelConfig(directory / "config.json");
     Engine engine(inference, model_config);
     const auto id = engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
     const auto first = engine.step();
@@ -335,9 +366,41 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
                   last_step[0].status == RequestStatus::kSuccess && !fixed_length.has_unfinished_requests(),
               "ignore_eos still enforces the generation limit");
     }
+
+    if (dtype == Dtype::kBFloat16) {
+        Module& module = llama;
+        const auto& owned_config = restored->config();
+        Check(std::get<LlamaConfig>(owned_config).dtype == dtype && &owned_config != &model.config(),
+              "Each loaded Llama must own its checkpoint config");
+        module.to_(Device::kCPU, Dtype::kFloat32);
+        Check(module.dtype() == Dtype::kFloat32 && std::get<LlamaConfig>(owned_config).dtype == Dtype::kFloat32 &&
+                  &owned_config == &llama.config(),
+              "Module conversion must update the existing Llama config in place");
+        const auto weights = module.parameters();
+        for (const auto& weight : weights) {
+            Check(weight.device() == Device::kCPU && weight.dtype() == Dtype::kFloat32, "Llama parameter conversion");
+        }
+        CheckTensor(weights.front(), params.front().second.to(Device::kCPU).to(Dtype::kFloat32),
+                    "Llama BF16 embedding converted to FP32");
+
+        module.to_(kLoadDevice);
+        const auto converted = llama.forward(input(0, 5, full_pages));
+        Check(converted.device() == kLoadDevice && converted.dtype() == Dtype::kFloat32, "Converted Llama forward");
+        llama.save(directory / "fp32");
+        const auto reloaded = LoadModel(directory / "fp32", kLoadDevice);
+        Check(GetCommonModelConfig(reloaded->config()).dtype == Dtype::kFloat32, "Saved Llama dtype");
+        const auto replay = dynamic_cast<Llama&>(*reloaded).forward(input(0, 5, full_pages));
+        CheckTensor(replay.to(Device::kCPU), converted.to(Device::kCPU), "Converted Llama checkpoint logits");
+
+        module.to_(Dtype::kBFloat16);
+        Check(std::get<LlamaConfig>(owned_config).dtype == dtype, "Llama config reference must follow dtype-only conversion");
+        const auto round_trip = llama.forward(input(0, 5, full_pages));
+        Check(round_trip.dtype() == dtype && round_trip.device() == kLoadDevice, "Llama dtype-only conversion");
+        CheckTensor(round_trip.to(Dtype::kFloat32).to(Device::kCPU), full, "Llama BF16 round trip logits");
+    }
 }
 
-void CheckOfflineBatch(const fs::path& config_path) {
+void CheckOfflineBatch(const fs::path& config_path, int vocab_size) {
     const std::vector<std::int32_t> a{2, 3};
     const std::vector<std::int32_t> b{7, 11, 13, 17, 19};
     const auto run_single = [&](const std::vector<std::int32_t>& prompt, int expected_steps) {
@@ -409,7 +472,7 @@ void CheckOfflineBatch(const fs::path& config_path) {
               !engine.has_unfinished_requests(),
           "only the uncancelled request should produce its expected token");
 
-    for (const auto& prompt : std::vector<std::vector<std::int32_t>>{{}, {-1}, {258}, std::vector<std::int32_t>(7, 0)}) {
+    for (const auto& prompt : std::vector<std::vector<std::int32_t>>{{}, {-1}, {vocab_size}, std::vector<std::int32_t>(7, 0)}) {
         const auto rejected = engine.submit(prompt, 1);
         Check(rejected.status == RequestStatus::kError && !rejected.req_id && !rejected.error_message.empty() &&
                   !engine.has_unfinished_requests(),
@@ -445,9 +508,11 @@ void CheckEngineTokenBudget(const ModelConfig& model_config, double kv_cache_rat
     }
 }
 
-void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPETokenizer& tokenizer) {
+void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const Tokenizer& tokenizer) {
     model.save(directory);
-    Check(!fs::exists(directory / "tokenizer_config.json"), "Saving a model must not create a tokenizer");
+    Check(!fs::exists(directory / "tokenizer_config.json") && !fs::exists(directory / "tokenizer.json"),
+          "Saving a model must not create a tokenizer");
+    Check(LoadModel(directory, kLoadDevice)->parameters().size() == model.parameters().size(), "Model depends on tokenizer");
     tokenizer.save(directory);
     model.save(directory);
     // 配置与 checkpoint 不在同一目录，model_dir 应相对配置而非进程工作目录解析。
@@ -458,7 +523,7 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
                                << "\nsetting:\n  device: " << (kLoadDevice == Device::kCUDA ? "cuda" : "cpu")
                                << "\n  scheduler:\n    max_batch_size: 2\n    max_batched_tokens: 6"
                                << "\n    block_manager: {block_size: 4, kv_cache_ratio: " << test_ratio << "}\n";
-    CheckOfflineBatch(config_path);
+    CheckOfflineBatch(config_path, tokenizer.vocab_size());
     InferenceConfig tiny_budget;
     tiny_budget.device = kLoadDevice;
     tiny_budget.cache_config.block_size = 4;
@@ -471,7 +536,8 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
 
     std::set<fs::path> files;
     for (const auto& entry : fs::directory_iterator(directory)) files.insert(entry.path().filename());
-    Check(files == std::set<fs::path>{"config.json", "model.safetensors", "tokenizer_config.json"}, "Model directory layout");
+    Check(files == std::set<fs::path>{"config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"},
+          "Model directory layout");
     Check(std::holds_alternative<GPTConfig>(config), "Saved architecture");
     // 配置文件不可替换时，已经替换的权重应恢复为原模型的权重。
     const auto previous_config = directory / "saved-config.json";
@@ -487,17 +553,12 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     const auto restored_tokenizer = LoadTokenizer(directory);
     const auto weights = model.named_parameters();
     const auto loaded = restored->named_parameters();
-    Check(restored_tokenizer->encode("dca") == tokenizer.encode("dca"), "Named checkpoint BPE rules");
+    Check(restored_tokenizer->encode("dca") == std::vector<std::int32_t>{19}, "Named checkpoint BPE rules");
     Check(weights.size() == loaded.size(), "Named checkpoint parameter count");
     for (std::size_t i = 0; i < weights.size(); ++i) {
         Check(loaded[i].first == weights[i].first, "Named checkpoint parameter name");
         CheckTensor(loaded[i].second.to(Device::kCPU), weights[i].second, "Named checkpoint parameter");
     }
-
-    const auto tokenizer_file = directory / "tokenizer_config.json";
-    fs::rename(tokenizer_file, directory / "unused.json");
-    Check(LoadModel(directory, kLoadDevice)->parameters().size() == weights.size(), "Model depends on tokenizer");
-    fs::rename(directory / "unused.json", tokenizer_file);
 
     const auto weight_file = directory / "model.safetensors";
     fs::rename(weight_file, directory / "unused.bin");
@@ -550,28 +611,27 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const BPE
     CheckTensor(existing[2].to(Device::kCPU), model.parameters()[3], "Existing Q must follow its weight name");
     CheckTensor(existing[3].to(Device::kCPU), model.parameters()[2], "Existing K must follow its weight name");
 
-    const std::string corpus("a\0\xff", 3);
-    const ByteTokenizer byte_tokenizer(corpus);
-    GPT byte_model(GPTConfig{byte_tokenizer.vocab_size(), 6, 8, 2, 1}, Device::kCPU);
-    SaveModel(directory, byte_model);
+    SaveModel(directory, replacement);
     Check(LoadTokenizer(directory)->encode("dca") == tokenizer.encode("dca"), "Saving a model replaced the tokenizer");
-    byte_tokenizer.save(directory);
-    auto byte_checkpoint = LoadTokenizer(directory);
-    const auto ids = byte_tokenizer.encode(corpus);
-    Check(byte_checkpoint->encode(corpus) == ids && byte_checkpoint->decode(ids) == corpus,
-          "Byte checkpoint changed token IDs");
 
     const auto standalone = directory / "standalone";
     tokenizer.save(standalone);
-    const auto independent = LoadTokenizer(standalone);
-    Check(independent->encode("dca") == tokenizer.encode("dca"), "Standalone tokenizer round trip");
     const auto settings = standalone / "tokenizer_config.json";
-    std::ofstream(settings) << R"({"tokenizer_class":"MiniInferBPE","pre_tokenizer":"unknown"})";
-    ExpectError("Unsupported BPE pre-tokenizer", [&] { (void)LoadTokenizer(standalone); });
-    std::ofstream(settings) << R"({"tokenizer_class":"MiniInferByte","vocabulary":[0,255,255]})";
-    ExpectError("Invalid byte tokenizer vocabulary", [&] { (void)LoadTokenizer(standalone); });
+    const auto independent = LoadTokenizer(settings);
+    const std::string corpus("a\0\xc3\xbf", 4);
+    const std::vector<std::int32_t> ids{0, 15, 16, 17};
+    Check(independent->encode(corpus) == ids && independent->decode(ids) == corpus, "Standalone tokenizer byte round trip");
+
     std::ofstream(settings) << R"({"tokenizer_class":"unknown"})";
     ExpectError("Unsupported tokenizer: unknown", [&] { (void)LoadTokenizer(standalone); });
+    std::ofstream(settings) << R"({"tokenizer_class":"GPT2TokenizerFast"})";
+    const auto tokenizer_file = standalone / "tokenizer.json";
+    auto data = nlohmann::json::parse(std::ifstream(tokenizer_file));
+    data["model"]["vocab"]["a"] = tokenizer.vocab_size();
+    std::ofstream(tokenizer_file) << data;
+    ExpectError("Invalid GPT2 token ID", [&] { (void)LoadTokenizer(standalone); });
+    fs::remove(tokenizer_file);
+    ExpectError("Cannot open GPT2 tokenizer: " + tokenizer_file.string(), [&] { (void)LoadTokenizer(standalone); });
 }
 
 void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConfig& inference_config) {
@@ -623,7 +683,11 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
 }
 
 void TestModelRoundTrip(const fs::path& path) {
-    const GPTConfig config{258, 6, 8, 2, 2};
+    // ByteLevel 用 Ċ、Ā、Ã、¿ 分别表示换行、NUL 和 ÿ 的两个 UTF-8 字节。
+    const auto tokenizer = MakeGPT2Tokenizer(
+        {{"a", 0}, {"b", 1}, {"c", 2}, {"d", 3}, {"e", 4}, {"f", 5}, {"g", 6}, {"h", 7}, {"i", 8}, {"j", 9}, {"k", 10}, {"l", 11}, {"m", 12}, {"n", 13}, {"Ċ", 14}, {"Ā", 15}, {"Ã", 16}, {"¿", 17}, {"ca", 18}, {"dca", 19}},
+        {"c a", "d ca"});
+    const GPTConfig config{tokenizer.vocab_size(), 6, 8, 2, 2};
     constexpr std::uint32_t seed = 7;
     GPT model(config, Device::kCPU, seed);
     NogradNode no_grad;
@@ -631,7 +695,6 @@ void TestModelRoundTrip(const fs::path& path) {
 
     Tensor final_scale = model.parameters().back();
     final_scale.fill_(0.5f);
-    const BPETokenizer tokenizer("dca\n", 258);
     model.save(path);
     tokenizer.save(path);
     InferenceConfig inference_config;
@@ -705,6 +768,11 @@ void TestModelRoundTrip(const fs::path& path) {
     fs::resize_file(weight_file, fs::file_size(weight_file) - 1);
     ExpectError("Invalid weight offsets: " + model.named_parameters().back().first,
                 [&] { (void)LoadModel(path, kLoadDevice); });
+
+    const auto& owned_config = std::get<GPTConfig>(model.config());
+    model.to_(Dtype::kBFloat16);
+    Check(&owned_config != &config && owned_config.dtype == Dtype::kBFloat16 && config.dtype == Dtype::kFloat32,
+          "Converting GPT must leave the caller's config unchanged");
 }
 
 }  // namespace

@@ -1,7 +1,7 @@
 #include <cstddef>
 #include <stdexcept>
 
-#include "mini_infer/tokenizer/byte_tokenizer.h"
+#include "byte_tokenizer.h"
 
 namespace mtensor {
 

@@ -121,7 +121,7 @@ void TestTensorFillAndFull() {
     const float* data = static_cast<const float*>(result.data_ptr());
     for (int i = 0; i < 6; ++i) Check(data[i] == 2.5f, "full from scalar tensor");
     SumNode node;
-    node.inputs = {result};
+    node.record_inputs({result});
     const auto gradients = node.backward(scalar);
     Check(gradients.size() == 1 && gradients[0].shape() == result.shape(), "sum backward shape");
     Tensor contiguous_grad = gradients[0].clone();

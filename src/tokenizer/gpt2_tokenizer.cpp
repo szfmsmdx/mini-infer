@@ -97,7 +97,8 @@ TokenId ReadId(const Json& value, std::size_t size) {
 
 } // namespace
 
-GPT2Tokenizer::GPT2Tokenizer(const Json& config, const Json& tokenizer) {
+GPT2Tokenizer::GPT2Tokenizer(const Json& config, const Json& tokenizer)
+    : Tokenizer(config) {
     const auto& model = tokenizer.at("model");
     const auto& pre = tokenizer.at("pre_tokenizer");
     const auto& post = tokenizer.at("post_processor");

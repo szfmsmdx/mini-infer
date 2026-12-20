@@ -60,6 +60,22 @@ void SendError(httplib::Response& response, int status, const std::string& messa
     response.set_content(Json{{"error", message}}.dump(), "application/json");
 }
 
+std::vector<ChatMessage> ReadMessages(const Json& body) {
+    const auto messages = body.find("messages");
+    if (messages == body.end() || !messages->is_array()) throw std::invalid_argument("Expected a messages array");
+    std::vector<ChatMessage> result;
+    result.reserve(messages->size());
+    for (const auto& message : *messages) {
+        const auto role = message.find("role");
+        const auto content = message.find("content");
+        if (role == message.end() || !role->is_string() || content == message.end() || !content->is_string()) {
+            throw std::invalid_argument("Each message must have a string role and content");
+        }
+        result.push_back({role->get<std::string>(), content->get<std::string>()});
+    }
+    return result;
+}
+
 bool SendEvent(httplib::DataSink& sink, const std::string& event, const Json& data) {
     profile::Scope scope(profile::Tag::SendResponse);
     const auto json = data.dump(-1, ' ', false, Json::error_handler_t::replace);
@@ -67,7 +83,7 @@ bool SendEvent(httplib::DataSink& sink, const std::string& event, const Json& da
     return sink.write(frame.data(), frame.size());
 }
 
-// Byte 和 BPE 的 token 都可能在 UTF-8 字符中间结束。只暂存末尾尚未收齐的字节。
+// 一个 token 可能在 UTF-8 字符中间结束。只暂存末尾尚未收齐的字节。
 std::size_t Utf8PrefixSize(const std::string& text) {
     for (std::size_t count = 1; count <= 3 && count <= text.size(); ++count) {
         const auto byte = static_cast<unsigned char>(text[text.size() - count]);
@@ -157,7 +173,7 @@ Server::Server(const std::filesystem::path& config_path) {
             const auto url = "http://" + host + ":" + std::to_string(port_);
             const auto ready = "HEALTHY | GET " + url + "/health";
             if (log_enabled_) {
-                logger.progress("Server | Ready at " + url + "  POST /generate (SSE)");
+                logger.progress("Server | Ready at " + url + "  POST /generate, /chat (SSE)");
                 logger.success(ready);
             }
             if (notify_launcher) std::cout << ready << std::endl;
@@ -169,9 +185,11 @@ Server::Server(const std::filesystem::path& config_path) {
         response.set_header("Cache-Control", "no-store");
         response.set_content(Json{{"status", healthy ? "healthy" : "unavailable"}}.dump(), "application/json");
     });
-    http_.Post("/generate", [this](const httplib::Request& request, httplib::Response& response) {
+    const auto handler = [this](const httplib::Request& request, httplib::Response& response) {
         generate(request, response);
-    });
+    };
+    http_.Post("/generate", handler);
+    http_.Post("/chat", handler);
 }
 
 int Server::bind() {
@@ -201,23 +219,28 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
     // 校验请求参数。未指定 max_new_token 时使用服务端默认值。
     const auto body = Json::parse(request.body, nullptr, false);
     if (body.is_discarded()) return SendError(response, 400, "Invalid JSON");
-    if (!body.is_object() || !body.contains("prompt") || !body["prompt"].is_string()) {
-        return SendError(response, 400, "Expected a JSON object with a string prompt");
-    }
     auto max_new_token = max_new_token_;
-    if (body.contains("max_new_token")) {
-        const auto& limit = body["max_new_token"];
-        if (!limit.is_number_unsigned() || limit.get<std::uint64_t>() > std::numeric_limits<std::size_t>::max()) {
+    if (const auto limit = body.find("max_new_token"); limit != body.end()) {
+        if (!limit->is_number_unsigned() || limit->get<std::uint64_t>() > std::numeric_limits<std::size_t>::max()) {
             return SendError(response, 400, "max_new_token must be a non-negative integer");
         }
-        max_new_token = limit.get<std::size_t>();
+        max_new_token = limit->get<std::size_t>();
     }
 
-    // HTTP 线程先对 prompt 分词，再把 token ID 交给推理线程。
+    // 对话先按模型模板渲染。两条路径都只编码一次，提交完整的 token 序列。
     std::vector<std::int32_t> token_ids;
     try {
         profile::Scope scope(profile::Tag::Tokenize);
-        token_ids = tokenizer_->encode(body["prompt"].get_ref<const std::string&>());
+        if (request.path == "/chat") {
+            const auto prompt = tokenizer_->apply_chat_template(ReadMessages(body));
+            token_ids = tokenizer_->encode(prompt);
+        } else {
+            const auto prompt = body.find("prompt");
+            if (prompt == body.end() || !prompt->is_string()) {
+                return SendError(response, 400, "Expected a JSON object with a string prompt");
+            }
+            token_ids = tokenizer_->encode(prompt->get_ref<const std::string&>());
+        }
     } catch (const std::invalid_argument& error) {
         return SendError(response, 400, error.what());
     }
@@ -235,11 +258,11 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
     response.set_header("Cache-Control", "no-cache");
     response.set_header("X-Accel-Buffering", "no");
     // HTTP 状态在开始写流前已经确定，生成结果另记一次。
-    const auto client = log_enabled_ ? ClientAddress(request) : std::string{};
+    const auto log_prefix = log_enabled_ ? "SSE | " + ClientAddress(request) + " POST " + request.path : std::string{};
     response.set_chunked_content_provider(
         "text/event-stream",
         // httplib 反复调用此回调。等待超时只检查连接，不限制推理时长。
-        [this, stream, client, results = std::vector<RequestResult>{},
+        [this, stream, log_prefix, results = std::vector<RequestResult>{},
          text = std::string{}, stats = RequestStats{prompt_length}](std::size_t, httplib::DataSink& sink) mutable {
             {
                 profile::Scope scope(profile::Tag::WaitResponse);
@@ -265,7 +288,7 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
 
             // 终态可能携带最后一个 token，发完文本后再发送 done 或 error。
             const auto summary = [&] {
-                std::string line = "SSE | " + client + " POST /generate";
+                auto line = log_prefix;
                 if (last.req_id) line += " req_id=" + std::to_string(*last.req_id);
                 return line + " " + stats.summary();
             };
@@ -281,10 +304,10 @@ void Server::generate(const httplib::Request& request, httplib::Response& respon
             return true;
         },
         // success 表示 HTTP 流是否正常发完。连接中断时通知引擎取消请求。
-        [this, stream, client](bool success) {
+        [this, stream, log_prefix](bool success) {
             if (!success) {
                 engine_->cancel(stream);
-                if (log_enabled_) logger.warn("SSE | " + client + " POST /generate | stream interrupted");
+                if (log_enabled_) logger.warn(log_prefix + " | stream interrupted");
             }
         });
 }

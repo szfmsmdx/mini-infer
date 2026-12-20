@@ -22,8 +22,9 @@ void TopoSort(
         return;
     }
 
-    // 遍历输入
-    for(const auto &input : node->inputs){
+    // 在分发反向内核和累加梯度前检查整张图。
+    node->check_inputs();
+    for (const auto& input : node->inputs) {
         TopoSort(visited, input, topo_order);
     }
 
@@ -57,16 +58,25 @@ Tensor SavedTensor::unpack(const char* debug_name) const {
 
 void AutogradNode::record_inputs(std::vector<Tensor> values) {
     inputs = std::move(values);
-    input_needs_grad_.clear();
-    input_needs_grad_.reserve(inputs.size());
+    input_states_.clear();
+    input_states_.reserve(inputs.size());
     for (const Tensor& input : inputs) {
-        input_needs_grad_.push_back(input.requires_grad() || input.grad_node() != nullptr);
+        input_states_.push_back({input.dtype(), input.device(), input.requires_grad() || input.grad_node() != nullptr});
+    }
+}
+
+void AutogradNode::check_inputs() const {
+    // mean 等节点不保存输入数值，反向仍依赖前向时的 dtype 和 device。
+    if (inputs.size() != input_states_.size()) throw std::logic_error("AutogradNode: inputs must be registered with record_inputs");
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        if (inputs[i].dtype() != input_states_[i].dtype || inputs[i].device() != input_states_[i].device) {
+            throw std::logic_error("AutogradNode: input dtype or device changed after forward");
+        }
     }
 }
 
 bool AutogradNode::needs_input_grad(std::size_t index) const {
-    if (index >= inputs.size()) throw std::out_of_range("AutogradNode: input index out of range");
-    return input_needs_grad_.empty() || input_needs_grad_[index];
+    return input_states_.at(index).needs_grad;
 }
 
 bool ShouldRecordGrad(std::initializer_list<const Tensor*> inputs, Dtype output_dtype) {

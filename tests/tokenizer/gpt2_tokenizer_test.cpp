@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
 
@@ -17,6 +18,83 @@ namespace fs = std::filesystem;
 
 void Check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+// compare_chat_template.py 用相同的模型目录生成 Transformers 参考结果。
+void CheckReference(const fs::path& model_dir) {
+    const auto tokenizer = LoadTokenizer(model_dir);
+    const auto cases = Json::parse(std::cin);
+    Check(cases.is_array() && !cases.empty(), "Expected Transformers reference cases");
+    for (const auto& sample : cases) {
+        std::vector<ChatMessage> messages;
+        for (const auto& message : sample.at("messages")) {
+            messages.push_back({message.at("role").get<std::string>(), message.at("content").get<std::string>()});
+        }
+        const auto prompt = tokenizer->apply_chat_template(messages, sample.at("add_generation_prompt").get<bool>());
+        const auto name = sample.at("name").get<std::string>();
+        if (prompt != sample.at("text").get_ref<const std::string&>()) {
+            throw std::runtime_error(name + ": chat text differs from Transformers");
+        }
+        if (tokenizer->encode(prompt) != sample.at("ids").get<Ids>()) {
+            throw std::runtime_error(name + ": chat token IDs differ from Transformers");
+        }
+    }
+}
+
+void CheckChatTemplate(Json config, Json data, const fs::path& directory) {
+    const std::vector<ChatMessage> messages{{"user", "中\n12"}, {"assistant", "a"}, {"user", "b"}};
+    const auto check_unavailable = [&] {
+        const GPT2Tokenizer tokenizer(config, data);
+        Check(tokenizer.encode("a") == Ids{1}, "Raw encoding must work without a usable chat template");
+        try {
+            tokenizer.apply_chat_template(messages);
+        } catch (const std::invalid_argument& error) {
+            Check(std::string(error.what()).find(messages.front().content) == std::string::npos,
+                  "Chat errors must not expose the message content");
+            return;
+        }
+        throw std::runtime_error("Missing or unsupported chat template must be rejected");
+    };
+    check_unavailable();
+    config["chat_template"] = Json::array({{{"name", "default"}, {"template", "a"}}});
+    check_unavailable();
+    config["chat_template"] = "{% unsupported %}";
+    check_unavailable();
+    config["chat_template"] = "{{ 1e9999 }}";
+    check_unavailable();
+    config["chat_template"] = "{{ raise_exception(messages[0]['content']) }}";
+    check_unavailable();
+    config["chat_template"] = "{{ bos_token }}";
+    config["bos_token"] = Json::object();
+    check_unavailable();
+
+    // 小词表中缺少角色名用到的字母，直接给每个角色名分配一个 ID。
+    data["added_tokens"].push_back({{"id", 22}, {"content", "user"}});
+    data["added_tokens"].push_back({{"id", 23}, {"content", "assistant"}});
+    data["added_tokens"].push_back({{"id", 24}, {"content", "system"}});
+    config["bos_token"] = {{"content", "<|im_start|>"}};
+    config["eos_token"] = "<|im_end|>";
+    config["chat_template"] = R"({% for message in messages %})"
+                              R"({% if loop.first and messages[0]['role'] != 'system' %})"
+                              R"({{ bos_token + 'system\na' + eos_token }}{% endif %})"
+                              R"({{ bos_token + message['role'] + '\n' + message['content'] + eos_token }})"
+                              R"({% endfor %}{% if add_generation_prompt %}{{ bos_token + 'assistant\n' }}{% endif %})";
+    const GPT2Tokenizer tokenizer(config, data);
+    const std::string history = "<|im_start|>system\na<|im_end|>"
+                                "<|im_start|>user\n中\n12<|im_end|>"
+                                "<|im_start|>assistant\na<|im_end|>"
+                                "<|im_start|>user\nb<|im_end|>";
+    Check(tokenizer.apply_chat_template(messages, false) == history, "Render history without a generation prompt");
+    Check(tokenizer.apply_chat_template({{"system", "b"}, {"user", "a"}}, false) ==
+              "<|im_start|>system\nb<|im_end|><|im_start|>user\na<|im_end|>",
+          "An explicit system message replaces the template default");
+    tokenizer.save(directory);
+    const auto restored = LoadTokenizer(directory);
+    const auto prompt = restored->apply_chat_template(messages);
+    Check(prompt == history + "<|im_start|>assistant\n", "Append exactly one generation prompt after reload");
+    Check(restored->encode(prompt) == Ids{0, 24, 5, 1, 21, 0, 22, 5, 14, 15, 16, 5, 6, 7, 21,
+                                          0, 23, 5, 1, 21, 0, 22, 5, 2, 21, 0, 23, 5},
+          "Encode the rendered chat without duplicating special tokens");
 }
 
 void CheckGPT2(const fs::path& directory) {
@@ -54,6 +132,8 @@ void CheckGPT2(const fs::path& directory) {
     const Ids expected{0, 1, 5, 6, 7, 21};
     Check(restored->encode(prompt) == expected && restored->decode(expected) == prompt, "SmolLM special tokens and digits");
     Check(restored->encode("").empty() && restored->decode({}).empty(), "Empty input");
+    // Fast 和慢版本读取相同的 ByteLevel 配置，保持特殊 token ID。
+    CheckChatTemplate(Json{{"tokenizer_class", "GPT2TokenizerFast"}}, data, directory);
 
     auto with_prefix = data;
     with_prefix["pre_tokenizer"]["pretokenizers"][1]["add_prefix_space"] = true;
@@ -92,7 +172,16 @@ void CheckGPT2(const fs::path& directory) {
 
 } // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+    if (argc == 3 && std::string(argv[1]) == "--check-chat") {
+        try {
+            CheckReference(argv[2]);
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto directory = fs::temp_directory_path() / ("mini-infer-gpt2-" + std::to_string(stamp));
     if (!fs::create_directory(directory)) return 1;

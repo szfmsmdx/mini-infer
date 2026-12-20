@@ -44,6 +44,14 @@ if(NOT nlohmann_json_FOUND)
     FetchContent_MakeAvailable(nlohmann_json)
 endif()
 
+# 只使用 Minja 的头文件，复用上面的 nlohmann_json，跳过上游示例和测试。
+FetchContent_Declare(minja
+    URL https://codeload.github.com/ochafik/minja/tar.gz/143465ab2f924f7729a8ca5313a12fb83a106d6d
+    URL_HASH SHA256=8f9951345f77d4474826b9b4fedcd7ea3bd521d7c086cd78233e7ecdfec8bc87
+    SOURCE_SUBDIR include
+)
+FetchContent_MakeAvailable(minja)
+
 find_package(yaml-cpp 0.9 CONFIG QUIET)
 if(NOT TARGET yaml-cpp::yaml-cpp)
     set(YAML_CPP_BUILD_TOOLS OFF CACHE BOOL "Build yaml-cpp tools")
@@ -155,8 +163,6 @@ add_library(mini_infer STATIC
     src/optim/optimizer.cpp
     src/optim/sgd.cpp
 
-    src/tokenizer/bpe_tokenizer.cpp
-    src/tokenizer/byte_tokenizer.cpp
     src/tokenizer/gpt2_tokenizer.cpp
     src/tokenizer/tokenizer.cpp
 
@@ -171,6 +177,7 @@ target_include_directories(mini_infer
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+target_include_directories(mini_infer SYSTEM PRIVATE ${minja_SOURCE_DIR}/include)
 
 option(ENABLE_PROFILING "Enable NVTX annotations for NVIDIA Nsight" OFF)
 option(ENABLE_METRICS "Enable the server's optional Prometheus endpoint" OFF)

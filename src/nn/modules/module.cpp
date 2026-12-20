@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "mini_infer/nn/modules/module.h"
+#include "core/tensor/check.h"
 
 namespace mtensor {
 
@@ -44,6 +45,36 @@ void Module::initialize_named_weight(Tensor& values, int fan_in, int fan_out) co
 
 Tensor Module::forward(const Tensor&) {
     throw std::logic_error(name_ + " does not support forward with a single Tensor");
+}
+
+Module& Module::to_(Device device) {
+    return convert(device, std::nullopt);
+}
+
+Module& Module::to_(Dtype dtype) {
+    return convert(std::nullopt, dtype);
+}
+
+Module& Module::to_(Device device, Dtype dtype) {
+    return convert(device, dtype);
+}
+
+Module& Module::convert(std::optional<Device> device, std::optional<Dtype> dtype) {
+    if (dtype) CheckFloatingDtype(*dtype, "Module::to_ requires a floating-point dtype");
+    std::unordered_set<const Module*> visited;
+    visit_module_tree([&](const Module& node, std::string_view, std::size_t) {
+        // DFS 提供只读引用。to_ 的起点和登记的子模块均可写。
+        auto& module = const_cast<Module&>(node);
+        for (auto& entry : module.parameters_) {
+            auto& parameter = entry.second;
+            parameter.to_(device.value_or(parameter.device()), dtype.value_or(parameter.dtype()));
+        }
+        if (dtype && &module != this) module.dtype_ = *dtype;
+    },
+                      visited);
+    // 整棵树迁移成功后再更新根模块的精度，和 Model::to_ 更新配置的时机一致。
+    if (dtype) dtype_ = *dtype;
+    return *this;
 }
 
 void Module::check_registration_name(const std::string& name) const {

@@ -7,8 +7,10 @@
 ## 架构与数据流
 
 ```text
-客户端 A、B → POST /generate
-    ↓ prompt 文本
+客户端 → Server
+    ├─ POST /generate → prompt 原文
+    └─ POST /chat     → messages → Tokenizer.apply_chat_template()
+    ↓ 完整的 prompt 文本
 Server → Tokenizer.encode(prompt)
     ↓ token_ids + max_new_token
 AsyncEngine.submit() → 为本次请求返回 Response，Server 等待输出
@@ -71,7 +73,7 @@ cmake --build build/server --config Release --target mini_infer_server
 
 以 SmolLM2-135M-Instruct 为例，将 `config.json`、`model.safetensors`、`tokenizer_config.json` 和 `tokenizer.json` 放到 `build/models/SmolLM2-135M-Instruct/`。配置中的 `model_dir` 相对于 YAML 所在目录解析。示例使用 CUDA，最大序列长度为 512，每轮最多处理 4 条序列和 512 个输入 token。
 
-在仓库根目录启动服务。已有 nanoGPT checkpoint 时也可以传入 `--config examples/gpt.yaml`。
+在仓库根目录启动服务。
 
 ```powershell
 # Windows，Visual Studio
@@ -121,9 +123,9 @@ Tokenizer 与模型词表大小一致、Engine 就绪
   └─ 启动推理循环 → Server 开始接收请求
 ```
 
-启动时只加载一次模型和分词器。沿用 `model_spec.base_model.tokenizer_dir` 指定独立分词器目录，省略时使用模型目录。`LoadTokenizer` 支持 `MiniInferBPE`、`MiniInferByte` 和 GPT-2 ByteLevel BPE。
+启动时只加载一次模型和分词器。用 `model_spec.base_model.tokenizer_dir` 指定独立分词器目录，省略时使用模型目录。`LoadTokenizer` 当前支持 Hugging Face 的 `GPT2Tokenizer` 和 `GPT2TokenizerFast` 配置。
 
-GPT-2 分词器读取同目录下的 `tokenizer_config.json` 和 `tokenizer.json`，支持 SmolLM2 的逐位数字切分和特殊 token。服务按原文编码 `prompt`，调用方按需在文本中加入模型的对话模板。
+GPT-2 分词器读取同目录下的 `tokenizer_config.json` 和 `tokenizer.json`，支持 SmolLM2 的逐位数字切分和特殊 token。若配置中有字符串形式的 `chat_template`，分词器在加载时用 Minja 解析一次。每个对话请求单独创建渲染上下文。
 
 当前采用完整 prefill。令 `L = min(max_seq_len, context_length)`，`Engine` 要求 `max_batched_tokens >= L`。这样请求被抢占后，即使前缀全部失效，也能在一个空批次中重算完整历史。
 
@@ -167,19 +169,37 @@ GPT-2 分词器读取同目录下的 `tokenizer_config.json` 和 `tokenizer.json
 
 ## 流式回传
 
-向 `POST /generate` 发送 JSON。必填的 `prompt` 是非空文本，`max_new_token` 是非负整数。省略时使用 `setting.generation.max_new_token`，两处都省略时为 0，只执行 prefill。
+两个入口都接收 JSON，可用非负整数 `max_new_token` 限制生成长度。省略时使用 `setting.generation.max_new_token`，两处都省略时为 0，只执行 prefill。
+
+### 原文续写
+
+`POST /generate` 直接编码非空文本 `prompt`，不应用对话模板。
 
 ```sh
 curl -N http://127.0.0.1:8080/generate -H 'Content-Type: application/json' -d '{"prompt":"Hello","max_new_token":16}'
 ```
 
-Windows PowerShell 可用以下命令发送 UTF-8 文本。这里按 SmolLM2-135M-Instruct 的模板拼接单轮消息，最后的 `assistant` 标记让模型从回复开头续写。更换模型时需核对该模型的模板。
+### 多轮对话
+
+`POST /chat` 接收非空的 `messages` 数组。每条消息的 `role` 取 `system`、`user` 或 `assistant`，`content` 为字符串。客户端每次提交完整历史，服务端不保存会话。
+
+下面用 PowerShell 发送一次追问。
 
 ```powershell
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$promptText = "<|im_start|>system`nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>`n<|im_start|>user`n你好<|im_end|>`n<|im_start|>assistant`n"
-@{ prompt = $promptText; max_new_token = 64 } | ConvertTo-Json -Compress | curl.exe -N http://127.0.0.1:8080/generate -H "Content-Type: application/json" --data-binary "@-"
+$messages = @(
+    @{ role = "user"; content = "法国的首都是哪里？" }
+    @{ role = "assistant"; content = "巴黎。" }
+    @{ role = "user"; content = "用英文怎么拼？" }
+)
+@{ messages = $messages; max_new_token = 64 } | ConvertTo-Json -Depth 4 -Compress | curl.exe -N http://127.0.0.1:8080/chat -H "Content-Type: application/json" --data-binary "@-"
 ```
+
+`Tokenizer::apply_chat_template` 将 `messages` 和 `add_generation_prompt=true` 传给模型模板。SmolLM2-135M-Instruct 会在缺少首条 `system` 消息时补上默认指令，并在末尾添加 `<|im_start|>assistant\n`。分词器对渲染结果编码一次，保留模板里的特殊标记。Engine 按完整 token 序列校验上下文长度。
+
+当前仅支持 Minja 能解析的单个文本模板。模板缺失、格式不支持、渲染失败或消息非法时，`/chat` 返回 HTTP 400，`/generate` 仍可用。
+
+### SSE 事件
 
 返回的 `text/event-stream` 使用 JSON 编码数据。以下示例展示一次成功响应的格式，文本内容仅为示意。
 
@@ -228,7 +248,8 @@ JSON 字段错误、空 prompt 或无法分词返回 HTTP 400。推理线程停�
 
 - [SmolLM2 在线服务配置](../examples/smollm-server.yaml)
 - [SmolLM2-135M-Instruct 模型文件](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/main)
-- [Chat Template 支持计划](https://github.com/szfmsmdx/mini-infer/issues/40)
+- [Minja 支持的模板语法](https://github.com/ochafik/minja/tree/143465ab2f924f7729a8ca5313a12fb83a106d6d#supported-features)
+- [对照 Hugging Face 的模板渲染和 token ID](../tests/tokenizer/compare_chat_template.py)
 - [HTTP 请求处理和 SSE 回传](../src/server/server.cpp)
 - [AsyncEngine 与 Response 接口](../include/mini_infer/inference/async_engine.h)
 - [推理循环与取消处理](../src/inference/async_engine.cpp)

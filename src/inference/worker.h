@@ -30,7 +30,6 @@ public:
 
 private:
     InferenceConfig inference_config_;
-    CommonModelConfig model_config_;
     SamplingConfig sampling_config_;
     std::unique_ptr<CausalLM> model_;
     Tensor logits_buffer_; // [max_batch_size, vocab_size]，每行存一条请求末位置的 logits。

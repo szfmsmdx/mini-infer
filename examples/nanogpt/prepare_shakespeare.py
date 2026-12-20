@@ -1,4 +1,4 @@
-"""Download the Tiny Shakespeare corpus used by nanoGPT's shakespeare_char."""
+"""Download Tiny Shakespeare for the SmolLM2 fine-tuning example."""
 
 import argparse
 import hashlib
@@ -34,10 +34,8 @@ def main():
             download.write_bytes(data)
             download.replace(output)
 
-    train_tokens = len(data) * 9 // 10
-    print(f"Corpus: {output} ({len(data):,} bytes, {len(set(data))} tokens in vocabulary)")
+    print(f"Corpus: {output} ({len(data):,} bytes)")
     print(f"SHA-256: {digest}")
-    print(f"Train tokens: {train_tokens:,}, validation tokens: {len(data) - train_tokens:,}")
 
 
 if __name__ == "__main__":

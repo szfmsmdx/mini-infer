@@ -1,11 +1,3 @@
-add_executable(tokenizer_test tokenizer/tokenizer_test.cpp)
-target_link_libraries(tokenizer_test PRIVATE mini_infer)
-add_test(NAME tokenizer_test COMMAND tokenizer_test)
-
-add_executable(bpe_tokenizer_test tokenizer/bpe_tokenizer_test.cpp)
-target_link_libraries(bpe_tokenizer_test PRIVATE mini_infer)
-add_test(NAME bpe_tokenizer_test COMMAND bpe_tokenizer_test)
-
 add_executable(gpt2_tokenizer_test tokenizer/gpt2_tokenizer_test.cpp)
 target_link_libraries(gpt2_tokenizer_test PRIVATE mini_infer)
 add_test(NAME gpt2_tokenizer_test COMMAND gpt2_tokenizer_test)
@@ -168,6 +160,13 @@ if(NOT Python3_EXECUTABLE)
 endif()
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
+    set(smollm_dir "${PROJECT_SOURCE_DIR}/build/models/SmolLM2-135M-Instruct")
+    if(EXISTS "${smollm_dir}/tokenizer_config.json" AND EXISTS "${smollm_dir}/tokenizer.json")
+        add_test(NAME smollm_chat_template_test
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tokenizer/compare_chat_template.py"
+            --executable $<TARGET_FILE:gpt2_tokenizer_test> --model-dir "${smollm_dir}")
+        set_tests_properties(smollm_chat_template_test PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     add_test(NAME profile_launcher_test COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/profile/test_run.py")
     add_executable(reduction_precision precision/reduction_precision.cpp)
     target_link_libraries(reduction_precision PRIVATE mini_infer nlohmann_json::nlohmann_json)
