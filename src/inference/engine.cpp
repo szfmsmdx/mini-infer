@@ -21,13 +21,13 @@ Engine StartEngine(const std::filesystem::path& config_path) {
     const auto root = ReadYamlConfig(config_path);
     const auto inference_config = LoadInferenceConfig(GetNode(root, "setting"));
     const auto model_config = LoadModelConfig(GetNode(root, "model_spec"), config_path);
-    return Engine(inference_config, model_config);
+    return Engine(inference_config, *model_config);
 }
 
 Engine::Engine(const InferenceConfig& inference_config, const ModelConfig& model_config, profile::Metrics* metrics) {
     inference_config.validate();
-    const auto common_model_config = GetCommonModelConfig(model_config);
-    max_seq_len_ = std::min<std::size_t>(inference_config.max_seq_len, common_model_config.context_length);
+    model_config.validate();
+    max_seq_len_ = std::min<std::size_t>(inference_config.max_seq_len, model_config.context_length);
 
     const auto& scheduler_config = inference_config.scheduler_config;
     // 关闭分块时，抢占恢复可能需要在一轮内重算整条序列。
@@ -35,7 +35,7 @@ Engine::Engine(const InferenceConfig& inference_config, const ModelConfig& model
         throw std::invalid_argument("max_batched_tokens must be at least max_seq_len");
     }
 
-    vocab_size_ = common_model_config.vocab_size;
+    vocab_size_ = model_config.vocab_size;
 
     if (logger.has_server_output()) {
         const auto token_budget = scheduler_config.max_batched_tokens == std::numeric_limits<std::size_t>::max()
@@ -45,12 +45,12 @@ Engine::Engine(const InferenceConfig& inference_config, const ModelConfig& model
                         " max_batch_size=" + std::to_string(scheduler_config.max_batch_size) +
                         " max_batched_tokens=" + token_budget +
                         " chunk_size=" + std::to_string(scheduler_config.chunk_size));
-        logger.progress("Worker | Loading weights from " + common_model_config.model_dir.u8string());
+        logger.progress("Worker | Loading weights from " + model_config.model_dir.u8string());
     }
     worker_ = std::make_unique<Worker>(inference_config, model_config);
     logger.progress("Worker | Weights loaded, profiling prefill memory");
     const auto budget_bytes = worker_->compute_kv_cache_budget();
-    const BlockManagerConfig block_manager_config(inference_config, common_model_config, budget_bytes);
+    const BlockManagerConfig block_manager_config(inference_config, model_config, budget_bytes);
     scheduler_ = std::make_unique<Scheduler>(scheduler_config, block_manager_config, metrics);
 }
 

@@ -4,7 +4,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <variant>
 
 #include "mini_infer/nn/models/gpt.h"
 #include "core/profiler/profiler.h"
@@ -22,9 +21,8 @@ GPT::GPT(GPTConfig config, Device device, std::uint32_t seed)
     : GPT(std::move(config), device, std::mt19937(seed)) {}
 
 GPT::GPT(GPTConfig model_config, Device device, std::mt19937 rng)
-    : CausalLM("GPT", std::move(model_config)) {
-    const auto& config = std::get<GPTConfig>(this->config());
-    config.validate();
+    : CausalLM("GPT", std::make_unique<GPTConfig>(std::move(model_config))) {
+    const auto& config = this->config();
     token_embedding_ = register_module("token_embedding", std::make_shared<Embedding>(
                                                               config.vocab_size, config.channels, device,
                                                               weight_init::make_normal_initializer(rng, kWeightStddev), dtype()));
@@ -45,8 +43,7 @@ GPT::GPT(GPTConfig model_config, Device device, std::mt19937 rng)
 Tensor GPT::forward(const ModelInput& model_input) {
     profile::Scope trace(profile::Tag::Forward);
     const auto device = token_embedding_->weight().device();
-    const auto& config = std::get<GPTConfig>(this->config());
-    Tensor x = token_embedding_->forward(model_input.pack_ids(device, config.context_length));
+    Tensor x = token_embedding_->forward(model_input.pack_ids(device, config().context_length));
     for (const auto& layer : decoder_layers_) x = layer->forward(x, model_input);
     const auto normalized = final_norm_->forward(x);
     profile::Scope head(profile::Tag::LMHead);

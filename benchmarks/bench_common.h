@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
@@ -17,8 +18,8 @@ using Json = nlohmann::json;
 
 struct Config {
     bool profiling = false;
-    InferenceConfig inference;
-    ModelConfig model;
+    InferenceConfig inference_config;
+    std::unique_ptr<ModelConfig> model_config;
     int warmup = 1;
     int repeat = 5;
     std::uint32_t seed = 42;

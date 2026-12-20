@@ -56,9 +56,9 @@ ContinuousSample Measure(Engine& engine, Device device, std::vector<Input>& requ
 } // namespace
 
 std::vector<ContinuousResult> RunContinuous(const Config& config, const std::vector<ContinuousCase>& cases) {
-    const auto model = GetCommonModelConfig(config.model);
-    const auto context = std::min<std::size_t>(config.inference.max_seq_len, model.context_length);
-    const auto block_size = config.inference.cache_config.block_size;
+    const auto& model_config = *config.model_config;
+    const auto context = std::min<std::size_t>(config.inference_config.max_seq_len, model_config.context_length);
+    const auto block_size = config.inference_config.cache_config.block_size;
 
     std::vector<ContinuousResult> results;
     std::size_t max_prefixes = 0;
@@ -74,29 +74,29 @@ std::vector<ContinuousResult> RunContinuous(const Config& config, const std::vec
         if (test.max_input > block_size) max_prefixes += test.num_requests;
     }
     if (results.empty()) return {};
-    auto inference = config.inference;
-    inference.ignore_eos = results.front().test.ignore_eos;
-    Engine engine(inference, config.model);
+    auto inference_config = config.inference_config;
+    inference_config.ignore_eos = results.front().test.ignore_eos;
+    Engine engine(inference_config, model_config);
 
     // 跨请求、预热和重复轮次分配唯一首块，避免命中之前留下的 KV。
     max_prefixes *= static_cast<std::size_t>(config.warmup) + config.repeat;
     std::size_t next_prefix = 0;
     std::mt19937 tokens(config.seed);
-    std::uniform_int_distribution<std::int32_t> token(0, model.vocab_size - 1);
+    std::uniform_int_distribution<std::int32_t> token(0, model_config.vocab_size - 1);
     const auto make_prompt = [&](std::size_t length) {
         std::vector<std::int32_t> ids(length);
         for (auto& id : ids) id = token(tokens);
         if (max_prefixes == 0) return ids;
         // 短 prompt 不会查前缀，但生成后能发布整块；为它们保留一个独立的首 token。
         if (length <= block_size) {
-            ids.front() = model.vocab_size - 1;
+            ids.front() = model_config.vocab_size - 1;
             return ids;
         }
         // 用相同位宽写入请求序号，其余 token 保留随机值。
         auto value = next_prefix++;
         auto largest = max_prefixes - 1;
         for (std::size_t i = 0; i < block_size && (i == 0 || largest > 0); ++i) {
-            const std::size_t radix = model.vocab_size - (i == 0 && has_short);
+            const std::size_t radix = model_config.vocab_size - (i == 0 && has_short);
             if (radix == 0) throw std::invalid_argument("Cannot separate KV prefixes with a single-token vocabulary");
             ids[i] = static_cast<std::int32_t>(value % radix);
             value /= radix;
@@ -119,7 +119,7 @@ std::vector<ContinuousResult> RunContinuous(const Config& config, const std::vec
                 requests.push_back({make_prompt(input_length(lengths)), output_length(lengths)});
             }
             profile::Scope range(round < 0 ? profile::Tag::Warmup : profile::Tag::Measure);
-            const auto sample = Measure(engine, inference.device, requests, test.ignore_eos);
+            const auto sample = Measure(engine, inference_config.device, requests, test.ignore_eos);
             if (round >= 0) result.samples.push_back(sample);
         }
     }

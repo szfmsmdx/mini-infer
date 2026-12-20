@@ -21,17 +21,17 @@
 #include "mini_infer/tokenizer/tokenizer.h"
 
 inline mtensor::BlockManagerConfig MakeGPTBlockManagerConfig(const mtensor::InferenceConfig& inference_config,
-                                                             const mtensor::CommonModelConfig& model_config,
+                                                             const mtensor::ModelConfig& model_config,
                                                              std::size_t num_blocks) {
     using namespace mtensor;
-    const int kv_dim = model_config.num_key_value_heads * model_config.head_dim;
+    const int kv_dim = model_config.kv_width();
     const auto block_bytes = 2 * inference_config.cache_config.block_size * model_config.layers * kv_dim * sizeof(float);
     const auto budget_bytes = num_blocks * AlignBlockSize(inference_config.device, block_bytes);
     return BlockManagerConfig(inference_config, model_config, budget_bytes);
 }
 
 inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenizer& tokenizer,
-                                              std::vector<mtensor::Tokenizer::TokenId> tokens, const mtensor::InferenceConfig& inference,
+                                              std::vector<mtensor::Tokenizer::TokenId> tokens, const mtensor::InferenceConfig& inference_config,
                                               const mtensor::SamplingConfig& sampling_config, std::mt19937& rng) {
     using namespace mtensor;
     NoGradGuard no_grad;
@@ -40,18 +40,18 @@ inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mt
         std::cerr << "Enter a prompt\n";
         return std::nullopt;
     }
-    const auto model_config = GetCommonModelConfig(model.config());
-    const auto context = std::min(inference.max_seq_len, static_cast<std::size_t>(model_config.context_length));
-    const auto num_blocks = (context - 1) / inference.cache_config.block_size + 1;
-    const auto blocks = MakeGPTBlockManagerConfig(inference, model_config, num_blocks);
-    Scheduler scheduler(inference.scheduler_config, blocks);
+    const auto& model_config = model.config();
+    const auto context = std::min(inference_config.max_seq_len, static_cast<std::size_t>(model_config.context_length));
+    const auto num_blocks = (context - 1) / inference_config.cache_config.block_size + 1;
+    const auto blocks = MakeGPTBlockManagerConfig(inference_config, model_config, num_blocks);
+    Scheduler scheduler(inference_config.scheduler_config, blocks);
     const int vocab = tokenizer.vocab_size();
     std::vector<double> weights(vocab);
 
-    while (tokens.size() - prompt_length < inference.max_new_token) {
+    while (tokens.size() - prompt_length < inference_config.max_new_token) {
         // 窗口写满的那一轮仍可采出一个 token，下一轮从最新窗口重新计算位置。
         const auto length = std::min(context, tokens.size());
-        const auto remaining = inference.max_new_token - (tokens.size() - prompt_length);
+        const auto remaining = inference_config.max_new_token - (tokens.size() - prompt_length);
         const auto submitted = scheduler.add_request({tokens.end() - length, tokens.end()}, std::min(remaining, context - length + 1));
         if (submitted.status == RequestStatus::kError) {
             std::cerr << submitted.error_message << '\n';
@@ -88,7 +88,7 @@ inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mt
             }
             std::discrete_distribution<std::int32_t> sample(weights.begin(), weights.end());
             const auto token = sample(rng);
-            const bool is_eos = !inference.ignore_eos && sampling_config.is_eos(token);
+            const bool is_eos = !inference_config.ignore_eos && sampling_config.is_eos(token);
             scheduler.update_from_output(input, ModelOutput{{{item.req_id().value(), logits, token, is_eos}}}, results);
             if (is_eos) return tokenizer.decode({tokens.begin() + prompt_length, tokens.end()});
             tokens.push_back(token);

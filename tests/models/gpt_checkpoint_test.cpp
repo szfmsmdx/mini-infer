@@ -60,7 +60,7 @@ void CheckTensor(const Tensor& actual, const Tensor& expected, const char* messa
 }
 
 void CheckInitialParameters(const GPT& model, std::uint32_t seed) {
-    const auto config = GetCommonModelConfig(model.config());
+    const auto& config = model.config();
     const auto parameters = static_cast<const Module&>(model).parameters();
     Check(parameters.size() == 8u * config.layers + 2u, "GPT parameter count");
 
@@ -99,7 +99,7 @@ void CheckInitialParameters(const GPT& model, std::uint32_t seed) {
 
 void CheckModuleTraversal(const Model& model) {
     const auto& children = model.named_children();
-    Check(children.size() == static_cast<std::size_t>(GetCommonModelConfig(model.config()).layers) + 2,
+    Check(children.size() == static_cast<std::size_t>(model.config().layers) + 2,
           "GPT must enumerate only its direct children");
     Check(children.front().first == "token_embedding" && children[1].first == "decoder_0" &&
               children.back().first == "final_norm",
@@ -114,7 +114,7 @@ void CheckModuleTraversal(const Model& model) {
     Check(q_params.size() == 1, "Linear without bias has only one parameter");
 
     const auto parameters = model.parameters();
-    Check(parameters.size() == 8u * GetCommonModelConfig(model.config()).layers + 2u, "GPT recursive parameter count");
+    Check(parameters.size() == 8u * model.config().layers + 2u, "GPT recursive parameter count");
     Check(parameters[2].data_ptr() == q_params.front().data_ptr(),
           "Recursive traversal must return the original child weight");
 
@@ -144,9 +144,8 @@ void ExpectError(const std::string& expected, const std::function<void()>& actio
 
 void CheckConfigDispatch(const fs::path& path) {
     GPTConfig gpt{16, 8, 12, 3, 1};
-    gpt.heads = 6;
-    const auto common = GetCommonModelConfig(gpt);
-    Check(common.head_dim == 2 && common.num_key_value_heads == 6, "GPT head dimensions follow the current config");
+    const ModelConfig& base = gpt;
+    Check(base.kv_width() == 12, "GPT uses the full hidden width for KV");
     auto gpt_fields = gpt.to_json();
     gpt_fields["eos_token_id"] = 0;
     const auto gpt_eos = GPTConfig::load_from_json(gpt_fields);
@@ -157,35 +156,35 @@ void CheckConfigDispatch(const fs::path& path) {
     fields["eos_token_id"] = {2, 7};
     std::ofstream(path) << fields;
     const auto config = LoadModelConfig(path);
-    const auto& llama = std::get<LlamaConfig>(config);
+    const auto& llama = dynamic_cast<const LlamaConfig&>(*config);
     Check(llama.channels == 960 && llama.context_length == 8192 && llama.layers == 32 && llama.heads == 15 &&
               llama.num_key_value_heads == 5 && llama.intermediate_size == 2560 && llama.vocab_size == 49152 &&
               llama.rope_theta == 100000.0f && llama.rms_norm_eps == 1e-5f && llama.tie_word_embeddings,
           "Llama fields must come from the HF config");
-    SaveModelConfig(path, config);
-    const auto saved = GetCommonModelConfig(LoadModelConfig(path));
-    Check(SamplingConfig::load_from_model(saved).eos_token_ids == std::vector<std::int32_t>{2, 7},
+    SaveModelConfig(path, *config);
+    const auto saved = LoadModelConfig(path);
+    Check(SamplingConfig::load_from_model(*saved).eos_token_ids == std::vector<std::int32_t>{2, 7},
           "without a generation config, sampling uses the saved Llama EOS list");
     const auto generation_path = path.parent_path() / "generation_config.json";
     std::ofstream(generation_path) << R"({"eos_token_id":3})";
-    Check(SamplingConfig::load_from_model(saved).eos_token_ids == std::vector<std::int32_t>{3},
+    Check(SamplingConfig::load_from_model(*saved).eos_token_ids == std::vector<std::int32_t>{3},
           "generation EOS replaces rather than extends the model defaults");
     std::ofstream(generation_path) << "{}";
-    Check(SamplingConfig::load_from_model(saved).eos_token_ids == llama.eos_token_ids,
+    Check(SamplingConfig::load_from_model(*saved).eos_token_ids == llama.eos_token_ids,
           "a generation config without EOS keeps the model defaults");
     fs::remove(generation_path);
-    Check(std::get<LlamaConfig>(LoadModelConfig(path)).num_key_value_heads == 5, "Llama config round trip");
+    Check(saved->kv_width() == 320, "Llama config round trip");
     for (const char* key : {"type", "rope_type"}) {
         fields["rope_scaling"] = {{key, "linear"}, {"factor", 2.0}};
         std::ofstream(path) << fields;
         ExpectError("Llama only supports default RoPE scaling", [&] { (void)LoadModelConfig(path); });
         fields["rope_scaling"] = {{key, "default"}};
         std::ofstream(path) << fields;
-        Check(std::get<LlamaConfig>(LoadModelConfig(path)).rope_theta == llama.rope_theta, "explicit default RoPE");
+        Check(LoadModelConfig(path)->to_json().at("rope_theta") == llama.rope_theta, "explicit default RoPE");
     }
     fields["rope_scaling"] = nullptr;
     std::ofstream(path) << fields;
-    Check(std::get<LlamaConfig>(LoadModelConfig(path)).rope_theta == llama.rope_theta, "null RoPE scaling");
+    Check(LoadModelConfig(path)->to_json().at("rope_theta") == llama.rope_theta, "null RoPE scaling");
     fields["model_type"] = "unknown";
     std::ofstream(path) << fields;
     ExpectError("Unsupported model: unknown", [&] { (void)LoadModelConfig(path); });
@@ -219,8 +218,7 @@ void CheckLlamaTrainingStep(const ModelConfig& config, const ModelInput& input, 
 void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloat32) {
     // 显式 head_dim = 4，不等于 hidden_size / heads = 6。
     const auto config = LlamaConfig::load_from_json({{"vocab_size", 16}, {"max_position_embeddings", 12}, {"hidden_size", 24}, {"num_hidden_layers", 2}, {"num_attention_heads", 4}, {"head_dim", 4}, {"num_key_value_heads", 2}, {"intermediate_size", 32}, {"tie_word_embeddings", tied}, {"torch_dtype", dtype_name(dtype)}});
-    const auto common = GetCommonModelConfig(config);
-    Check(common.head_dim == 4 && common.num_key_value_heads == 2, "Llama must preserve explicit head dimensions");
+    Check(config.kv_width() == 8, "Llama must preserve explicit head dimensions");
     Llama model(config, kLoadDevice);
     const auto params = model.named_parameters();
     for (const auto& parameter : params) {
@@ -243,11 +241,11 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     constexpr int block_size = 4;
     const auto page_bytes = 2 * config.layers * block_size * config.num_key_value_heads * config.head_dim * sizeof(float);
     const auto page_allocation = AlignBlockSize(kLoadDevice, page_bytes);
-    InferenceConfig inference;
-    inference.device = kLoadDevice;
-    inference.scheduler_config.max_batch_size = 1;
-    inference.cache_config.block_size = block_size;
-    const BlockManagerConfig block_manager_config(inference, common, 4 * page_allocation);
+    InferenceConfig inference_config;
+    inference_config.device = kLoadDevice;
+    inference_config.scheduler_config.max_batch_size = 1;
+    inference_config.cache_config.block_size = block_size;
+    const BlockManagerConfig block_manager_config(inference_config, config, 4 * page_allocation);
     Check(block_manager_config.kv_width == 8, "GQA KV width uses the model's KV heads and explicit head dimension");
     BlockManager blocks(block_manager_config);
     const auto full_pages = blocks.block_addresses(blocks.allocate_block(2).value(), 0);
@@ -261,7 +259,7 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     if (dtype == Dtype::kBFloat16) {
         // 用同一段 token 错开一位做下一词预测，训练副本不影响后面的推理对照。
         const Tensor targets(ids + 1, {4}, Dtype::kInt32, kLoadDevice);
-        CheckLlamaTrainingStep(model_config, input(0, 4, full_pages), targets);
+        CheckLlamaTrainingStep(*model_config, input(0, 4, full_pages), targets);
     }
 
     NoGradGuard no_grad;
@@ -280,8 +278,8 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     }
 
     // 以 2.5 个 GQA 页为目标，给两次设备内存采样之间的波动留出余量。
-    inference.cache_config.kv_cache_ratio = 2.5 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
-    Engine engine(inference, model_config);
+    inference_config.cache_config.kv_cache_ratio = 2.5 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
+    Engine engine(inference_config, *model_config);
     const auto id = engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
     const auto first = engine.step();
     const auto* last = static_cast<const float*>(full.data_ptr()) + 4 * 16;
@@ -292,9 +290,9 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     Check(second.size() == 1 && !engine.has_unfinished_requests(), "Llama Engine decode");
 
     // 每轮预算为 2，小于 chunk_size 和上下文长度。第三轮才采样首个 token。
-    auto chunk_config = inference;
+    auto chunk_config = inference_config;
     chunk_config.scheduler_config = {1, 2, 3};
-    Engine chunked(chunk_config, model_config);
+    Engine chunked(chunk_config, *model_config);
     const auto chunk_id = chunked.submit({1, 7, 2, 5, 3}, 2).req_id.value();
     for (int i = 0; i < 2; ++i) {
         const auto step = chunked.step();
@@ -319,11 +317,11 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
 
     if (!tied) {
         // 两条 9-token 请求只有共享前两个满块，才能在 12-token 预算内同轮完成 prefill（9 + 1）。
-        inference.scheduler_config = {2, 12};
-        inference.cache_config.kv_cache_ratio = 8.0 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
-        Engine batch(inference, model_config);
-        Engine single_a(inference, model_config);
-        Engine single_b(inference, model_config);
+        inference_config.scheduler_config = {2, 12};
+        inference_config.cache_config.kv_cache_ratio = 8.0 * page_allocation / AvailableDeviceMemoryBytes(kLoadDevice);
+        Engine batch(inference_config, *model_config);
+        Engine single_a(inference_config, *model_config);
+        Engine single_b(inference_config, *model_config);
         const std::vector<std::int32_t> a{1, 2, 3, 4, 5, 6, 7, 8, 9};
         const std::vector<std::int32_t> b{1, 2, 3, 4, 5, 6, 7, 8, 10};
         const auto a_id = batch.submit(a, 2).req_id.value();
@@ -346,7 +344,7 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
         std::ofstream(directory / "generation_config.json") << nlohmann::json{{"eos_token_id", {(eos + 1) % 16, eos}}};
         // Engine 拿到的是已解析的配置；即使移开 config.json，也能初始化并读出权重。
         fs::rename(directory / "config.json", directory / "saved-config.json");
-        Engine eos_engine(inference, model_config);
+        Engine eos_engine(inference_config, *model_config);
         fs::rename(directory / "saved-config.json", directory / "config.json");
         const auto req_id = eos_engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
         const auto step = eos_engine.step();
@@ -354,8 +352,8 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
                   !step[0].token_id && !eos_engine.has_unfinished_requests(),
               "prefill EOS stops before the first decode");
 
-        inference.ignore_eos = true;
-        Engine fixed_length(inference, model_config);
+        inference_config.ignore_eos = true;
+        Engine fixed_length(inference_config, *model_config);
         const auto fixed_id = fixed_length.submit({1, 7, 2, 5, 3}, 2).req_id.value();
         const auto prefill = fixed_length.step();
         Check(prefill.size() == 1 && prefill[0].req_id == fixed_id && prefill[0].status == RequestStatus::kRunning &&
@@ -370,10 +368,10 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     if (dtype == Dtype::kBFloat16) {
         Module& module = llama;
         const auto& owned_config = restored->config();
-        Check(std::get<LlamaConfig>(owned_config).dtype == dtype && &owned_config != &model.config(),
+        Check(owned_config.dtype == dtype && &owned_config != &model.config(),
               "Each loaded Llama must own its checkpoint config");
         module.to_(Device::kCPU, Dtype::kFloat32);
-        Check(module.dtype() == Dtype::kFloat32 && std::get<LlamaConfig>(owned_config).dtype == Dtype::kFloat32 &&
+        Check(module.dtype() == Dtype::kFloat32 && owned_config.dtype == Dtype::kFloat32 &&
                   &owned_config == &llama.config(),
               "Module conversion must update the existing Llama config in place");
         const auto weights = module.parameters();
@@ -388,12 +386,12 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
         Check(converted.device() == kLoadDevice && converted.dtype() == Dtype::kFloat32, "Converted Llama forward");
         llama.save(directory / "fp32");
         const auto reloaded = LoadModel(directory / "fp32", kLoadDevice);
-        Check(GetCommonModelConfig(reloaded->config()).dtype == Dtype::kFloat32, "Saved Llama dtype");
+        Check(reloaded->config().dtype == Dtype::kFloat32, "Saved Llama dtype");
         const auto replay = dynamic_cast<Llama&>(*reloaded).forward(input(0, 5, full_pages));
         CheckTensor(replay.to(Device::kCPU), converted.to(Device::kCPU), "Converted Llama checkpoint logits");
 
         module.to_(Dtype::kBFloat16);
-        Check(std::get<LlamaConfig>(owned_config).dtype == dtype, "Llama config reference must follow dtype-only conversion");
+        Check(owned_config.dtype == dtype, "Llama config reference must follow dtype-only conversion");
         const auto round_trip = llama.forward(input(0, 5, full_pages));
         Check(round_trip.dtype() == dtype && round_trip.device() == kLoadDevice, "Llama dtype-only conversion");
         CheckTensor(round_trip.to(Dtype::kFloat32).to(Device::kCPU), full, "Llama BF16 round trip logits");
@@ -486,7 +484,7 @@ void CheckEngineTokenBudget(const ModelConfig& model_config, double kv_cache_rat
     inference_config.cache_config.block_size = 4;
     inference_config.cache_config.kv_cache_ratio = kv_cache_ratio;
     inference_config.scheduler_config.max_batch_size = 2;
-    const auto context = static_cast<std::size_t>(GetCommonModelConfig(model_config).context_length);
+    const auto context = static_cast<std::size_t>(model_config.context_length);
 
     // 分别让配置和模型决定有效上限。抢占后丢失全部前缀时也要能重算整条序列。
     for (const auto max_seq_len : {context - 1, context + 1}) {
@@ -531,19 +529,19 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const Tok
     tiny_budget.cache_config.kv_cache_ratio = std::numeric_limits<double>::min();
     const auto config_path_json = directory / "config.json";
     const auto config = LoadModelConfig(config_path_json);
-    CheckEngineTokenBudget(config, test_ratio);
-    ExpectError("KV cache budget must cover at least one block", [&] { Engine engine(tiny_budget, config); });
+    CheckEngineTokenBudget(*config, test_ratio);
+    ExpectError("KV cache budget must cover at least one block", [&] { Engine engine(tiny_budget, *config); });
 
     std::set<fs::path> files;
     for (const auto& entry : fs::directory_iterator(directory)) files.insert(entry.path().filename());
     Check(files == std::set<fs::path>{"config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"},
           "Model directory layout");
-    Check(std::holds_alternative<GPTConfig>(config), "Saved architecture");
+    Check(config->model_type == GPTConfig::kModelType, "Saved architecture");
     // 配置文件不可替换时，已经替换的权重应恢复为原模型的权重。
     const auto previous_config = directory / "saved-config.json";
     fs::rename(config_path_json, previous_config);
     fs::create_directory(config_path_json);
-    const GPT replacement(std::get<GPTConfig>(config), Device::kCPU, 42);
+    const GPT replacement(dynamic_cast<const GPTConfig&>(*config), Device::kCPU, 42);
     ExpectError("Not a model file: " + config_path_json.string(), [&] { replacement.save(directory); });
     fs::remove(config_path_json);
     fs::rename(previous_config, config_path_json);
@@ -635,7 +633,7 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const Tok
 }
 
 void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConfig& inference_config) {
-    const auto config = GetCommonModelConfig(reference.config());
+    const auto& config = reference.config();
     const auto block_bytes = 2 * inference_config.cache_config.block_size * config.layers * config.channels * sizeof(float);
     const BlockManagerConfig block_manager_config(inference_config, config, 3 * AlignBlockSize(kLoadDevice, block_bytes));
     BlockManager blocks(block_manager_config);
@@ -703,7 +701,7 @@ void TestModelRoundTrip(const fs::path& path) {
     inference_config.max_seq_len = config.context_length + 1;
     inference_config.cache_config.block_size = 4;
     const auto model_config = LoadModelConfig(path / "config.json");
-    Worker worker(inference_config, model_config);
+    Worker worker(inference_config, *model_config);
     // 块池尚未建立，试跑两条达到模型上下文上限的序列。
     const auto peak = worker.profile_run();
     Check(peak >= 2u * config.context_length * config.vocab_size * sizeof(float),
@@ -712,7 +710,7 @@ void TestModelRoundTrip(const fs::path& path) {
     auto restored_tokenizer = LoadTokenizer(path);
     CheckWorkerExecute(worker, dynamic_cast<CausalLM&>(*restored), inference_config);
     CheckModuleTraversal(*restored);
-    const auto loaded = GetCommonModelConfig(restored->config());
+    const auto& loaded = restored->config();
     Check(loaded.vocab_size == config.vocab_size &&
               loaded.context_length == config.context_length &&
               loaded.channels == config.channels && loaded.heads == config.heads &&
@@ -739,7 +737,7 @@ void TestModelRoundTrip(const fs::path& path) {
         const auto block_size = prefill_config.cache_config.block_size;
         const auto page_count = (prompt.numel() - 1) / block_size + 1;
         const auto page_bytes = 2 * block_size * config.layers * config.channels * sizeof(float);
-        const BlockManagerConfig block_manager_config(prefill_config, GetCommonModelConfig(lm.config()),
+        const BlockManagerConfig block_manager_config(prefill_config, lm.config(),
                                                       page_count * AlignBlockSize(device, page_bytes));
         BlockManager blocks(block_manager_config);
         const auto pages = blocks.allocate_block(page_count);
@@ -769,7 +767,7 @@ void TestModelRoundTrip(const fs::path& path) {
     ExpectError("Invalid weight offsets: " + model.named_parameters().back().first,
                 [&] { (void)LoadModel(path, kLoadDevice); });
 
-    const auto& owned_config = std::get<GPTConfig>(model.config());
+    const auto& owned_config = model.config();
     model.to_(Dtype::kBFloat16);
     Check(&owned_config != &config && owned_config.dtype == Dtype::kBFloat16 && config.dtype == Dtype::kFloat32,
           "Converting GPT must leave the caller's config unchanged");

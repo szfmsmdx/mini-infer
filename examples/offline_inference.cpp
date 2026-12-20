@@ -21,19 +21,18 @@ int main(int argc, char** argv) {
     try {
         const std::filesystem::path config_path(argv[2]);
         const auto root = ReadYamlConfig(config_path);
-        const auto inference = LoadInferenceConfig(GetNode(root, "setting"));
+        const auto inference_config = LoadInferenceConfig(GetNode(root, "setting"));
         const auto model_spec = GetNode(root, "model_spec");
-        const auto model = LoadModelConfig(model_spec, config_path);
+        const auto model_config = LoadModelConfig(model_spec, config_path);
         const auto base = GetNode(model_spec, "base_model");
 
-        const auto common = GetCommonModelConfig(model);
-        const auto tokenizer_dir = base["tokenizer_dir"] ? ReadPath(base, "tokenizer_dir", config_path) : common.model_dir;
+        const auto tokenizer_dir = base["tokenizer_dir"] ? ReadPath(base, "tokenizer_dir", config_path) : model_config->model_dir;
         const auto tokenizer = LoadTokenizer(tokenizer_dir);
-        if (tokenizer->vocab_size() != common.vocab_size) {
+        if (tokenizer->vocab_size() != model_config->vocab_size) {
             throw std::invalid_argument("Tokenizer vocabulary differs from model config");
         }
 
-        Engine engine(inference, model);
+        Engine engine(inference_config, *model_config);
         std::vector<std::string_view> prompts(argv + 3, argv + argc);
         if (prompts.empty()) prompts = {"The capital of France is", "The largest planet in our solar system is"};
 
@@ -43,7 +42,7 @@ int main(int argc, char** argv) {
         };
         std::map<RequestId, Completion> completions;
         for (const auto prompt : prompts) {
-            const auto result = engine.submit(tokenizer->encode(prompt), inference.max_new_token);
+            const auto result = engine.submit(tokenizer->encode(prompt), inference_config.max_new_token);
             if (!result.req_id) throw std::runtime_error(result.error_message);
             completions[*result.req_id].prompt = prompt;
         }

@@ -56,8 +56,8 @@ Config LoadConfig(int argc, char** argv, const std::string& suite) {
     if (config.format != "md" && config.format != "json" && config.format != "jsonl") {
         throw std::invalid_argument("Expected output format md, json or jsonl");
     }
-    config.inference = LoadInferenceConfig(GetNode(root, "setting"));
-    config.model = LoadModelConfig(GetNode(root, "model_spec"), path);
+    config.inference_config = LoadInferenceConfig(GetNode(root, "setting"));
+    config.model_config = LoadModelConfig(GetNode(root, "model_spec"), path);
     return config;
 }
 
@@ -77,8 +77,8 @@ std::vector<std::size_t> Lengths(const YAML::Node& node, bool allow_zero) {
 }
 
 Json Metadata(const Config& config) {
-    const auto model = GetCommonModelConfig(config.model);
-    const auto path = model.model_dir / "model.safetensors";
+    const auto& model_config = *config.model_config;
+    const auto path = model_config.model_dir / "model.safetensors";
     // 加载器已验证权重同类型且数据连续；去掉文件头后只剩参数字节。
     std::ifstream file(path, std::ios::binary);
     std::uint64_t header = 0;
@@ -87,7 +87,7 @@ Json Metadata(const Config& config) {
         throw std::runtime_error("Invalid safetensors header: " + path.u8string());
     }
     const auto size = bytes - sizeof(header) - header;
-    const bool cuda = config.inference.device == Device::kCUDA;
+    const bool cuda = config.inference_config.device == Device::kCUDA;
     const auto now = std::time(nullptr);
     char timestamp[32]{};
     std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&now));
@@ -96,17 +96,17 @@ Json Metadata(const Config& config) {
         {"backends", cuda ? "CUDA" : "CPU"},
         {"test_time", timestamp},
         {"model_filename", path.u8string()},
-        {"model_type", model.model_dir.filename().u8string()},
+        {"model_type", model_config.model_dir.filename().u8string()},
         {"model_size", size},
-        {"model_n_params", size / dtype_size(model.dtype)},
-        {"dtype", dtype_name(model.dtype)},
+        {"model_n_params", size / dtype_size(model_config.dtype)},
+        {"dtype", dtype_name(model_config.dtype)},
         {"type_k", "f32"},
         {"type_v", "f32"},
-        {"n_batch", config.inference.scheduler_config.max_batched_tokens},
-        {"max_batch_size", config.inference.scheduler_config.max_batch_size},
-        {"block_size", config.inference.cache_config.block_size},
-        {"kv_cache_ratio", config.inference.cache_config.kv_cache_ratio},
-        {"max_seq_len", std::min<std::size_t>(model.context_length, config.inference.max_seq_len)},
+        {"n_batch", config.inference_config.scheduler_config.max_batched_tokens},
+        {"max_batch_size", config.inference_config.scheduler_config.max_batch_size},
+        {"block_size", config.inference_config.cache_config.block_size},
+        {"kv_cache_ratio", config.inference_config.cache_config.kv_cache_ratio},
+        {"max_seq_len", std::min<std::size_t>(model_config.context_length, config.inference_config.max_seq_len)},
         {"seed", config.seed},
         {"warmup", config.warmup},
         {"repeat", config.repeat},

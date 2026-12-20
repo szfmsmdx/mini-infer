@@ -125,21 +125,20 @@ Server::Server(const std::filesystem::path& config_path) {
     const auto inference_config = LoadInferenceConfig(GetNode(root, "setting"));
     const auto model_spec = GetNode(root, "model_spec");
     const auto model_config = LoadModelConfig(model_spec, config_path);
-    const auto common_model_config = GetCommonModelConfig(model_config);
     if (log_enabled_) {
         std::ostringstream message;
-        message << "Model | " << common_model_config.model_type
+        message << "Model | " << model_config->model_type
                 << "  device=" << (inference_config.device == Device::kCUDA ? "cuda" : "cpu")
-                << "  dtype=" << dtype_name(common_model_config.dtype)
-                << "  layers=" << common_model_config.layers << "  vocab_size=" << common_model_config.vocab_size;
+                << "  dtype=" << dtype_name(model_config->dtype)
+                << "  layers=" << model_config->layers << "  vocab_size=" << model_config->vocab_size;
         logger.progress(message.str());
     }
     const auto base = GetNode(model_spec, "base_model");
     const auto tokenizer_dir = base["tokenizer_dir"] ? ReadPath(base, "tokenizer_dir", config_path)
-                                                     : common_model_config.model_dir;
+                                                     : model_config->model_dir;
     if (log_enabled_) logger.progress("Tokenizer | Loading from " + tokenizer_dir.u8string());
     tokenizer_ = LoadTokenizer(tokenizer_dir);
-    if (tokenizer_->vocab_size() != common_model_config.vocab_size) {
+    if (tokenizer_->vocab_size() != model_config->vocab_size) {
         throw std::invalid_argument("Tokenizer vocabulary differs from model config");
     }
     max_new_token_ = inference_config.max_new_token;
@@ -158,7 +157,7 @@ Server::Server(const std::filesystem::path& config_path) {
     }
 #endif
     if (periodic_log || prometheus) metrics_ = std::make_unique<profile::Metrics>(prometheus);
-    engine_ = std::make_unique<AsyncEngine>(inference_config, model_config, metrics_.get());
+    engine_ = std::make_unique<AsyncEngine>(inference_config, *model_config, metrics_.get());
     if (periodic_log) engine_log_.emplace(std::chrono::seconds(interval_s));
     if (log_enabled_) {
         logger.progress("AsyncEngine | Inference thread started");

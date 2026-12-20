@@ -1,7 +1,6 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
-#include <variant>
 #include <vector>
 
 #include "mini_infer/io/model_loader.h"
@@ -17,19 +16,21 @@ namespace fs = std::filesystem;
 
 std::unique_ptr<Model> LoadModel(const std::filesystem::path& path, Device device) {
     const auto config_file = path.filename() == "config.json" ? path : path / "config.json";
-    return LoadCausalLM(LoadModelConfig(config_file), device);
+    return LoadCausalLM(*LoadModelConfig(config_file), device);
 }
 
 std::unique_ptr<CausalLM> LoadCausalLM(const ModelConfig& config, Device device) {
     NoGradGuard no_grad;
     std::unique_ptr<CausalLM> model;
-    if (const auto* gpt = std::get_if<GPTConfig>(&config)) {
+    // 按实际配置类型构造模型，模型独占自己的配置，调用方可以继续复用原配置。
+    if (const auto* gpt = dynamic_cast<const GPTConfig*>(&config)) {
         model = std::make_unique<GPT>(*gpt, device);
+    } else if (const auto* llama = dynamic_cast<const LlamaConfig*>(&config)) {
+        model = std::make_unique<Llama>(*llama, device);
     } else {
-        model = std::make_unique<Llama>(std::get<LlamaConfig>(config), device);
+        throw std::invalid_argument("Unsupported model: " + std::string(config.model_type));
     }
-    const auto weight_path = std::visit([](const auto& value) { return value.model_dir / "model.safetensors"; }, config);
-    model->load_weights(weight_path);
+    model->load_weights(config.model_dir / "model.safetensors");
     return model;
 }
 

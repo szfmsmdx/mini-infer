@@ -41,7 +41,7 @@ LlamaConfig LlamaConfig::load_from_json(const nlohmann::json& fields) {
 }
 
 void LlamaConfig::validate() const {
-    CommonModelConfig::validate();
+    ModelConfig::validate();
     if (channels % heads != 0 || head_dim <= 0 || head_dim % 2 != 0 ||
         head_dim > std::numeric_limits<int>::max() / heads ||
         num_key_value_heads <= 0 || heads % num_key_value_heads != 0) {
