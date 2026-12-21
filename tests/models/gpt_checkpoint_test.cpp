@@ -262,6 +262,10 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
         CheckLlamaTrainingStep(*model_config, input(0, 4, full_pages), targets);
     }
 
+    Tensor direct({1, config.vocab_size}, Dtype::kFloat32, kLoadDevice);
+    ExpectError("forward: logits_out requires NoGradGuard", [&] {
+        (void)llama.forward(input(0, 5, split_pages), true, &direct);
+    });
     NoGradGuard no_grad;
     const Tensor logits = model.forward(input(0, 5, full_pages), false);
     Check(logits.dtype() == dtype, "Llama logits dtype differs from config");
@@ -271,6 +275,10 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
           "Llama last-token logits must retain the batch dimension and model dtype");
     CheckTensor(last_logits.to(Dtype::kFloat32).to(Device::kCPU), full.narrow(0, 4, 1),
                 "Llama last-token projection differs from full prefill");
+    const auto projected = llama.forward(input(0, 5, split_pages), true, &direct);
+    Check(projected.data_ptr() == direct.data_ptr(), "Llama must return the supplied logits buffer");
+    CheckTensor(direct.to(dtype).to(Dtype::kFloat32).to(Device::kCPU), full.narrow(0, 4, 1),
+                "Rounding the direct Llama projection must recover the original logits");
     const Tensor prefix = llama.forward(input(0, 4, split_pages), false).to(Dtype::kFloat32).to(Device::kCPU);
     const Tensor decode = llama.forward(input(4, 1, split_pages), false).to(Dtype::kFloat32).to(Device::kCPU);
     Check(full.shape() == std::vector<int>{5, 16}, "Llama logits shape");
@@ -287,7 +295,8 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     Engine engine(inference_config, *model_config);
     const auto id = engine.submit({1, 7, 2, 5, 3}, 2).req_id.value();
     const auto first = engine.step();
-    const auto* last = static_cast<const float*>(full.data_ptr()) + 4 * 16;
+    const auto direct_host = direct.to(Device::kCPU);
+    const auto* last = static_cast<const float*>(direct_host.data_ptr());
     Check(first.size() == 1 && first.front().req_id == id &&
               first.front().token_id == std::max_element(last, last + 16) - last,
           "Llama Engine prefill");
@@ -657,8 +666,19 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
           "only the second request asked for a token");
 
     const auto check_last_row = [&](const ModelInputItem& input, const ModelOutputItem& output) {
-        const Tensor single = reference.forward(ModelInput({input}), false);
-        const Tensor expected = single[single.size(0) - 1].to(Dtype::kFloat32).to(Device::kCPU);
+        const ModelInput request({input});
+        Tensor direct({1, config.vocab_size}, Dtype::kFloat32, kLoadDevice);
+        const auto projected = reference.forward(request, true, &direct);
+        Check(projected.data_ptr() == direct.data_ptr(), "GPT must return the supplied logits buffer");
+        const Tensor expected = direct[0].to(Device::kCPU);
+        const Tensor single = reference.forward(request, false);
+        const Tensor last = single[single.size(0) - 1].to(Dtype::kFloat32).to(Device::kCPU);
+        CheckTensor(expected.to(config.dtype).to(Dtype::kFloat32), last,
+                    "Rounding the direct GPT projection must recover the original logits");
+        if (config.dtype == Dtype::kBFloat16) {
+            Check(std::memcmp(expected.data_ptr(), last.data_ptr(), expected.nbytes()) != 0,
+                  "FP32 logits must retain more than BF16 precision");
+        }
         Check(output.logits.device() == kLoadDevice && output.logits.dtype() == Dtype::kFloat32 &&
                   output.logits.shape() == expected.shape(),
               "Worker must return one vocabulary row on its device");
@@ -700,10 +720,9 @@ void CheckLastLogitsBudget(const fs::path& path, Dtype dtype) {
     const auto loaded = LoadModelConfig(path / "config.json");
     Worker worker(inference, *loaded);
     const auto peak = worker.profile_run();
-    // FP32 缓冲区在试跑前已分配，转换 BF16 时不应再分配一份 FP32 logits。
+    // FP32 缓冲区在试跑前已分配，试跑时不应再分配任何精度的整批 logits。
     const auto row_bytes = config.vocab_size * dtype_size(dtype);
-    Check(peak >= 16 * row_bytes && peak < 32 * row_bytes,
-          "Worker must project one row per request without a temporary FP32 batch");
+    Check(peak > 0 && peak < 16 * row_bytes, "Worker must project directly into the preallocated buffer");
     if (dtype == Dtype::kBFloat16) {
         NoGradGuard no_grad;
         CheckWorkerExecute(worker, *LoadCausalLM(*loaded, kLoadDevice), inference);
@@ -734,8 +753,8 @@ void TestModelRoundTrip(const fs::path& path) {
     Worker worker(inference_config, *model_config);
     // 块池尚未建立，试跑两条达到模型上下文上限的序列。
     const auto peak = worker.profile_run();
-    Check(peak >= 2u * config.vocab_size * sizeof(float),
-          "Worker prefill profile includes one logits row per sequence");
+    Check(peak >= 2u * config.context_length * config.channels * sizeof(float),
+          "Worker prefill profile must include the full input activations");
     auto restored = LoadModel(path, kLoadDevice);
     auto restored_tokenizer = LoadTokenizer(path);
     CheckWorkerExecute(worker, dynamic_cast<CausalLM&>(*restored), inference_config);

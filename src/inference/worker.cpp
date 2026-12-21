@@ -13,7 +13,6 @@
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/io/model_loader.h"
 #include "mini_infer/ops/sample.h"
-#include "ops/copy/copy.h"
 #include "utils/logger.h"
 
 namespace mtensor {
@@ -40,7 +39,7 @@ std::size_t Worker::profile_run() {
         throw std::length_error("Profile prefill exceeds the ModelInput token range");
     }
 
-    // 中间激活按 token 数分配，末行 logits 按请求数分配。把预算分给尽可能多的非空请求。
+    // 中间激活按 token 数分配，末行投影复用已有缓冲区。把预算分给尽可能多的非空请求。
     const int tokens = static_cast<int>(profile_tokens);
     const int batch_size = std::min(max_batch_size, tokens);
 
@@ -86,10 +85,9 @@ std::size_t Worker::compute_kv_cache_budget() {
 }
 
 void Worker::compute_logits(const ModelInput& input) {
-    const Tensor logits = model_->forward(input, /*last_only=*/true);
     const auto rows = static_cast<int>(input.batches().size());
     Tensor active = logits_buffer_.narrow(0, 0, rows);
-    cast_out(logits, active);
+    model_->forward(input, /*last_only=*/true, &active);
 }
 
 ModelOutput Worker::execute(const ModelInput& input) {

@@ -33,7 +33,8 @@ private:
 class CausalLM : public Model {
 public:
     // last_only 为 true 时每条序列只返回末行 [batch_size, vocab_size]，否则返回 [total_tokens, vocab_size]。
-    virtual Tensor forward(const ModelInput& input, bool last_only) = 0;
+    // 仅在 NoGradGuard 下可传入独立、连续的 logits_out，按其精度直接写回并返回同一视图。
+    virtual Tensor forward(const ModelInput& input, bool last_only, Tensor* logits_out = nullptr) = 0;
 
 protected:
     using Model::Model;

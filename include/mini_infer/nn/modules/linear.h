@@ -28,6 +28,7 @@ public:
 
     // x: [batch, in_features] -> [batch, out_features]
     Tensor forward(const Tensor& x) override;
+    const Tensor& weight() const { return weight_; }
 
 private:
     void init() override;

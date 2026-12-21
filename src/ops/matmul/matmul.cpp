@@ -8,6 +8,7 @@
 #include "backend/dispatch.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "core/tensor/check.h"
+#include "ops/matmul/kernels.h"
 
 namespace mtensor {
 
@@ -17,14 +18,26 @@ public:
     std::vector<Tensor> backward(const Tensor& output_grad) override;
 };
 
+Tensor MatmulInput(const Tensor& a, Dtype weight_dtype) {
+    if (a.dtype() == weight_dtype) return a;
+    // 两种半精度之间经 FP32 转换；一端已经是 FP32 时，同类型 to 不分配。
+    NoGradGuard no_grad;
+    return a.to(Dtype::kFloat32).to(weight_dtype);
+}
+
 Tensor& matmul_out(const Tensor& a, const Tensor& b, Tensor& output) {
+    profile::Scope trace(profile::Tag::Matmul);
     CheckNotEmpty(a, "matmul_out: left input must not be empty");
     CheckNotEmpty(b, "matmul_out: right input must not be empty");
     CheckNotEmpty(output, "matmul_out: output must not be empty");
-    CheckSameDtype(a, b, "matmul_out: inputs must have the same dtype");
     CheckSameDevice(a, b, "matmul_out: inputs must be on the same device");
-    CheckSameDtype(a, output, "matmul_out: output dtype must match");
     CheckSameDevice(a, output, "matmul_out: output device must match");
+    if (a.dtype() != b.dtype() || a.dtype() != output.dtype()) {
+        constexpr auto message = "matmul_out: mixed dtypes require floating inputs and output";
+        CheckFloatingDtype(a.dtype(), message);
+        CheckFloatingDtype(b.dtype(), message);
+        CheckFloatingDtype(output.dtype(), message);
+    }
     if (a.dim() != 2 || b.dim() != 2 || output.dim() != 2 ||
         a.size(1) != b.size(0) ||
         output.size(0) != a.size(0) || output.size(1) != b.size(1)) {
@@ -38,9 +51,7 @@ Tensor& matmul_out(const Tensor& a, const Tensor& b, Tensor& output) {
     return output;
 }
 
-
 Tensor matmul(const Tensor& a, const Tensor& b) {
-    profile::Scope trace(profile::Tag::Matmul);
     CheckNotEmpty(a, "matmul: left input must not be empty");
     CheckNotEmpty(b, "matmul: right input must not be empty");
     CheckSameDtype(a, b, "matmul: inputs must have the same dtype");
@@ -70,7 +81,6 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
 Tensor Tensor::matmul(const Tensor& other) const {
     return mtensor::matmul(*this, other);
 }
-
 
 std::vector<Tensor> MatmulNode::backward(const Tensor& output_grad) {
     const Tensor a = saved_inputs[0].unpack("MatmulNode::backward: left input");

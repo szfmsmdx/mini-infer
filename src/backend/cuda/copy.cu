@@ -33,7 +33,8 @@ __global__ void CastKernel(const void* input, void* output, Dtype in_dtype, Dtyp
 #if __CUDA_ARCH__ >= 700
                            __grid_constant__
 #endif
-                           const CUDALayout layout, std::size_t count) {
+                           const CUDALayout layout,
+                           std::size_t count) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const std::size_t offset = GetNumelIndex(i, layout);

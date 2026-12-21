@@ -121,11 +121,7 @@ void RegisterCPUKernels(KernelTable& table) {
         +[](DeviceContext&, const Tensor& prob, const Tensor& grad, int dim, Tensor& dx) {
             SoftmaxBackwardCPU(prob, grad, dim, dx);
         });
-    table.matmul.register_fn(Device::kCPU,
-        +[](DeviceContext&, const Tensor& a, const Tensor& b, Tensor& out) {
-            MatmulCPU(a.data_ptr(), b.data_ptr(), out.data_ptr(), a.dtype(),
-                      a.size(0), a.size(1), b.size(1), a.stride(), b.stride());
-        });
+    table.matmul.register_fn(Device::kCPU, +[](DeviceContext&, const Tensor& a, const Tensor& b, Tensor& out) { MatmulCPU(a, b, out); });
     table.matmul_backward.register_fn(Device::kCPU,
         +[](DeviceContext&, const Tensor& a, const Tensor& b, const Tensor& grad,
             Tensor& da, Tensor& db) {

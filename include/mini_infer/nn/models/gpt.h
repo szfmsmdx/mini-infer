@@ -17,7 +17,7 @@ class GPT : public CausalLM {
 public:
     GPT(GPTConfig config, Device device, std::uint32_t seed = 1337);
 
-    Tensor forward(const ModelInput& input, bool last_only) override;
+    Tensor forward(const ModelInput& input, bool last_only, Tensor* logits_out = nullptr) override;
 
 private:
     GPT(GPTConfig config, Device device, std::mt19937 rng);
