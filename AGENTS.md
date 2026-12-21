@@ -60,7 +60,7 @@
 - CMake 库目标为 `mini_infer`，构建产物放在 Git 忽略的 `build/`。
 - CMake 检测到 CUDA Toolkit 12.4+ 和可用编译器时启用 CUDA，否则构建 CPU 版。默认 CUDA 架构为 SM80。用 `nvcc --version` 查 Toolkit，用 `nvidia-smi` 查 GPU。
 - Windows 上按需用 `cmake/windows-cuda.cmake` 接入本机 CUDA toolset；该文件不入库。
-- `test.sh` 构建并运行 CTest。`setup.ipynb` 在 Colab 用远端 `main` 做 CUDA 测试和基准，不用于验证本地未推送的改动。
+- 用户要求验证时，用 CMake 构建当前工作区的代码，用 CTest 运行测试。算子基准单独构建，命令见下方「构建、测试与基准」。
 
 ## 参考链接
 
@@ -68,7 +68,7 @@
 - [Tensor 存储、布局与迁移](src/core/tensor/README.md)
 - [算子入口与后端](src/ops/README.md)
 - [Autograd 与版本检查](src/core/autograd/README.md)
-- [GPT 训练、checkpoint 与续写](examples/nanogpt/README.md)
+- [SmolLM2 微调、checkpoint 与对话](examples/nanogpt/README.md)
 - [构建、测试与基准](tests/README.md)
 - [CI、覆盖率特批和 Draft 状态](ci/README.md)
 - [Codex Code Review 设置](https://chatgpt.com/settings/code-review)
