@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <type_traits>
 #include <cub/block/block_reduce.cuh>
@@ -37,6 +38,50 @@ __device__ T ScaleNormalized(float value, Scale scale) {
             return static_cast<T>(value * static_cast<float>(scale));
         }
         return result;
+    }
+}
+
+// 连续行用一次向量访存读四个元素，平方和归约期间把输入和权重留在寄存器中。
+template <typename T>
+struct alignas(4 * sizeof(T)) NormPack {
+    T data[4];
+};
+
+constexpr int kPackedThreads = 256;
+
+template <typename T>
+__global__ void RMSNormPackedKernel(const NormPack<T>* x, const NormPack<T>* weight,
+                                    NormPack<T>* output, int packs, float eps) {
+    const int col = threadIdx.x;
+    const auto index = static_cast<std::size_t>(blockIdx.x) * packs + col;
+    float values[4];
+    NormPack<T> scale;
+    float sum = 0.0f;
+    if (col < packs) {
+        const auto input = x[index];
+        scale = weight[col];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            values[i] = static_cast<float>(input.data[i]);
+            sum += values[i] * values[i];
+        }
+    }
+
+    // 每个 warp 写一份部分和。同步一次后，各 warp 独立算出相同的整行平方和。
+    constexpr int warps = kPackedThreads / 32;
+    __shared__ float partial[warps];
+    for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffff, sum, offset);
+    if (col % 32 == 0) partial[col / 32] = sum;
+    __syncthreads();
+    sum = partial[col % warps];
+    for (int offset = warps / 2; offset > 0; offset /= 2) sum += __shfl_xor_sync(0xffffffff, sum, offset);
+
+    if (col < packs) {
+        const float inv_rms = rsqrtf(sum / (packs * 4) + eps);
+        NormPack<T> result;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) result.data[i] = ScaleNormalized<T>(values[i] * inv_rms, scale.data[i]);
+        output[index] = result;
     }
 }
 
@@ -79,12 +124,21 @@ __global__ void RMSNormKernel(const T* x, const T* weight, T* output,
 
 template <typename T>
 void LaunchRMSNorm(const Tensor& x, const Tensor& weight, float eps, Tensor& output) {
-    const std::size_t rows = x.numel() / x.size(x.dim() - 1);
-    const auto blocks = static_cast<unsigned int>(std::min<std::size_t>(rows, 65535));
+    const int features = weight.size(0);
+    const std::size_t rows = x.numel() / features;
     const auto* input = static_cast<const T*>(x.data_ptr());
     const auto* scale = static_cast<const T*>(weight.data_ptr());
     auto* result = static_cast<T*>(output.data_ptr());
-    RMSNormKernel<T><<<blocks, kNormThreads>>>(input, scale, result, PackLayout(x), weight.stride()[0], rows, eps);
+    using Pack = NormPack<T>;
+    const auto aligned = [](const T* p) { return reinterpret_cast<std::uintptr_t>(p) % alignof(Pack) == 0; };
+    if (features % 4 == 0 && features <= 4 * kPackedThreads && rows <= 65535 &&
+        x.is_contiguous() && weight.is_contiguous() && aligned(input) && aligned(scale) && aligned(result)) {
+        RMSNormPackedKernel<<<static_cast<unsigned int>(rows), kPackedThreads>>>(
+            reinterpret_cast<const Pack*>(input), reinterpret_cast<const Pack*>(scale), reinterpret_cast<Pack*>(result), features / 4, eps);
+    } else {
+        const auto blocks = static_cast<unsigned int>(std::min<std::size_t>(rows, 65535));
+        RMSNormKernel<T><<<blocks, kNormThreads>>>(input, scale, result, PackLayout(x), weight.stride()[0], rows, eps);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

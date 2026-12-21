@@ -127,6 +127,20 @@ void CheckStructure(Dtype dtype) {
             }
         }
     }
+    {
+        // 连续视图也可能从第 2 个元素开始，不能据此假定四元素对齐。
+        Tensor storage({13}, dtype, kDevice);
+        storage.fill_(1);
+        storage.narrow(0, 0, 1).fill_(-1);
+        const auto aligned = storage.narrow(0, 0, 12);
+        const auto shifted = storage.narrow(0, 1, 12);
+        for (const auto& y : {rms_norm(shifted, aligned, 3), rms_norm(aligned, shifted, 3)}) {
+            const auto host = y.to(Device::kCPU);
+            const auto* data = static_cast<const T*>(host.data_ptr());
+            for (int i = 0; i < 12; ++i)
+                Require(static_cast<float>(data[i]) == (i == 0 ? -0.5f : 0.5f), "RMSNorm unaligned contiguous view");
+        }
+    }
     for (bool change_weight : {false, true}) {
         Tensor output = module(x);
         if (change_weight) w.fill_(1);
@@ -147,6 +161,21 @@ void CheckStructure(Dtype dtype) {
     rejects([&] { RMSNorm invalid(wrong_length, 1e-5f); invalid(x); });
     Tensor scalar(xv, {}, dtype, kDevice);
     rejects([&] { module(scalar); });
+}
+
+void CheckBFloat16Rounding() {
+    // 首组检查中点舍入，第二组含 NaN，末尾还剩一个标量。
+    Tensor x({17}, Dtype::kBFloat16, Device::kCPU);
+    x.fill_(1);
+    std::vector<BFloat16> scales(17, BFloat16(-3));
+    scales[0] = BFloat16::from_bits(1);
+    scales[1] = BFloat16::from_bits(3);
+    scales[9] = BFloat16::from_bits(0x7fc1);
+    const Tensor weight(scales.data(), {17}, Dtype::kBFloat16, Device::kCPU);
+    const auto result = rms_norm(x, weight, 3.0f);
+    const auto* data = static_cast<const BFloat16*>(result.data_ptr());
+    for (int i = 0; i < 17; ++i)
+        Require(data[i].bits == EncodeBFloat16(0.5f * static_cast<float>(scales[i])), "RMSNorm BF16 rounding");
 }
 
 void CheckHalfScaleRange() {
@@ -282,6 +311,7 @@ int main(int argc, char** argv) {
             CheckStructure<float>(Dtype::kFloat32);
             CheckStructure<Float16>(Dtype::kFloat16);
             CheckStructure<BFloat16>(Dtype::kBFloat16);
+            if constexpr (kDevice == Device::kCPU) CheckBFloat16Rounding();
             CheckHalfScaleRange();
         } else if (argc == 2) {
             std::ofstream out(argv[1]);

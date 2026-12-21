@@ -24,6 +24,38 @@ std::size_t OffsetAt(const Tensor& x, std::size_t index) {
     return offset;
 }
 
+#ifdef MINI_INFER_X86_AVX2
+// 只向量化归一化和写回，不改变平方和的累加顺序。返回首个未处理的列。
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((target("avx2")))
+#endif
+int
+ScaleBF16AVX2(const BFloat16* x, const BFloat16* weight, BFloat16* output, int features, float inv_rms) {
+    const auto inv = _mm256_set1_ps(inv_rms);
+    int col = 0;
+    for (; col <= features - 8; col += 8) {
+        const auto x_bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + col));
+        const auto w_bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(weight + col));
+        const auto values = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(x_bits), 16));
+        const auto scale = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w_bits), 16));
+        const auto product = _mm256_mul_ps(_mm256_mul_ps(values, inv), scale);
+        // NaN 交给标量 EncodeBFloat16 处理，保留符号和载荷。
+        if (_mm256_movemask_ps(_mm256_cmp_ps(product, product, _CMP_UNORD_Q))) break;
+
+        // 加 0x7fff 再加保留部分的最低位，恰好居中时舍入到偶数。
+        const auto bits = _mm256_castps_si256(product);
+        const auto odd = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
+        const auto bias = _mm256_add_epi32(_mm256_set1_epi32(0x7fff), odd);
+        const auto rounded = _mm256_srli_epi32(_mm256_add_epi32(bits, bias), 16);
+        const auto packed = _mm_packus_epi32(_mm256_castsi256_si128(rounded), _mm256_extracti128_si256(rounded, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output + col), packed);
+    }
+    return col;
+}
+#endif
+
 template <typename T>
 void ForwardTyped(const Tensor& x, const Tensor& weight, float eps, Tensor& output) {
     const int features = weight.size(0);
@@ -34,13 +66,7 @@ void ForwardTyped(const Tensor& x, const Tensor& weight, float eps, Tensor& outp
     const auto* values = static_cast<const T*>(x.data_ptr());
     const auto* scale = static_cast<const T*>(weight.data_ptr());
     auto* result = static_cast<T*>(output.data_ptr());
-#if defined(_OPENMP) && __has_include(<omp.h>)
-    // 按行并行，不拆分行内归约。每个线程至少分到约 4096 个元素。
-    const auto max_threads = std::min<std::ptrdiff_t>({rows, 8, omp_get_max_threads()});
-    const int threads = static_cast<int>(std::clamp<std::ptrdiff_t>(x.numel() / 4096, 1, max_threads));
-#pragma omp parallel for schedule(static) if (threads > 1) num_threads(threads)
-#endif
-    for (std::ptrdiff_t row = 0; row < rows; ++row) {
+    const auto forward_row = [&](std::ptrdiff_t row) {
         const auto start = row * features;
         const auto* x_row = values + (contiguous ? start : OffsetAt(x, start));
         auto* output_row = result + start;
@@ -50,7 +76,15 @@ void ForwardTyped(const Tensor& x, const Tensor& weight, float eps, Tensor& outp
             sum_squares += value * value;
         }
         const float inv_rms = 1.0f / std::sqrt(sum_squares / features + eps);
-        for (int col = 0; col < features; ++col) {
+        int col = 0;
+#ifdef MINI_INFER_X86_AVX2
+        if constexpr (std::is_same_v<T, BFloat16>) {
+            if (stride == 1 && weight_stride == 1 && features >= 8 && cpu::HasAVX2()) {
+                col = ScaleBF16AVX2(x_row, scale, output_row, features, inv_rms);
+            }
+        }
+#endif
+        for (; col < features; ++col) {
             const float normalized = cpu::Load(x_row[col * stride]) * inv_rms;
             const T w = scale[col * weight_stride];
             if constexpr (std::is_same_v<T, Float16>)
@@ -58,7 +92,17 @@ void ForwardTyped(const Tensor& x, const Tensor& weight, float eps, Tensor& outp
             else
                 output_row[col] = cpu::Store<T>(normalized * cpu::Load(w));
         }
+    };
+#if defined(_OPENMP) && __has_include(<omp.h>)
+    // 小批量直接串行；进入并行域后用固定上限分配整行，避免反复调整线程数。
+    const int threads = static_cast<int>(std::min<std::ptrdiff_t>({rows, 8, omp_get_max_threads()}));
+    if (x.numel() >= 8192 && threads > 1) {
+#pragma omp parallel for schedule(static) num_threads(threads)
+        for (std::ptrdiff_t row = 0; row < rows; ++row) forward_row(row);
+        return;
     }
+#endif
+    for (std::ptrdiff_t row = 0; row < rows; ++row) forward_row(row);
 }
 
 template <typename T>
