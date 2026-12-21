@@ -105,6 +105,28 @@ void CheckStructure(Dtype dtype) {
             }
         }
     }
+    {
+        // SmolLM2 的 576 维：首行仅末 64 项非零。两行均方值分别为 1、13，加 eps 后开方为 2、4。
+        constexpr int features = 576;
+        std::vector<T> packed;
+        for (int j = 0; j < features; ++j) {
+            packed.emplace_back(j % 2 ? 2 : -1);
+            packed.emplace_back(j < 512 ? 0 : 3);
+            packed.emplace_back(j < features / 2 ? 1 : -5);
+        }
+        // 把权重和两行输入交错存放，分别检查步长为 3 的视图和连续布局。
+        const Tensor view = Tensor(packed.data(), {features, 3}, dtype, kDevice).transpose(0, 1);
+        for (const auto& rows : {view, view.contiguous()}) {
+            const Tensor host = rms_norm(rows.narrow(0, 1, 2), rows[0], 3.0f).to(Device::kCPU);
+            const auto* data = static_cast<const T*>(host.data_ptr());
+            for (int j = 0; j < features; ++j) {
+                const float scale = static_cast<float>(packed[3 * j]);
+                Require(static_cast<float>(data[j]) == static_cast<float>(packed[3 * j + 1]) * scale / 2 &&
+                            static_cast<float>(data[features + j]) == static_cast<float>(packed[3 * j + 2]) * scale / 4,
+                        "RMSNorm wide row reduction or feature stride");
+            }
+        }
+    }
     for (bool change_weight : {false, true}) {
         Tensor output = module(x);
         if (change_weight) w.fill_(1);

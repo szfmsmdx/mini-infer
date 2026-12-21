@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <cstddef>
 #include <stdexcept>
 #include <type_traits>
+#include <cub/block/block_reduce.cuh>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -38,47 +40,51 @@ __device__ T ScaleNormalized(float value, Scale scale) {
     }
 }
 
-// 每个线程处理一行。第一遍用 FP32 累加平方和并计算 inv_rms，第二遍逐元素归一化并乘权重。
+constexpr int kNormThreads = 128;
+
+// 一个 block 处理一行，沿特征维并行累加平方和，整行共用一个 FP32 归一化系数。
 template <typename T>
-__global__ void RMSNormKernel(
-    const T* x, const T* weight, T* output,
-    CUDALayout x_layout,
-    std::size_t weight_stride, std::size_t rows, float eps
-) {
-    const std::size_t row =
-        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (row >= rows) return;
+__global__ void RMSNormKernel(const T* x, const T* weight, T* output,
+#if __CUDA_ARCH__ >= 700
+                              __grid_constant__
+#endif
+                              const CUDALayout x_layout,
+                              std::size_t weight_stride, std::size_t rows, float eps) {
+    using Reduction = cub::BlockReduce<float, kNormThreads>;
+    __shared__ Reduction::TempStorage storage;
+    __shared__ float inv_rms;
+    const std::size_t features = x_layout.shape[x_layout.dim - 1];
+    const auto stride = x_layout.stride[x_layout.dim - 1];
 
-    const int features = x_layout.shape[x_layout.dim - 1];
-    const std::size_t offset = GetNumelIndex(row * features, x_layout);
-    const auto* x_row = x + offset;
-    auto* output_row = output + row * features;
+    for (std::size_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const auto* x_row = x + GetNumelIndex(row * features, x_layout);
+        float sum_squares = 0.0f;
+        for (std::size_t j = threadIdx.x; j < features; j += blockDim.x) {
+            const float value = static_cast<float>(x_row[j * stride]);
+            sum_squares += value * value;
+        }
+        const float total = Reduction(storage).Sum(sum_squares);
+        if (threadIdx.x == 0) inv_rms = rsqrtf(total / static_cast<float>(features) + eps);
+        __syncthreads();
 
-    float sum_squares = 0.0f;
-    for (int j = 0; j < features; ++j) {
-        const float x_value = static_cast<float>(x_row[j * x_layout.stride[x_layout.dim - 1]]);
-        sum_squares += x_value * x_value;
-    }
-    const float mean_square = sum_squares / static_cast<float>(features);
-    const float inv_rms = rsqrtf(mean_square + eps);
-
-    for (int j = 0; j < features; ++j) {
-        const float x_value = static_cast<float>(x_row[j * x_layout.stride[x_layout.dim - 1]]);
-        output_row[j] = ScaleNormalized<T>(x_value * inv_rms, weight[j * weight_stride]);
+        auto* output_row = output + row * features;
+        for (std::size_t j = threadIdx.x; j < features; j += blockDim.x) {
+            const float value = static_cast<float>(x_row[j * stride]);
+            output_row[j] = ScaleNormalized<T>(value * inv_rms, weight[j * weight_stride]);
+        }
+        // 复用 block 前，等所有线程读完本行的 inv_rms。
+        if (row + gridDim.x < rows) __syncthreads();
     }
 }
 
 template <typename T>
 void LaunchRMSNorm(const Tensor& x, const Tensor& weight, float eps, Tensor& output) {
     const std::size_t rows = x.numel() / x.size(x.dim() - 1);
-    constexpr unsigned int threads = 256;
-    const auto blocks = static_cast<unsigned int>((rows - 1) / threads + 1);
+    const auto blocks = static_cast<unsigned int>(std::min<std::size_t>(rows, 65535));
     const auto* input = static_cast<const T*>(x.data_ptr());
     const auto* scale = static_cast<const T*>(weight.data_ptr());
     auto* result = static_cast<T*>(output.data_ptr());
-    RMSNormKernel<T><<<blocks, threads>>>(
-        input, scale, result, PackLayout(x),
-        weight.stride()[0], rows, eps);
+    RMSNormKernel<T><<<blocks, kNormThreads>>>(input, scale, result, PackLayout(x), weight.stride()[0], rows, eps);
     CUDA_CHECK(cudaGetLastError());
 }
 

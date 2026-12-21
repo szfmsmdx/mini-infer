@@ -1,8 +1,12 @@
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+#if defined(_OPENMP) && __has_include(<omp.h>)
+#include <omp.h>
+#endif
 
 #include "mini_infer/core/tensor/tensor.h"
 #include "backend/common/dtype_dispatch.h"
@@ -23,25 +27,36 @@ std::size_t OffsetAt(const Tensor& x, std::size_t index) {
 template <typename T>
 void ForwardTyped(const Tensor& x, const Tensor& weight, float eps, Tensor& output) {
     const int features = weight.size(0);
-    const std::size_t rows = x.numel() / features;
+    const auto rows = static_cast<std::ptrdiff_t>(x.numel() / features);
+    const bool contiguous = x.is_contiguous();
+    const auto stride = x.stride()[x.dim() - 1];
+    const auto weight_stride = weight.stride()[0];
     const auto* values = static_cast<const T*>(x.data_ptr());
     const auto* scale = static_cast<const T*>(weight.data_ptr());
     auto* result = static_cast<T*>(output.data_ptr());
-    for (std::size_t row = 0; row < rows; ++row) {
+#if defined(_OPENMP) && __has_include(<omp.h>)
+    // 按行并行，不拆分行内归约。每个线程至少分到约 4096 个元素。
+    const auto max_threads = std::min<std::ptrdiff_t>({rows, 8, omp_get_max_threads()});
+    const int threads = static_cast<int>(std::clamp<std::ptrdiff_t>(x.numel() / 4096, 1, max_threads));
+#pragma omp parallel for schedule(static) if (threads > 1) num_threads(threads)
+#endif
+    for (std::ptrdiff_t row = 0; row < rows; ++row) {
+        const auto start = row * features;
+        const auto* x_row = values + (contiguous ? start : OffsetAt(x, start));
+        auto* output_row = result + start;
         float sum_squares = 0.0f;
         for (int col = 0; col < features; ++col) {
-            const float value = cpu::Load(values[OffsetAt(x, row * features + col)]);
+            const float value = cpu::Load(x_row[col * stride]);
             sum_squares += value * value;
         }
         const float inv_rms = 1.0f / std::sqrt(sum_squares / features + eps);
         for (int col = 0; col < features; ++col) {
-            const auto index = row * features + col;
-            const float normalized = cpu::Load(values[OffsetAt(x, index)]) * inv_rms;
-            const T w = scale[col * weight.stride()[0]];
+            const float normalized = cpu::Load(x_row[col * stride]) * inv_rms;
+            const T w = scale[col * weight_stride];
             if constexpr (std::is_same_v<T, Float16>)
-                result[index] = cpu::ScaleHalf(normalized, w);
+                output_row[col] = cpu::ScaleHalf(normalized, w);
             else
-                result[index] = cpu::Store<T>(normalized * cpu::Load(w));
+                output_row[col] = cpu::Store<T>(normalized * cpu::Load(w));
         }
     }
 }
