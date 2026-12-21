@@ -30,11 +30,10 @@ __device__ T ScaleNormalized(float value, Scale scale) {
         if constexpr (std::is_same_v<Scale, float>) {
             if (fabsf(scale) < min_normal || fabsf(scale) > max_finite) return static_cast<T>(value * scale);
         }
-        if (fabsf(value) < min_normal || fabsf(value) > max_finite) {
-            return static_cast<T>(value * static_cast<float>(scale));
-        }
         const T result = __hmul(static_cast<T>(value), static_cast<T>(scale));
-        if (__hge(__habs(result), T(max_finite)) || __hlt(__habs(result), T(min_normal))) {
+        // 半精度乘积可以精确扩展到 FP32，输入和乘积的范围检查共用一次回退。
+        const float magnitude = fabsf(static_cast<float>(result));
+        if (fabsf(value) < min_normal || fabsf(value) > max_finite || magnitude >= max_finite || magnitude < min_normal) {
             return static_cast<T>(value * static_cast<float>(scale));
         }
         return result;
@@ -47,7 +46,8 @@ struct alignas(4 * sizeof(T)) NormPack {
     T data[4];
 };
 
-constexpr int kPackedThreads = 256;
+constexpr int kWarpSize = 32;
+constexpr int kMaxPackedWarps = 8;
 
 template <typename T>
 __global__ void RMSNormPackedKernel(const NormPack<T>* x, const NormPack<T>* weight,
@@ -68,13 +68,14 @@ __global__ void RMSNormPackedKernel(const NormPack<T>* x, const NormPack<T>* wei
     }
 
     // 每个 warp 写一份部分和。同步一次后，各 warp 独立算出相同的整行平方和。
-    constexpr int warps = kPackedThreads / 32;
-    __shared__ float partial[warps];
-    for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffff, sum, offset);
-    if (col % 32 == 0) partial[col / 32] = sum;
+    __shared__ float partial[kMaxPackedWarps];
+    for (int offset = kWarpSize / 2; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffff, sum, offset);
+    if (col % kWarpSize == 0) partial[col / kWarpSize] = sum;
     __syncthreads();
-    sum = partial[col % warps];
-    for (int offset = warps / 2; offset > 0; offset /= 2) sum += __shfl_xor_sync(0xffffffff, sum, offset);
+    // 不足 8 个 warp 时补零，保持原有的蝶形归约顺序。
+    const int slot = col % kMaxPackedWarps;
+    sum = slot < blockDim.x / kWarpSize ? partial[slot] : 0.0f;
+    for (int offset = kMaxPackedWarps / 2; offset > 0; offset /= 2) sum += __shfl_xor_sync(0xffffffff, sum, offset);
 
     if (col < packs) {
         const float inv_rms = rsqrtf(sum / (packs * 4) + eps);
@@ -131,10 +132,12 @@ void LaunchRMSNorm(const Tensor& x, const Tensor& weight, float eps, Tensor& out
     auto* result = static_cast<T*>(output.data_ptr());
     using Pack = NormPack<T>;
     const auto aligned = [](const T* p) { return reinterpret_cast<std::uintptr_t>(p) % alignof(Pack) == 0; };
-    if (features % 4 == 0 && features <= 4 * kPackedThreads && rows <= 65535 &&
+    const int packs = features / 4;
+    if (features % 4 == 0 && packs <= kMaxPackedWarps * kWarpSize && rows <= 65535 &&
         x.is_contiguous() && weight.is_contiguous() && aligned(input) && aligned(scale) && aligned(result)) {
-        RMSNormPackedKernel<<<static_cast<unsigned int>(rows), kPackedThreads>>>(
-            reinterpret_cast<const Pack*>(input), reinterpret_cast<const Pack*>(scale), reinterpret_cast<Pack*>(result), features / 4, eps);
+        const int threads = (packs + kWarpSize - 1) / kWarpSize * kWarpSize;
+        RMSNormPackedKernel<<<static_cast<unsigned int>(rows), threads>>>(
+            reinterpret_cast<const Pack*>(input), reinterpret_cast<const Pack*>(scale), reinterpret_cast<Pack*>(result), packs, eps);
     } else {
         const auto blocks = static_cast<unsigned int>(std::min<std::size_t>(rows, 65535));
         RMSNormKernel<T><<<blocks, kNormThreads>>>(input, scale, result, PackLayout(x), weight.stride()[0], rows, eps);

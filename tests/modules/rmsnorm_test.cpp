@@ -141,6 +141,17 @@ void CheckStructure(Dtype dtype) {
                 Require(static_cast<float>(data[i]) == (i == 0 ? -0.5f : 0.5f), "RMSNorm unaligned contiguous view");
         }
     }
+    {
+        // 每个 warp 覆盖 128 项。检查部分填满的最后一个 warp、整块和超过块容量的回退。
+        for (int features : {132, 260, 900, 1024, 1028}) {
+            Tensor row({features}, dtype, kDevice);
+            row.fill_(1);
+            const auto host = rms_norm(row, row, 3.0f).to(Device::kCPU);
+            const auto* data = static_cast<const T*>(host.data_ptr());
+            for (int i = 0; i < features; ++i)
+                Require(static_cast<float>(data[i]) == 0.5f, "RMSNorm partial warp reduction");
+        }
+    }
     for (bool change_weight : {false, true}) {
         Tensor output = module(x);
         if (change_weight) w.fill_(1);
@@ -176,6 +187,19 @@ void CheckBFloat16Rounding() {
     const auto* data = static_cast<const BFloat16*>(result.data_ptr());
     for (int i = 0; i < 17; ++i)
         Require(data[i].bits == EncodeBFloat16(0.5f * static_cast<float>(scales[i])), "RMSNorm BF16 rounding");
+}
+
+void CheckSquareSumRange() {
+    // 逐项加到首项平方时，小项被舍去；先把小项合并再加则会溢出。
+    float values[16];
+    for (auto& value : values) value = 0x1p51f;
+    values[0] = 0x1.fffffep63f;
+    const Tensor x(values, {16}, Dtype::kFloat32, Device::kCPU);
+    Tensor weight({16}, Dtype::kFloat32, Device::kCPU);
+    weight.fill_(1);
+    const auto result = rms_norm(x, weight, 0.0f);
+    const auto* data = static_cast<const float*>(result.data_ptr());
+    Require(std::abs(data[0] - 4.0f) < 1e-5f, "RMSNorm vector sum overflowed");
 }
 
 void CheckHalfScaleRange() {
@@ -311,7 +335,10 @@ int main(int argc, char** argv) {
             CheckStructure<float>(Dtype::kFloat32);
             CheckStructure<Float16>(Dtype::kFloat16);
             CheckStructure<BFloat16>(Dtype::kBFloat16);
-            if constexpr (kDevice == Device::kCPU) CheckBFloat16Rounding();
+            if constexpr (kDevice == Device::kCPU) {
+                CheckBFloat16Rounding();
+                CheckSquareSumRange();
+            }
             CheckHalfScaleRange();
         } else if (argc == 2) {
             std::ofstream out(argv[1]);

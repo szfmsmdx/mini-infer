@@ -25,7 +25,42 @@ std::size_t OffsetAt(const Tensor& x, std::size_t index) {
 }
 
 #ifdef MINI_INFER_X86_AVX2
-// 只向量化归一化和写回，不改变平方和的累加顺序。返回首个未处理的列。
+// 两组累加器交替处理相邻的 8 个特征，行末再合并为一个 FP32 平方和。
+template <typename T>
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((target("avx2")))
+#endif
+float
+SumSquaresAVX2(const T* x, int features) {
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    int col = 0;
+    for (; col <= features - 8; col += 8) {
+        __m256 values;
+        if constexpr (std::is_same_v<T, float>) {
+            values = _mm256_loadu_ps(x + col);
+        } else {
+            const auto bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + col));
+            values = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
+        }
+        const auto next = _mm256_add_ps(sum0, _mm256_mul_ps(values, values));
+        sum0 = sum1;
+        sum1 = next;
+    }
+    const auto sum = _mm256_add_ps(sum0, sum1);
+    auto halves = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    halves = _mm_add_ps(halves, _mm_movehl_ps(halves, halves));
+    float total = _mm_cvtss_f32(_mm_add_ss(halves, _mm_shuffle_ps(halves, halves, 1)));
+    for (; col < features; ++col) {
+        const float value = cpu::Load(x[col]);
+        total += value * value;
+    }
+    return total;
+}
+
+// 返回首个未处理的列。
 #ifdef _MSC_VER
 __declspec(noinline)
 #else
@@ -71,12 +106,25 @@ void ForwardTyped(const Tensor& x, const Tensor& weight, float eps, Tensor& outp
         const auto* x_row = values + (contiguous ? start : OffsetAt(x, start));
         auto* output_row = result + start;
         float sum_squares = 0.0f;
-        for (int col = 0; col < features; ++col) {
+        int col = 0;
+#ifdef MINI_INFER_X86_AVX2
+        if constexpr (std::is_same_v<T, float> || std::is_same_v<T, BFloat16>) {
+            if (stride == 1 && features >= 8 && cpu::HasAVX2()) {
+                const float total = SumSquaresAVX2(x_row, features);
+                // 非有限值或接近 FP32 溢出时，按原顺序重算。
+                if (total < 0x1p127f) {
+                    sum_squares = total;
+                    col = features;
+                }
+            }
+        }
+#endif
+        for (; col < features; ++col) {
             const float value = cpu::Load(x_row[col * stride]);
             sum_squares += value * value;
         }
         const float inv_rms = 1.0f / std::sqrt(sum_squares / features + eps);
-        int col = 0;
+        col = 0;
 #ifdef MINI_INFER_X86_AVX2
         if constexpr (std::is_same_v<T, BFloat16>) {
             if (stride == 1 && weight_stride == 1 && features >= 8 && cpu::HasAVX2()) {
