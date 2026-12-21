@@ -191,15 +191,18 @@ void CheckBFloat16Rounding() {
 
 void CheckSquareSumRange() {
     // 逐项加到首项平方时，小项被舍去；先把小项合并再加则会溢出。
-    float values[16];
-    for (auto& value : values) value = 0x1p51f;
-    values[0] = 0x1.fffffep63f;
-    const Tensor x(values, {16}, Dtype::kFloat32, Device::kCPU);
-    Tensor weight({16}, Dtype::kFloat32, Device::kCPU);
+    float values[16][2] = {};
+    for (auto& pair : values) pair[0] = 0x1p51f;
+    values[0][0] = 0x1.fffffep63f;
+    const Tensor view = Tensor(values, {16, 2}, Dtype::kFloat32, kDevice).transpose(0, 1)[0];
+    Tensor weight({16}, Dtype::kFloat32, kDevice);
     weight.fill_(1);
-    const auto result = rms_norm(x, weight, 0.0f);
-    const auto* data = static_cast<const float*>(result.data_ptr());
-    Require(std::abs(data[0] - 4.0f) < 1e-5f, "RMSNorm vector sum overflowed");
+    // 同一行分别走连续向量化路径和步长为 2 的通用路径。
+    for (const auto& x : {view.contiguous(), view}) {
+        const auto host = rms_norm(x, weight, 0.0f).to(Device::kCPU);
+        const auto* data = static_cast<const float*>(host.data_ptr());
+        Require(std::abs(data[0] - 4.0f) < 1e-5f, "RMSNorm vector sum overflowed");
+    }
 }
 
 void CheckHalfScaleRange() {
@@ -335,10 +338,8 @@ int main(int argc, char** argv) {
             CheckStructure<float>(Dtype::kFloat32);
             CheckStructure<Float16>(Dtype::kFloat16);
             CheckStructure<BFloat16>(Dtype::kBFloat16);
-            if constexpr (kDevice == Device::kCPU) {
-                CheckBFloat16Rounding();
-                CheckSquareSumRange();
-            }
+            if constexpr (kDevice == Device::kCPU) CheckBFloat16Rounding();
+            CheckSquareSumRange();
             CheckHalfScaleRange();
         } else if (argc == 2) {
             std::ofstream out(argv[1]);

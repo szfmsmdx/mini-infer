@@ -40,6 +40,20 @@ __device__ T ScaleNormalized(float value, Scale scale) {
     }
 }
 
+template <typename T>
+__device__ float InverseRMS(float sum, float eps, const T* row, int features, std::size_t stride) {
+    const float inv_rms = rsqrtf(sum / static_cast<float>(features) + eps);
+    if (sum < 0x1p127f) return inv_rms;
+
+    // 接近 FP32 上限时，分组与顺序累加可能只有一方溢出。与 CPU 一样，按原顺序重算这一行。
+    float fallback = 0.0f;
+    for (int i = 0; i < features; ++i) {
+        const float value = static_cast<float>(row[i * stride]);
+        fallback += value * value;
+    }
+    return rsqrtf(fallback / static_cast<float>(features) + eps);
+}
+
 // 连续行用一次向量访存读四个元素，平方和归约期间把输入和权重留在寄存器中。
 template <typename T>
 struct alignas(4 * sizeof(T)) NormPack {
@@ -53,7 +67,8 @@ template <typename T>
 __global__ void RMSNormPackedKernel(const NormPack<T>* x, const NormPack<T>* weight,
                                     NormPack<T>* output, int packs, float eps) {
     const int col = threadIdx.x;
-    const auto index = static_cast<std::size_t>(blockIdx.x) * packs + col;
+    const auto row_start = static_cast<std::size_t>(blockIdx.x) * packs;
+    const auto index = row_start + col;
     float values[4];
     NormPack<T> scale;
     float sum = 0.0f;
@@ -78,7 +93,8 @@ __global__ void RMSNormPackedKernel(const NormPack<T>* x, const NormPack<T>* wei
     for (int offset = kMaxPackedWarps / 2; offset > 0; offset /= 2) sum += __shfl_xor_sync(0xffffffff, sum, offset);
 
     if (col < packs) {
-        const float inv_rms = rsqrtf(sum / (packs * 4) + eps);
+        const auto* row = reinterpret_cast<const T*>(x + row_start);
+        const float inv_rms = InverseRMS(sum, eps, row, packs * 4, 1);
         NormPack<T> result;
 #pragma unroll
         for (int i = 0; i < 4; ++i) result.data[i] = ScaleNormalized<T>(values[i] * inv_rms, scale.data[i]);
@@ -110,7 +126,7 @@ __global__ void RMSNormKernel(const T* x, const T* weight, T* output,
             sum_squares += value * value;
         }
         const float total = Reduction(storage).Sum(sum_squares);
-        if (threadIdx.x == 0) inv_rms = rsqrtf(total / static_cast<float>(features) + eps);
+        if (threadIdx.x == 0) inv_rms = InverseRMS(total, eps, x_row, features, stride);
         __syncthreads();
 
         auto* output_row = output + row * features;
