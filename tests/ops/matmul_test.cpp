@@ -96,9 +96,9 @@ void CheckHalfLongK(Dtype dtype) {
     }
 }
 
-void CheckBF16Projection(int m, int k, int n, int offset = 0) {
-    // X @ W.T 的行间有填充；未对齐起点、K 尾部和 N 尾部都不能读到填充值。
-    const int stride = k + 2;
+void CheckBF16Projection(int m, int k, int n, int offset = 0, int padding = 2) {
+    // 同时覆盖连续矩阵和带填充的视图；未对齐起点、K 尾部和 N 尾部都不能读到填充值。
+    const int stride = k + padding;
     std::vector<float> x(m * stride, 99), w(n * stride, 99);
     for (int i = 0; i < m; ++i) {
         for (int p = 0; p < k; ++p) x[i * stride + offset + p] = ((i + 2 * p) % 13 - 6) * 0.125f;
@@ -302,6 +302,12 @@ int main() {
         CheckBF16Projection(8, 64, 13, 2);
         CheckBF16Projection(9, 64, 17);
         CheckBF16Projection(1, 513, 4097, 1);
+        // 连续投影：K 分片不满、各档 token 尾行和跨过首个 64 行块的情况。
+        CheckBF16Projection(2, 64, 16, 0, 0);
+        CheckBF16Projection(8, 576, 48, 0, 0);
+        CheckBF16Projection(9, 96, 32, 0, 0);
+        CheckBF16Projection(17, 160, 32, 0, 0);
+        CheckBF16Projection(65, 576, 48, 0, 0);
         if (kDevice == Device::kCPU) CheckTinyBF16CPU();
         CheckInteger<std::int8_t>(Dtype::kInt8);
         CheckInteger<std::uint8_t>(Dtype::kUInt8);

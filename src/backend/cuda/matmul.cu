@@ -23,6 +23,7 @@ struct MatrixStride {
 constexpr int kThreads = 256;
 constexpr int kTile = 16;
 constexpr int kWarpSize = 32;
+constexpr int kProjectionWarps = 4;
 
 __device__ void StoreHalf(__half& output, float value) { output = __float2half_rn(value); }
 __device__ void StoreHalf(__nv_bfloat16& output, float value) {
@@ -83,6 +84,81 @@ __global__ void MatmulBF16SmallM(const __nv_bfloat162* a, const __nv_bfloat162* 
             }
         }
     }
+}
+
+// 连续 BF16 投影：一个 block 处理 Rows 个 token 和 16 个输出列，4 个 warp 分摊 K。
+// 按 W[16,K] @ X[8,K].T 的顺序用 Tensor Core 算 16×8，再按 [token, 列] 写回。
+template <int Rows>
+__global__ void MatmulBF16Projection(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* output,
+                                     int m, int k, int n) {
+    const int row0 = blockIdx.y * Rows;
+    const int col0 = blockIdx.x * kTile;
+#if __CUDA_ARCH__ >= 800
+    constexpr int groups = Rows / 8;
+    constexpr int warps = kProjectionWarps;
+    const int lane = threadIdx.x, warp = threadIdx.y;
+    const int group = lane / 4, pair = lane % 4;
+    // 四个相邻线程从同一行各取 8 个 BF16。两个操作数用相同的 K 排列，分两次 MMA 消费。
+    const std::size_t stride = k / 8;
+    const auto* weights = reinterpret_cast<const uint4*>(w) + (col0 + group) * stride + pair;
+    const auto* inputs = reinterpret_cast<const uint4*>(x) + pair;
+    float sums[groups][4] = {};
+    // 较大的行块需要更多累加器，限制循环展开以控制寄存器占用。
+    constexpr int unroll_factor = Rows <= 32 ? 3 : 1;
+#pragma unroll unroll_factor
+    for (int p = warp * 4; p < k / 8; p += warps * 4) {
+        const uint4 lo = weights[p];
+        const uint4 hi = weights[8 * stride + p];
+#pragma unroll
+        for (int j = 0; j < groups; ++j) {
+            const int row = min(row0 + j * 8 + group, m - 1);
+            const uint4 v = inputs[row * stride + p];
+            auto& s = sums[j];
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(s[0]), "+f"(s[1]), "+f"(s[2]), "+f"(s[3])
+                : "r"(lo.x), "r"(hi.x), "r"(lo.y), "r"(hi.y), "r"(v.x), "r"(v.y));
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(s[0]), "+f"(s[1]), "+f"(s[2]), "+f"(s[3])
+                : "r"(lo.z), "r"(hi.z), "r"(lo.w), "r"(hi.w), "r"(v.z), "r"(v.w));
+        }
+    }
+    // warp 0 合并各 warp 的 FP32 部分和。每个 lane 负责相邻两行，列号相差 8。
+    __shared__ float partial[warps - 1][groups][4][kWarpSize];
+    if (warp != 0) {
+#pragma unroll
+        for (int j = 0; j < groups; ++j) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) partial[warp - 1][j][i][lane] = sums[j][i];
+        }
+    }
+    __syncthreads();
+    if (warp != 0) return;
+#pragma unroll
+    for (int j = 0; j < groups; ++j) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float value = sums[j][i];
+#pragma unroll
+            for (int t = 0; t < warps - 1; ++t) value += partial[t][j][i][lane];
+            const int row = row0 + j * 8 + pair * 2 + i % 2;
+            const int col = col0 + group + i / 2 * 8;
+            if (row < m) StoreHalf(output[static_cast<std::size_t>(row) * n + col], value);
+        }
+    }
+#else
+    // SM80 以下没有 BF16 MMA 指令。
+    const int col = col0 + threadIdx.x % kTile;
+    for (int row = row0 + threadIdx.y * 2 + threadIdx.x / kTile; row < m && row < row0 + Rows; row += 2 * kProjectionWarps) {
+        float sum = 0.0f;
+        for (int p = 0; p < k; ++p) {
+            sum += static_cast<float>(x[static_cast<std::size_t>(row) * k + p]) *
+                   static_cast<float>(w[static_cast<std::size_t>(col) * k + p]);
+        }
+        StoreHalf(output[static_cast<std::size_t>(row) * n + col], sum);
+    }
+#endif
 }
 
 // 每个 block 只有一个 warp，32 个线程每轮协作计算一个 16×16 输出块。
@@ -190,6 +266,23 @@ void MatmulCUDA(const void* a, const void* b, void* output, Dtype dtype,
             break;
         case Dtype::kFloat16:
         case Dtype::kBFloat16: {
+            // Tensor Core 路径的两个输入均沿 K 连续，行首可按 uint4 读取。
+            if (dtype == Dtype::kBFloat16 && m > 1 && m <= 64 * 65535 && k >= 64 && k % 32 == 0 && n % kTile == 0 &&
+                lhs_stride.col == 1 && rhs_stride.row == 1 && lhs_stride.row == static_cast<std::size_t>(k) &&
+                rhs_stride.col == static_cast<std::size_t>(k) &&
+                reinterpret_cast<std::uintptr_t>(a) % alignof(uint4) == 0 &&
+                reinterpret_cast<std::uintptr_t>(b) % alignof(uint4) == 0) {
+                const dim3 block(kWarpSize, kProjectionWarps);
+                const dim3 grid(n / kTile, (m - 1) / 64 + 1);
+                auto* x = static_cast<const __nv_bfloat16*>(a);
+                auto* weight = static_cast<const __nv_bfloat16*>(b);
+                auto* out = static_cast<__nv_bfloat16*>(output);
+                if (m <= 8) MatmulBF16Projection<8><<<grid, block>>>(x, weight, out, m, k, n);
+                else if (m <= 16) MatmulBF16Projection<16><<<grid, block>>>(x, weight, out, m, k, n);
+                else if (m <= 32) MatmulBF16Projection<32><<<grid, block>>>(x, weight, out, m, k, n);
+                else MatmulBF16Projection<64><<<grid, block>>>(x, weight, out, m, k, n);
+                break;
+            }
             // 视图的首地址和各行起点都要满足 BF16 对齐读取；其余布局沿用通用路径。
             if (dtype == Dtype::kBFloat16 && m <= 8 && k >= 2 * kWarpSize && k % 2 == 0 &&
                 lhs_stride.col == 1 && rhs_stride.row == 1 && lhs_stride.row % 2 == 0 && rhs_stride.col % 2 == 0 &&
