@@ -180,8 +180,19 @@ void CheckTinyBF16CPU() {
     }
     // 两组 8 项的同一 lane 先相加会溢出，按原顺序求和则正负抵消。
     for (int i = 0; i < 16; ++i) x[i] = i % 2 == 0 ? 0x7f7fu : 0xff7fu;
-    const Tensor zero = Tensor(x, {1, 16}, Dtype::kBFloat16).matmul(full({1, 16}, 1.0f, Dtype::kBFloat16).transpose(0, 1));
+    const Tensor row(x, {1, 16}, Dtype::kBFloat16);
+    const Tensor zero = row.matmul(full({1, 16}, 1.0f, Dtype::kBFloat16).transpose(0, 1));
     if (DecodeBFloat16(zero.data_ptr()) != 0) throw std::runtime_error("BF16 projection overflowed during reduction");
+
+    // 广播后输入行步长为 0。完整块和尾块都要重算溢出的点积，且不能覆盖下一行。
+    constexpr int m = 9, n = 17;
+    auto storage = full({m + 1, n}, 42, Dtype::kFloat32);
+    auto logits = storage.narrow(0, 0, m);
+    matmul_out(row.broadcast({m, 16}), full({n, 16}, 1, Dtype::kBFloat16).transpose(0, 1), logits);
+    const auto* scores = static_cast<const float*>(storage.data_ptr());
+    for (int i = 0; i < (m + 1) * n; ++i) {
+        if (scores[i] != (i < m * n ? 0 : 42)) throw std::runtime_error("BF16 projection overflow or out-of-bounds write");
+    }
 }
 
 void CheckFloat() {
@@ -381,7 +392,11 @@ int main() {
         CheckBF16Projection(97, 96, 64, 0, 0);
         CheckBF16Projection(128, 160, 32, 0, 0);
         CheckBF16Projection(129, 64, 32, 0, 0);
-        if (kDevice == Device::kCPU) CheckTinyBF16CPU();
+        if (kDevice == Device::kCPU) {
+            // 跨过原来的 8 行边界，同时覆盖不对齐的起点、K 尾项和 N 尾块。
+            for (int rows : {8, 9}) CheckBF16Projection(rows, 579, 19, 1);
+            CheckTinyBF16CPU();
+        }
         CheckInteger<std::int8_t>(Dtype::kInt8);
         CheckInteger<std::uint8_t>(Dtype::kUInt8);
         CheckInteger<std::int16_t>(Dtype::kInt16);
