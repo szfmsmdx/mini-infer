@@ -43,6 +43,48 @@ __global__ void SgemmKernel(const float* a, const float* b, float* output,
     }
 }
 
+// A[M,K] @ weight[N,K].T。一个 warp 沿 K 连续读取 64 个 BF16，用 FP32 累加。
+// 单 token 只算一行；小批量在寄存器里跨行复用权重、跨列复用输入。
+template <int Rows, int Cols>
+__global__ void MatmulBF16SmallM(const __nv_bfloat162* a, const __nv_bfloat162* weight,
+                                __nv_bfloat16* output, int m, int pairs, int n,
+                                std::size_t a_step, std::size_t weight_step) {
+    const int col = (blockIdx.x * blockDim.y + threadIdx.y) * Cols;
+    if (col >= n) return;
+    float sums[Rows][Cols] = {};
+    // 尾块用最后一个有效行或列补齐，只写回实际尺寸内的结果。
+#pragma unroll 3
+    for (int p = threadIdx.x; p < pairs; p += kWarpSize) {
+        float2 w[Cols];
+#pragma unroll
+        for (int j = 0; j < Cols; ++j) {
+            w[j] = __bfloat1622float2(weight[min(col + j, n - 1) * weight_step + p]);
+        }
+#pragma unroll
+        for (int i = 0; i < Rows; ++i) {
+            const float2 x = __bfloat1622float2(a[min(i, m - 1) * a_step + p]);
+#pragma unroll
+            for (int j = 0; j < Cols; ++j) {
+                sums[i][j] += x.x * w[j].x;
+                sums[i][j] += x.y * w[j].y;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < Rows; ++i) {
+#pragma unroll
+        for (int j = 0; j < Cols; ++j) {
+            float sum = sums[i][j];
+            for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+                sum += __shfl_down_sync(0xffffffff, sum, offset);
+            }
+            if (threadIdx.x == 0 && i < m && col + j < n) {
+                StoreHalf(output[static_cast<std::size_t>(i) * n + col + j], sum);
+            }
+        }
+    }
+}
+
 // 每个 block 只有一个 warp，32 个线程每轮协作计算一个 16×16 输出块。
 // FP16 从 SM70 起、BF16 从 SM80 起使用 WMMA 调用 Tensor Core，沿 K 维每次处理 16 项。
 // 同一个输出块沿 K 维用 FP32 累加，完成所有点积后才将结果转回输入类型。
@@ -148,6 +190,28 @@ void MatmulCUDA(const void* a, const void* b, void* output, Dtype dtype,
             break;
         case Dtype::kFloat16:
         case Dtype::kBFloat16: {
+            // 视图的首地址和各行起点都要满足 BF16 对齐读取；其余布局沿用通用路径。
+            if (dtype == Dtype::kBFloat16 && m <= 8 && k >= 2 * kWarpSize && k % 2 == 0 &&
+                lhs_stride.col == 1 && rhs_stride.row == 1 && lhs_stride.row % 2 == 0 && rhs_stride.col % 2 == 0 &&
+                reinterpret_cast<std::uintptr_t>(a) % alignof(__nv_bfloat162) == 0 &&
+                reinterpret_cast<std::uintptr_t>(b) % alignof(__nv_bfloat162) == 0) {
+                constexpr int warps = 4;
+                const dim3 block(kWarpSize, warps);
+                constexpr int cols = 4;
+                const int blocks = (n - 1) / (warps * cols) + 1;
+                const auto* x = static_cast<const __nv_bfloat162*>(a);
+                const auto* weight = static_cast<const __nv_bfloat162*>(b);
+                auto* out = static_cast<__nv_bfloat16*>(output);
+                const auto a_step = lhs_stride.row / 2, weight_step = rhs_stride.col / 2;
+                if (m == 1) {
+                    MatmulBF16SmallM<1, 1><<<(n - 1) / warps + 1, block>>>(x, weight, out, m, k / 2, n, a_step, weight_step);
+                } else if (m <= 4) {
+                    MatmulBF16SmallM<4, cols><<<blocks, block>>>(x, weight, out, m, k / 2, n, a_step, weight_step);
+                } else {
+                    MatmulBF16SmallM<8, cols><<<blocks, block>>>(x, weight, out, m, k / 2, n, a_step, weight_step);
+                }
+                break;
+            }
             const dim3 grid((n - 1) / kTile + 1, std::min((m - 1) / kTile + 1, 65535));
             if (dtype == Dtype::kFloat16) {
                 MatmulHalfKernel<<<grid, kWarpSize>>>(static_cast<const __half*>(a),

@@ -96,6 +96,32 @@ void CheckHalfLongK(Dtype dtype) {
     }
 }
 
+void CheckBF16Projection(int m, int k, int n, int offset = 0) {
+    // X @ W.T 的行间有填充；未对齐起点、K 尾部和 N 尾部都不能读到填充值。
+    const int stride = k + 2;
+    std::vector<float> x(m * stride, 99), w(n * stride, 99);
+    for (int i = 0; i < m; ++i) {
+        for (int p = 0; p < k; ++p) x[i * stride + offset + p] = ((i + 2 * p) % 13 - 6) * 0.125f;
+    }
+    for (int j = 0; j < n; ++j) {
+        for (int p = 0; p < k; ++p) w[j * stride + offset + p] = ((3 * j + p) % 11 - 5) * 0.125f;
+    }
+    const auto input = [&](const std::vector<float>& values, int rows) {
+        return Tensor(values.data(), {rows, stride}, Dtype::kFloat32, kDevice).to(Dtype::kBFloat16).narrow(1, offset, k);
+    };
+    const auto host = input(x, m).matmul(input(w, n).transpose(0, 1)).to(Device::kCPU).to(Dtype::kFloat32);
+    const auto* result = static_cast<const float*>(host.data_ptr());
+    for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < n; ++j) {
+            float expected = 0;
+            for (int p = 0; p < k; ++p) expected += x[i * stride + offset + p] * w[j * stride + offset + p];
+            if (result[i * n + j] != static_cast<float>(BFloat16(expected))) {
+                throw std::runtime_error("BF16 projection changed the dot product or output row order");
+            }
+        }
+    }
+}
+
 void CheckTinyBF16CPU() {
     // 回退按整个矩阵决定。检查次正规结果时，两个输入都必须是正规数。
     const auto check = [](std::uint16_t a, std::uint16_t b, std::uint16_t expected, const char* message) {
@@ -107,6 +133,20 @@ void CheckTinyBF16CPU() {
     };
     check(0x0001u, 0x7f00u, EncodeBFloat16(0.015625f), "BF16 matmul flushed a subnormal input");
     check(0x0080u, 0x3f00u, 0x0040u, "BF16 matmul flushed a subnormal result");
+    // 向量化点积也须保留次正规值。
+    std::uint16_t x[16] = {0x0001u, 0x0080u};
+    std::uint16_t w[2][16] = {{0x7f00u}, {0, 0x3f00u}};
+    const Tensor y = Tensor(x, {1, 16}, Dtype::kBFloat16).matmul(
+        Tensor(w, {2, 16}, Dtype::kBFloat16).transpose(0, 1));
+    const auto* values = static_cast<const std::uint16_t*>(y.data_ptr());
+    if (values[0] != EncodeBFloat16(0.015625f) || values[1] != 0x0040u) {
+        throw std::runtime_error("BF16 projection flushed a subnormal");
+    }
+    // 两组 8 项的同一 lane 先相加会溢出，按原顺序求和则正负抵消。
+    for (int i = 0; i < 16; ++i) x[i] = i % 2 == 0 ? 0x7f7fu : 0xff7fu;
+    const Tensor zero = Tensor(x, {1, 16}, Dtype::kBFloat16).matmul(
+        full({1, 16}, 1.0f, Dtype::kBFloat16).transpose(0, 1));
+    if (DecodeBFloat16(zero.data_ptr()) != 0) throw std::runtime_error("BF16 projection overflowed during reduction");
 }
 
 void CheckFloat() {
@@ -255,6 +295,13 @@ int main() {
         CheckHalfTiles(Dtype::kBFloat16);
         CheckHalfLongK(Dtype::kFloat16);
         CheckHalfLongK(Dtype::kBFloat16);
+        CheckBF16Projection(1, 576, 37);
+        CheckBF16Projection(3, 130, 19);
+        CheckBF16Projection(5, 128, 7, 1);
+        CheckBF16Projection(6, 576, 35);
+        CheckBF16Projection(8, 64, 13, 2);
+        CheckBF16Projection(9, 64, 17);
+        CheckBF16Projection(1, 513, 4097, 1);
         if (kDevice == Device::kCPU) CheckTinyBF16CPU();
         CheckInteger<std::int8_t>(Dtype::kInt8);
         CheckInteger<std::uint8_t>(Dtype::kUInt8);

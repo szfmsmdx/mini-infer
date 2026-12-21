@@ -198,7 +198,7 @@ void CheckLlamaTrainingStep(const ModelConfig& config, const ModelInput& input, 
     Adam optimizer(parameters);
     const auto before = parameters.front().detach().clone();
 
-    auto loss = cross_entropy(model->forward(input), targets);
+    auto loss = cross_entropy(model->forward(input, false), targets);
     const auto host_loss = loss.detach().to(Device::kCPU);
     Check(std::isfinite(*static_cast<const float*>(host_loss.data_ptr())), "Converted Llama training loss must be finite");
     loss.backward();
@@ -263,11 +263,16 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     }
 
     NoGradGuard no_grad;
-    const Tensor logits = model.forward(input(0, 5, full_pages));
+    const Tensor logits = model.forward(input(0, 5, full_pages), false);
     Check(logits.dtype() == dtype, "Llama logits dtype differs from config");
     const Tensor full = logits.to(Dtype::kFloat32).to(Device::kCPU);
-    const Tensor prefix = llama.forward(input(0, 4, split_pages)).to(Dtype::kFloat32).to(Device::kCPU);
-    const Tensor decode = llama.forward(input(4, 1, split_pages)).to(Dtype::kFloat32).to(Device::kCPU);
+    const Tensor last_logits = llama.forward(input(0, 5, split_pages), true);
+    Check(last_logits.shape() == std::vector<int>{1, config.vocab_size} && last_logits.dtype() == dtype,
+          "Llama last-token logits must retain the batch dimension and model dtype");
+    CheckTensor(last_logits.to(Dtype::kFloat32).to(Device::kCPU), full.narrow(0, 4, 1),
+                "Llama last-token projection differs from full prefill");
+    const Tensor prefix = llama.forward(input(0, 4, split_pages), false).to(Dtype::kFloat32).to(Device::kCPU);
+    const Tensor decode = llama.forward(input(4, 1, split_pages), false).to(Dtype::kFloat32).to(Device::kCPU);
     Check(full.shape() == std::vector<int>{5, 16}, "Llama logits shape");
     for (int row = 0; row < 5; ++row) {
         const auto* actual = row < 4 ? static_cast<const float*>(prefix.data_ptr()) + row * 16
@@ -382,17 +387,17 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
                     "Llama BF16 embedding converted to FP32");
 
         module.to_(kLoadDevice);
-        const auto converted = llama.forward(input(0, 5, full_pages));
+        const auto converted = llama.forward(input(0, 5, full_pages), false);
         Check(converted.device() == kLoadDevice && converted.dtype() == Dtype::kFloat32, "Converted Llama forward");
         llama.save(directory / "fp32");
         const auto reloaded = LoadModel(directory / "fp32", kLoadDevice);
         Check(reloaded->config().dtype == Dtype::kFloat32, "Saved Llama dtype");
-        const auto replay = dynamic_cast<Llama&>(*reloaded).forward(input(0, 5, full_pages));
+        const auto replay = dynamic_cast<Llama&>(*reloaded).forward(input(0, 5, full_pages), false);
         CheckTensor(replay.to(Device::kCPU), converted.to(Device::kCPU), "Converted Llama checkpoint logits");
 
         module.to_(Dtype::kBFloat16);
         Check(owned_config.dtype == dtype, "Llama config reference must follow dtype-only conversion");
-        const auto round_trip = llama.forward(input(0, 5, full_pages));
+        const auto round_trip = llama.forward(input(0, 5, full_pages), false);
         Check(round_trip.dtype() == dtype && round_trip.device() == kLoadDevice, "Llama dtype-only conversion");
         CheckTensor(round_trip.to(Dtype::kFloat32).to(Device::kCPU), full, "Llama BF16 round trip logits");
     }
@@ -652,7 +657,7 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
           "only the second request asked for a token");
 
     const auto check_last_row = [&](const ModelInputItem& input, const ModelOutputItem& output) {
-        const Tensor single = reference.forward(ModelInput({input}));
+        const Tensor single = reference.forward(ModelInput({input}), false);
         const Tensor expected = single[single.size(0) - 1].to(Device::kCPU);
         Check(output.logits.device() == kLoadDevice && output.logits.dtype() == Dtype::kFloat32 &&
                   output.logits.shape() == expected.shape(),
@@ -680,6 +685,21 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
     check_last_row(a, no_sample.batches[0]);
 }
 
+void CheckLastLogitsBudget(const fs::path& path) {
+    // 32 个 token 可由 16 条请求共享。用大词表使投影占用明显超过其余临时空间。
+    const GPTConfig config{8192, 32, 8, 2, 1};
+    GPT(config, Device::kCPU).save(path);
+    InferenceConfig inference;
+    inference.device = kLoadDevice;
+    inference.scheduler_config = {16, 32, 0};
+    inference.cache_config.block_size = 4;
+    Worker worker(inference, *LoadModelConfig(path / "config.json"));
+    const auto peak = worker.profile_run();
+    const auto row_bytes = config.vocab_size * sizeof(float);
+    Check(peak >= 16 * row_bytes && peak < 32 * row_bytes,
+          "Worker must budget for the maximum batch without projecting every input token");
+}
+
 void TestModelRoundTrip(const fs::path& path) {
     // ByteLevel 用 Ċ、Ā、Ã、¿ 分别表示换行、NUL 和 ÿ 的两个 UTF-8 字节。
     const auto tokenizer = MakeGPT2Tokenizer(
@@ -704,8 +724,8 @@ void TestModelRoundTrip(const fs::path& path) {
     Worker worker(inference_config, *model_config);
     // 块池尚未建立，试跑两条达到模型上下文上限的序列。
     const auto peak = worker.profile_run();
-    Check(peak >= 2u * config.context_length * config.vocab_size * sizeof(float),
-          "Worker prefill profile includes the logits allocation");
+    Check(peak >= 2u * config.vocab_size * sizeof(float),
+          "Worker prefill profile includes one logits row per sequence");
     auto restored = LoadModel(path, kLoadDevice);
     auto restored_tokenizer = LoadTokenizer(path);
     CheckWorkerExecute(worker, dynamic_cast<CausalLM&>(*restored), inference_config);
@@ -742,7 +762,7 @@ void TestModelRoundTrip(const fs::path& path) {
         BlockManager blocks(block_manager_config);
         const auto pages = blocks.allocate_block(page_count);
         Check(pages.has_value(), "allocate checkpoint prefill pages");
-        return lm.forward(ModelInput({{prompt.to(device), 0, blocks.block_addresses(*pages, 0), false}}));
+        return lm.forward(ModelInput({{prompt.to(device), 0, blocks.block_addresses(*pages, 0), false}}), false);
     };
     const Tensor logits = prefill(dynamic_cast<CausalLM&>(*restored), kLoadDevice);
     const Tensor reference = prefill(model, Device::kCPU);
@@ -798,6 +818,7 @@ int main() {
         CheckLlama(directory / "llama-tied", true);
         CheckLlama(directory / "llama-untied", false);
         CheckLlama(directory / "llama-bf16", true, Dtype::kBFloat16);
+        CheckLastLogitsBudget(directory / "last-logits");
         TestModelRoundTrip(directory / "exported");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -1,10 +1,14 @@
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+#if defined(_OPENMP) && __has_include(<omp.h>)
+#include <omp.h>
+#endif
 
 #include "ops/matmul/kernels.h"
 #include "backend/cpu/half_math.h"
@@ -123,6 +127,65 @@ __attribute__((target("avx,f16c"))) void MatmulF16C(const Float16* a, const Floa
 }
 #endif
 
+#ifdef MINI_INFER_X86_AVX2
+// 沿 K 维连续读取 8 个 BF16 权重，补低 16 位得到 FP32。普通 FP32 乘加保留次正规数，
+// 不需要像 VDPBF16PS 那样先扫描整个权重矩阵。
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((target("avx2")))
+#endif
+float DotBF16AVX2(const float* x, const BFloat16* w, std::size_t k) {
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    std::size_t p = 0;
+    // 两个累加器交替处理相邻的 8 项，下一组不必等上一组的加法完成。
+    for (; p + 8 <= k; p += 8) {
+        const auto bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + p));
+        const auto weight = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
+        const auto next = _mm256_add_ps(sum0, _mm256_mul_ps(_mm256_loadu_ps(x + p), weight));
+        sum0 = sum1;
+        sum1 = next;
+    }
+    const auto sum = _mm256_add_ps(sum0, sum1);
+    auto halves = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    halves = _mm_add_ps(halves, _mm_movehl_ps(halves, halves));
+    float value = _mm_cvtss_f32(_mm_add_ss(halves, _mm_shuffle_ps(halves, halves, 1)));
+    // 分组求和可能在正负项抵消前溢出，此时按原顺序重算点积。
+    if (!std::isfinite(value)) {
+        value = 0;
+        p = 0;
+    }
+    for (; p < k; ++p) value += x[p] * cpu::Load(w[p]);
+    return value;
+}
+
+// X[M,K] @ W[N,K].T：按 W 的行切分任务，每个线程写独立的输出列。
+// 小批量时先算完同一权重行与 M 个输入的点积，再换下一行。
+void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, BFloat16* output,
+                    int m, int k, int n, std::size_t x_stride, std::size_t w_stride) {
+    // N 个点积复用同一输入行，X 只需展开一次，不复制权重。
+    std::vector<float> input(static_cast<std::size_t>(m) * k);
+    for (int i = 0; i < m; ++i) {
+        const auto* row = x + i * x_stride;
+        std::transform(row, row + k, input.data() + static_cast<std::size_t>(i) * k, cpu::Load<BFloat16>);
+    }
+#if defined(_OPENMP) && __has_include(<omp.h>)
+    // 每个线程至少分到 1 MiB 权重，限制流式读取的并发数，避免在小矩阵上启动线程。
+    const auto workers = std::clamp<std::size_t>(static_cast<std::size_t>(n) * k / (1u << 19), 1, 8);
+    const int threads = std::min({omp_get_max_threads(), n, static_cast<int>(workers)});
+#pragma omp parallel for schedule(static) if (threads > 1) num_threads(threads)
+#endif
+    for (int j = 0; j < n; ++j) {
+        const auto* weight = w + j * w_stride;
+        for (int i = 0; i < m; ++i) {
+            const float value = DotBF16AVX2(input.data() + static_cast<std::size_t>(i) * k, weight, k);
+            output[static_cast<std::size_t>(i) * n + j] = cpu::Store<BFloat16>(value);
+        }
+    }
+}
+#endif
+
 #ifdef MINI_INFER_X86_BF16
 // 任一输入含有 0 < |x| < 2^-56 的元素时，整次矩阵乘法回退到标量路径。
 bool HasTinyBF16(const BFloat16* data, int rows, int cols, StrideView stride) {
@@ -176,6 +239,7 @@ __attribute__((target("avx512f,avx512bf16"))) void MatmulAVX512(const BFloat16* 
 //   ├─ AVX + F16C   → MatmulF16C（8 列）
 //   └─ 其余情况     → 标量计算
 // MatmulHalf<BFloat16>
+//   ├─ 小批量、两侧 K 维连续且支持 AVX2 → MatmulBF16Rows
 //   ├─ AVX-512 BF16 且两个输入均通过极小值检查 → MatmulAVX512（16 列）
 //   └─ 其余情况     → 标量计算
 template <typename T>
@@ -191,11 +255,17 @@ void MatmulHalf(const void* a, const void* b, void* output, int m, int k, int n,
         if (cpu::HasF16C()) return MatmulF16C(lhs, rhs, result, m, k, n, a_stride, b_stride);
     }
 #endif
-#ifdef MINI_INFER_X86_BF16
+#ifdef MINI_INFER_X86_AVX2
     if constexpr (std::is_same_v<T, BFloat16>) {
+        if (m <= 8 && k >= 8 && a_stride[1] == 1 && b_stride[0] == 1 &&
+            b_stride[1] >= static_cast<std::size_t>(k) && cpu::HasAVX2()) {
+            return MatmulBF16Rows(lhs, rhs, result, m, k, n, a_stride[0], b_stride[1]);
+        }
+#ifdef MINI_INFER_X86_BF16
         if (cpu::HasAVX512BF16() && !HasTinyBF16(lhs, m, k, a_stride) && !HasTinyBF16(rhs, k, n, b_stride)) {
             return MatmulAVX512(lhs, rhs, result, m, k, n, a_stride, b_stride);
         }
+#endif
     }
 #endif
 

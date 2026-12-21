@@ -82,7 +82,7 @@ Llama::Llama(LlamaConfig model_config, Device device)
     }
 }
 
-Tensor Llama::forward(const ModelInput& input) {
+Tensor Llama::forward(const ModelInput& input, bool last_only) {
     profile::Scope trace(profile::Tag::Forward);
     const auto& config = static_cast<const LlamaConfig&>(this->config());
     auto x = embed_tokens_->forward(input.pack_ids(embed_tokens_->weight().device(), config.context_length));
@@ -90,9 +90,9 @@ Tensor Llama::forward(const ModelInput& input) {
     positions.reserve(input.batches().size());
     for (const auto& batch : input.batches()) positions.push_back(static_cast<int>(batch.kv_len()));
     for (const auto& layer : layers_) x = layer->forward(x, input, positions, config);
+    if (last_only) x = last_token_rows(x, input);
     x = norm_->forward(x);
     profile::Scope head(profile::Tag::LMHead);
-    // TODO: 推理只需要每条序列的末行 logits 时，在 LM Head 前选行，避免投影整个 prompt。
     return lm_head_ ? lm_head_->forward(x) : x.matmul(embed_tokens_->weight().transpose(0, 1));
 }
 

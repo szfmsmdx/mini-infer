@@ -13,8 +13,8 @@ namespace mtensor {
 struct FailingGPT : GPT {
     using GPT::GPT;
 
-    Tensor forward(const ModelInput& input) override {
-        auto logits = GPT::forward(input);
+    Tensor forward(const ModelInput& input, bool last_only) override {
+        auto logits = GPT::forward(input, last_only);
         if (input.profile_block_size()) return logits;
 
         // KV 已写入，但本轮还未提交。测试接管 terminate，避免生成 dump。

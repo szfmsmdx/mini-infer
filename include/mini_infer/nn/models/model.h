@@ -32,13 +32,12 @@ private:
 
 class CausalLM : public Model {
 public:
-    using Model::forward;
-
-    // 增量前向，返回本轮输入 token 各自对应的 logits。
-    virtual Tensor forward(const ModelInput& input) = 0;
+    // last_only 为 true 时每条序列只返回末行 [batch_size, vocab_size]，否则返回 [total_tokens, vocab_size]。
+    virtual Tensor forward(const ModelInput& input, bool last_only) = 0;
 
 protected:
     using Model::Model;
+    static Tensor last_token_rows(const Tensor& packed, const ModelInput& input);
 };
 
 } // namespace mtensor
