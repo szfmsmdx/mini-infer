@@ -1,22 +1,16 @@
 #pragma once
 
-#include <cstddef>
-
-#include "mini_infer/core/tensor/layout_view.h"
 #include "mini_infer/core/tensor/dtype.h"
 
 namespace mtensor {
 
 class Tensor;
 
-// 输入是二维矩阵，步长以元素为单位；输出连续存储。
-void MatmulCPU(const void* a, const void* b, void* output, Dtype dtype,
-               int m, int k, int n, StrideView a_stride,
-               StrideView b_stride);
+// 混合输入的通用路径只转换左侧激活，保持右侧权重的布局和精度。
+Tensor MatmulInput(const Tensor& a, Dtype weight_dtype);
 
-void MatmulCUDA(const void* a, const void* b, void* output, Dtype dtype,
-                int m, int k, int n, StrideView a_stride,
-                StrideView b_stride);
+void MatmulCPU(const Tensor& a, const Tensor& b, Tensor& output);
+void MatmulCUDA(const Tensor& a, const Tensor& b, Tensor& output);
 
 void MatmulBackwardCPU(const Tensor& a, const Tensor& b, const Tensor& grad,
                        Tensor& da, Tensor& db);

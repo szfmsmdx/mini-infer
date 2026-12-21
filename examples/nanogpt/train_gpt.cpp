@@ -59,7 +59,8 @@ Tensor BatchLoss(CausalLM& model, const TokenIds& tokens, const std::vector<std:
         targets.insert(targets.end(), tokens.begin() + start + 1, tokens.begin() + start + length + 1);
     }
     const Tensor target(targets.data(), {static_cast<int>(targets.size())}, Dtype::kInt32, device);
-    return cross_entropy(model.forward(ModelInput(std::move(batches))), target);
+    const Tensor logits = model.forward(ModelInput(std::move(batches)), /*last_only=*/false);
+    return cross_entropy(logits, target);
 }
 
 float ReadLoss(const Tensor& loss) {

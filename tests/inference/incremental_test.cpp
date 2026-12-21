@@ -213,7 +213,7 @@ void CheckIncrementalForward(Device device) {
     Request reference(request.token_ids());
     Check(cache.allocate(reference, 4), "allocate full-forward reference page");
     const auto full_addresses = blocks.block_addresses(reference.block_ids(), 0);
-    const Tensor full = model.forward(ModelInput({{tokens, 0, full_addresses, false}}));
+    const Tensor full = model.forward(ModelInput({{tokens, 0, full_addresses, false}}), false);
 
     const auto run_step = [&](std::size_t count, bool is_decode) {
         const auto kv_len = request.num_computed_tokens();
@@ -223,7 +223,7 @@ void CheckIncrementalForward(Device device) {
         Check(input.cu_seqlens_q().back() == static_cast<int>(count) &&
                   input.batches().front().is_prefill() == !is_decode,
               "scheduled model input");
-        const Tensor logits = model.forward(input);
+        const Tensor logits = model.forward(input, false);
         CheckNear(logits, full.narrow(0, static_cast<int>(kv_len), static_cast<int>(count)),
                   "incremental logits differ from full forward");
         cache.commit(request, kv_len, count);
@@ -239,10 +239,10 @@ void CheckIncrementalForward(Device device) {
     CheckThrows<std::out_of_range>([&] { request.input_tokens(4, 1); }, "request read beyond pending tokens");
     CheckThrows<std::out_of_range>([&] { cache.commit(request, 4, 1); }, "request progress beyond pending tokens");
 
-    CheckThrows<std::invalid_argument>([&] { model.forward(ModelInput(std::vector<ModelInputItem>{})); },
+    CheckThrows<std::invalid_argument>([&] { model.forward(ModelInput(std::vector<ModelInputItem>{}), false); },
                                        "empty model input");
     CheckThrows<std::invalid_argument>([&] {
-        model.forward(ModelInput({{tokens.narrow(0, 0, 1), 4, addresses, true}}));
+        model.forward(ModelInput({{tokens.narrow(0, 0, 1), 4, addresses, true}}), false);
     },
                                        "history plus input exceeds model context");
     CheckThrows<std::invalid_argument>([&] {
@@ -266,14 +266,14 @@ void CheckBatchDecode(Device device) {
     const std::int32_t b[] = {3, 6};
     const Tensor tokens_a(a, {3}, Dtype::kInt32, device);
     const Tensor tokens_b(b, {2}, Dtype::kInt32, device);
-    const auto expected_a = model.forward(ModelInput({{tokens_a, 0, {addresses[0]}, false}}));
-    const auto expected_b = model.forward(ModelInput({{tokens_b, 0, {addresses[1]}, false}}));
-    model.forward(ModelInput({{tokens_a.narrow(0, 0, 2), 0, {addresses[2]}, false}}));
-    model.forward(ModelInput({{tokens_b.narrow(0, 0, 1), 0, {addresses[3]}, false}}));
+    const auto expected_a = model.forward(ModelInput({{tokens_a, 0, {addresses[0]}, false}}), false);
+    const auto expected_b = model.forward(ModelInput({{tokens_b, 0, {addresses[1]}, false}}), false);
+    model.forward(ModelInput({{tokens_a.narrow(0, 0, 2), 0, {addresses[2]}, false}}), false);
+    model.forward(ModelInput({{tokens_b.narrow(0, 0, 1), 0, {addresses[3]}, false}}), false);
 
     const ModelInput batch({{tokens_a.narrow(0, 2, 1), 2, {addresses[2]}, true},
                             {tokens_b.narrow(0, 1, 1), 1, {addresses[3]}, true}});
-    const Tensor logits = model.forward(batch);
+    const Tensor logits = model.forward(batch, false);
     Check(logits.shape() == std::vector<int>{2, config.vocab_size}, "packed batch decode logits shape");
     CheckNear(logits[0], expected_a[2], "batch decode first sequence");
     CheckNear(logits[1], expected_b[1], "batch decode second sequence");
@@ -298,7 +298,7 @@ void CheckPagedBatchForward(Device device) {
     const auto reference_addresses = reference_blocks.block_addresses(*reference_pages, 0);
     const auto full_forward = [&](const std::vector<std::int32_t>& tokens) {
         const Tensor ids(tokens.data(), {static_cast<int>(tokens.size())}, Dtype::kInt32, device);
-        return model.forward(ModelInput({{ids, 0, reference_addresses, false}}));
+        return model.forward(ModelInput({{ids, 0, reference_addresses, false}}), false);
     };
     const auto expected_prefill = full_forward(prefill);
     const auto expected_decode = full_forward(decode).narrow(0, 4, 1);
@@ -313,7 +313,7 @@ void CheckPagedBatchForward(Device device) {
         Check(chunk.cu_seqlens_q() == std::vector<int>{0, count} &&
                   chunk.batches().front().kv_len() == static_cast<std::size_t>(offset),
               "chunked prefill boundaries");
-        CheckNear(model.forward(chunk), expected_prefill.narrow(0, offset, count), "chunked prefill differs from one-shot forward");
+        CheckNear(model.forward(chunk, false), expected_prefill.narrow(0, offset, count), "chunked prefill differs from one-shot forward");
         chunked.update_from_output(chunk, ModelOutput{{{chunk_id, {}, std::nullopt}}}, results);
         offset += count;
     }
@@ -325,13 +325,13 @@ void CheckPagedBatchForward(Device device) {
     shared.add_request(decode, 0);
     const auto batch = shared.schedule(results);
     Check(batch.cu_seqlens_q() == std::vector<int>{0, 8, 9}, "compute the shared page only once");
-    const auto shared_logits = model.forward(batch);
+    const auto shared_logits = model.forward(batch, false);
     CheckNear(shared_logits.narrow(0, 0, 8), expected_prefill, "shared prefix writer logits");
     CheckNear(shared_logits.narrow(0, 8, 1), expected_decode, "shared prefix reader logits");
 
     const auto decode_id = scheduler.add_request({2, 4, 5, 7}, 2).req_id.value();
     const auto prefix = scheduler.schedule(results);
-    model.forward(prefix);
+    model.forward(prefix, false);
     scheduler.update_from_output(prefix, ModelOutput{{{decode_id, {}, 9}}}, results);
     scheduler.add_request(prefill, 1);
     const auto mixed = scheduler.schedule(results);
@@ -345,9 +345,13 @@ void CheckPagedBatchForward(Device device) {
 
     const ModelInput input({item, mixed.batches()[0]});
     Check(input.cu_seqlens_q() == std::vector<int>{0, 4, 5}, "ragged query boundaries");
-    const auto logits = model.forward(input);
+    const auto logits = model.forward(input, false);
     CheckNear(logits.narrow(0, 0, 4), expected_prefill.narrow(0, 4, 4), "paged prefill differs from one-shot forward");
     CheckNear(logits.narrow(0, 4, 1), expected_decode, "paged decode differs from one-shot forward");
+    const auto last = model.forward(input, true);
+    Check(last.shape() == std::vector<int>{2, config.vocab_size}, "one logits row per mixed request");
+    CheckNear(last[0], logits[3], "last prefill token after a cached prefix");
+    CheckNear(last[1], logits[4], "decode token after a longer prefill");
 }
 
 void CheckPagedBackward(Device device) {
@@ -444,7 +448,7 @@ void CheckPagedGPTBackward(Device device) {
     const std::int32_t second[] = {4, 5, 6};
     const ModelInput input({{Tensor(first, {2}, Dtype::kInt32, device), 0, blocks.block_addresses(a, 0), false},
                             {Tensor(second, {3}, Dtype::kInt32, device), 0, blocks.block_addresses(b, 0), false}});
-    model.forward(input).sum().backward();
+    model.forward(input, false).sum().backward();
     int attention_weights = 0;
     for (const auto& [name, parameter] : model.named_parameters()) {
         if (name == "decoder_0.q.weight" || name == "decoder_0.k.weight" || name == "decoder_0.v.weight") {

@@ -29,6 +29,8 @@ public:
     ModelOutput execute(const ModelInput& input);
 
 private:
+    void compute_logits(const ModelInput& input);
+
     InferenceConfig inference_config_;
     SamplingConfig sampling_config_;
     std::unique_ptr<CausalLM> model_;

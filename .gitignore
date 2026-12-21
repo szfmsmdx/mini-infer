@@ -9,6 +9,7 @@ CTestTestfile.cmake
 Testing/
 
 # Local build configuration
+/.vscode/
 /cmake/
 compile_commands.json
 CMakeUserPresets.json

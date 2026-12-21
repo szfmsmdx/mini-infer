@@ -51,19 +51,31 @@ void CheckHalf(Dtype dtype) {
     }
 }
 
-void CheckHalfTiles(Dtype dtype) {
+void CheckFloatTiles(Dtype x_dtype, Dtype weight_dtype, Dtype out_dtype) {
     // M、K、N 都有尾块。两个输入从非对齐位置开始，A 还要转置。
     constexpr int m = 17, k = 33, n = 19;
     std::vector<float> a(k * (m + 1)), b(k * (n + 1));
     for (int p = 0; p < k; ++p) {
         for (int i = 0; i < m; ++i) a[p * (m + 1) + i + 1] = (p + 2 * i) % 5 - 2;
         for (int j = 0; j < n; ++j) b[p * (n + 1) + j + 1] = (3 * p + j) % 7 - 3;
+        a[p * (m + 1) + 1] = 0;
     }
-    const auto lhs = Tensor(a.data(), {k, m + 1}, Dtype::kFloat32, kDevice).to(dtype).narrow(1, 1, m).transpose(0, 1);
-    const auto rhs = Tensor(b.data(), {k, n + 1}, Dtype::kFloat32, kDevice).to(dtype).narrow(1, 1, n);
-    Tensor storage = full({m + 2, n}, 42.0f, dtype, kDevice);
+    // [0,0] = 1 + 5/4096。FP16 写回得到 1 + 4/4096，BF16 得到 1，FP32 保留原值。
+    a[1] = 1;
+    a[(k - 1) * (m + 1) + 1] = 5.0f / 4096;
+    b[1] = b[(k - 1) * (n + 1) + 1] = 1;
+    const auto lhs = Tensor(a.data(), {k, m + 1}, Dtype::kFloat32, kDevice)
+                         .to(x_dtype)
+                         .narrow(1, 1, m)
+                         .transpose(0, 1);
+    const auto rhs = Tensor(b.data(), {k, n + 1}, Dtype::kFloat32, kDevice)
+                         .to(weight_dtype)
+                         .narrow(1, 1, n);
+    Tensor storage = full({m + 2, n}, 42.0f, out_dtype, kDevice);
     Tensor out = storage.narrow(0, 1, m);
+    const auto version = storage.version();
     matmul_out(lhs, rhs, out);
+    if (storage.version() != version + 1) throw std::runtime_error("matmul_out must update the view's version once");
     const Tensor host = storage.to(Device::kCPU).to(Dtype::kFloat32);
     const auto* values = static_cast<const float*>(host.data_ptr());
     for (int j = 0; j < n; ++j) {
@@ -75,7 +87,9 @@ void CheckHalfTiles(Dtype dtype) {
             for (int p = 0; p < k; ++p) {
                 expected += a[p * (m + 1) + i + 1] * b[p * (n + 1) + j + 1];
             }
-            if (values[(i + 1) * n + j] != expected) throw std::runtime_error("strided half matmul");
+            if (out_dtype == Dtype::kFloat16) expected = static_cast<float>(Float16(expected));
+            if (out_dtype == Dtype::kBFloat16) expected = static_cast<float>(BFloat16(expected));
+            if (values[(i + 1) * n + j] != expected) throw std::runtime_error("strided matmul_out rounding");
         }
     }
 }
@@ -96,6 +110,55 @@ void CheckHalfLongK(Dtype dtype) {
     }
 }
 
+void CheckBF16Projection(int m, int k, int n, int offset = 0, int padding = 2) {
+    // 同时覆盖连续矩阵和带填充的视图；未对齐起点、K 尾部和 N 尾部都不能读到填充值。
+    const int stride = k + padding;
+    std::vector<float> x(m * stride, 99), w(n * stride, 99);
+    for (int i = 0; i < m; ++i) {
+        for (int p = 0; p < k; ++p) x[i * stride + offset + p] = ((i + 2 * p) % 13 - 6) * 0.125f;
+    }
+    for (int j = 0; j < n; ++j) {
+        for (int p = 0; p < k; ++p) w[j * stride + offset + p] = ((3 * j + p) % 11 - 5) * 0.125f;
+    }
+    // 在各档投影中放入不能用 BF16 精确表示的点积，防止先舍入再转回 FP32。
+    std::fill_n(x.begin() + offset, k, 0.0f);
+    x[offset] = 1;
+    x[offset + k - 1] = 1.0f / 512;
+    w[offset] = w[offset + k - 1] = 1;
+
+    const auto input = [&](const std::vector<float>& values, int rows) {
+        return Tensor(values.data(), {rows, stride}, Dtype::kFloat32, kDevice)
+            .to(Dtype::kBFloat16)
+            .narrow(1, offset, k);
+    };
+    const auto lhs = input(x, m);
+    const auto rhs = input(w, n).transpose(0, 1);
+    const auto host = lhs.matmul(rhs).to(Device::kCPU).to(Dtype::kFloat32);
+    const auto* result = static_cast<const float*>(host.data_ptr());
+    Tensor out({m, n}, Dtype::kFloat32, kDevice);
+    matmul_out(lhs, rhs, out);
+    const Tensor direct = out.to(Device::kCPU);
+    const auto* logits = static_cast<const float*>(direct.data_ptr());
+
+    // 1 + 1/512 转成 BF16 后应为 1，和 lhs 的首元素相同。
+    Tensor mixed({m, n}, Dtype::kFloat32, kDevice);
+    auto activation = lhs.to(Dtype::kFloat32);
+    activation[0][0].fill_(1.0f + 1.0f / 512);
+    matmul_out(activation, rhs, mixed);
+    const Tensor converted = mixed.to(Device::kCPU);
+    const auto* mixed_logits = static_cast<const float*>(converted.data_ptr());
+    for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < n; ++j) {
+            float expected = 0;
+            for (int p = 0; p < k; ++p) expected += x[i * stride + offset + p] * w[j * stride + offset + p];
+            if (logits[i * n + j] != expected || mixed_logits[i * n + j] != expected ||
+                result[i * n + j] != static_cast<float>(BFloat16(expected))) {
+                throw std::runtime_error("BF16 projection changed the dot product or output row order");
+            }
+        }
+    }
+}
+
 void CheckTinyBF16CPU() {
     // 回退按整个矩阵决定。检查次正规结果时，两个输入都必须是正规数。
     const auto check = [](std::uint16_t a, std::uint16_t b, std::uint16_t expected, const char* message) {
@@ -107,6 +170,18 @@ void CheckTinyBF16CPU() {
     };
     check(0x0001u, 0x7f00u, EncodeBFloat16(0.015625f), "BF16 matmul flushed a subnormal input");
     check(0x0080u, 0x3f00u, 0x0040u, "BF16 matmul flushed a subnormal result");
+    // 向量化点积也须保留次正规值。
+    std::uint16_t x[16] = {0x0001u, 0x0080u};
+    std::uint16_t w[2][16] = {{0x7f00u}, {0, 0x3f00u}};
+    const Tensor y = Tensor(x, {1, 16}, Dtype::kBFloat16).matmul(Tensor(w, {2, 16}, Dtype::kBFloat16).transpose(0, 1));
+    const auto* values = static_cast<const std::uint16_t*>(y.data_ptr());
+    if (values[0] != EncodeBFloat16(0.015625f) || values[1] != 0x0040u) {
+        throw std::runtime_error("BF16 projection flushed a subnormal");
+    }
+    // 两组 8 项的同一 lane 先相加会溢出，按原顺序求和则正负抵消。
+    for (int i = 0; i < 16; ++i) x[i] = i % 2 == 0 ? 0x7f7fu : 0xff7fu;
+    const Tensor zero = Tensor(x, {1, 16}, Dtype::kBFloat16).matmul(full({1, 16}, 1.0f, Dtype::kBFloat16).transpose(0, 1));
+    if (DecodeBFloat16(zero.data_ptr()) != 0) throw std::runtime_error("BF16 projection overflowed during reduction");
 }
 
 void CheckFloat() {
@@ -226,10 +301,38 @@ void CheckOutReuse() {
         *static_cast<const float*>(host.data_ptr()) != 11.0f) {
         throw std::runtime_error("matmul_out must reuse storage and update its version");
     }
+    // 输出形状正确，但与左输入共享存储。
+    Tensor alias = a.narrow(1, 0, 1);
     bool rejected = false;
-    try { matmul_out(a, b, a); }
-    catch (const std::invalid_argument&) { rejected = true; }
+    try {
+        matmul_out(a, b, alias);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
     if (!rejected) throw std::runtime_error("matmul_out must reject aliased output");
+
+    const auto reject_dtype = [](const Tensor& lhs, const Tensor& rhs, Dtype dtype) {
+        Tensor result({1, 1}, dtype, kDevice);
+        const auto before = result.version();
+        try {
+            matmul_out(lhs, rhs, result);
+        } catch (const std::invalid_argument&) {
+            if (result.version() == before) return;
+        }
+        throw std::runtime_error("matmul_out must reject invalid dtypes before writing");
+    };
+    const auto int_rhs = full({2, 1}, 1, Dtype::kInt32, kDevice);
+    reject_dtype(a, b, Dtype::kInt32);
+    reject_dtype(a, int_rhs, Dtype::kFloat32);
+    reject_dtype(full({1, 2}, 1, Dtype::kInt32, kDevice), int_rhs, Dtype::kFloat32);
+
+    // 按权重精度转换激活：1 + 1/512 在 BF16 中舍入到 1，第二项保留 FP32 累加精度。
+    const float x[] = {1.0f + 1.0f / 512, 1.0f / 512};
+    const Tensor activation(x, {1, 2}, Dtype::kFloat32, kDevice);
+    matmul_out(activation, full({2, 1}, 1, Dtype::kBFloat16, kDevice), out);
+    if (*static_cast<const float*>(out.to(Device::kCPU).data_ptr()) != 1.0f + 1.0f / 512) {
+        throw std::runtime_error("matmul_out must use the weight precision and accumulate in FP32");
+    }
 }
 }  // namespace
 
@@ -251,10 +354,33 @@ int main() {
         CheckOutReuse();
         CheckHalf<EncodeFloat16, DecodeFloat16>(Dtype::kFloat16);
         CheckHalf<EncodeBFloat16, DecodeBFloat16>(Dtype::kBFloat16);
-        CheckHalfTiles(Dtype::kFloat16);
-        CheckHalfTiles(Dtype::kBFloat16);
+        const auto floats = {Dtype::kFloat16, Dtype::kBFloat16, Dtype::kFloat32};
+        for (auto x : floats) {
+            for (auto w : floats) {
+                for (auto out : floats) CheckFloatTiles(x, w, out);
+            }
+        }
         CheckHalfLongK(Dtype::kFloat16);
         CheckHalfLongK(Dtype::kBFloat16);
+        CheckBF16Projection(1, 576, 37);
+        CheckBF16Projection(3, 130, 19);
+        CheckBF16Projection(5, 128, 7, 1);
+        CheckBF16Projection(6, 576, 35);
+        CheckBF16Projection(8, 64, 13, 2);
+        CheckBF16Projection(9, 64, 17);
+        CheckBF16Projection(1, 513, 4097, 1);
+        // 连续投影：K 分片不满、各档 token 尾行和跨过首个 64 行块的情况。
+        CheckBF16Projection(2, 64, 16, 0, 0);
+        CheckBF16Projection(8, 576, 48, 0, 0);
+        CheckBF16Projection(9, 96, 32, 0, 0);
+        CheckBF16Projection(17, 160, 32, 0, 0);
+        CheckBF16Projection(33, 64, 32, 0, 0);
+        CheckBF16Projection(65, 576, 48, 0, 0);
+        // 32×32 投影：第三、第四个 warp 各只剩一行，以及超出四个 warp 的回退。
+        CheckBF16Projection(65, 576, 64, 0, 0);
+        CheckBF16Projection(97, 96, 64, 0, 0);
+        CheckBF16Projection(128, 160, 32, 0, 0);
+        CheckBF16Projection(129, 64, 32, 0, 0);
         if (kDevice == Device::kCPU) CheckTinyBF16CPU();
         CheckInteger<std::int8_t>(Dtype::kInt8);
         CheckInteger<std::uint8_t>(Dtype::kUInt8);

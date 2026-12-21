@@ -70,12 +70,12 @@ inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mt
                 continue;
             }
             const auto& item = input.batches().front();
-            const Tensor logits = model.forward(input);
+            const Tensor logits = model.forward(input, /*last_only=*/true);
             if (!item.need_sample()) {
                 scheduler.update_from_output(input, ModelOutput{{{item.req_id().value(), {}, std::nullopt}}}, results);
                 continue;
             }
-            const Tensor last = logits[logits.size(0) - 1].to(Dtype::kFloat32).to(Device::kCPU);
+            const Tensor last = logits[0].to(Dtype::kFloat32).to(Device::kCPU);
             const auto* scores = static_cast<const float*>(last.data_ptr());
             const float max_score = *std::max_element(scores, scores + vocab);
             double total = 0.0;

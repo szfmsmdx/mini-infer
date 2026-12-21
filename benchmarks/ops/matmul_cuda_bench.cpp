@@ -60,8 +60,7 @@ void RunCase(ggml_backend_t backend, int m, int k, int n) {
     ggml_backend_tensor_set(rhs, weight.data(), 0, weight.size() * sizeof(float));
 
     const auto run_mini = [&] {
-        MatmulCUDA(a.data_ptr(), b.data_ptr(), c.data_ptr(), Dtype::kFloat32,
-                   m, k, n, a.stride(), b.stride());
+        MatmulCUDA(a, b, c);
         CUDA_CHECK(cudaStreamSynchronize(nullptr));
     };
     const auto run_ggml = [&] {

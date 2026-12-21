@@ -39,13 +39,9 @@ std::size_t Worker::profile_run() {
         throw std::length_error("Profile prefill exceeds the ModelInput token range");
     }
 
-    // 满批放得下就保持原样；超预算才缩小批次。例如每条最长 32，预算 70，就放 32 + 32 + 6。
-    int batch_size = max_batch_size;
-    std::size_t tail_tokens = 0;
-    if (full_batch_tokens > max_batched_tokens) {
-        tail_tokens = max_batched_tokens % prefill_len;
-        batch_size = static_cast<int>(max_batched_tokens / prefill_len) + (tail_tokens != 0);
-    }
+    // 中间激活按 token 数分配，末行投影复用已有缓冲区。把预算分给尽可能多的非空请求。
+    const int tokens = static_cast<int>(profile_tokens);
+    const int batch_size = std::min(max_batch_size, tokens);
 
     // 在峰值统计范围内构造输入并跑一次前向，把输入张量的分配也计入设备内存峰值。
     NoGradGuard no_grad;
@@ -53,16 +49,17 @@ std::size_t Worker::profile_run() {
         std::vector<ModelInputItem> batches;
         batches.reserve(batch_size);
         for (int i = 0; i < batch_size; ++i) {
-            const auto len = (i == batch_size - 1 && tail_tokens != 0) ? tail_tokens : prefill_len;
-            Tensor ids({static_cast<int>(len)}, Dtype::kInt32, inference_config_.device);
+            const int len = tokens / batch_size + (i < tokens % batch_size);
+            Tensor ids({len}, Dtype::kInt32, inference_config_.device);
             ids.zero_();
-            batches.emplace_back(std::move(ids), 0, std::vector<float*>{}, false);
+            // 未输入的前缀只计长度，让注意力仍按最大上下文估算页表和临时空间。
+            batches.emplace_back(std::move(ids), prefill_len - len, std::vector<float*>{}, false);
         }
 
         // 试跑时还没有 KV 块池，只传块大小，供注意力后端估算页表空间。
         ModelInput input(std::move(batches));
         input.profile_block_size_ = inference_config_.cache_config.block_size;
-        model_->forward(input);
+        compute_logits(input);
     });
 }
 
@@ -87,6 +84,12 @@ std::size_t Worker::compute_kv_cache_budget() {
     return budget;
 }
 
+void Worker::compute_logits(const ModelInput& input) {
+    const auto rows = static_cast<int>(input.batches().size());
+    Tensor active = logits_buffer_.narrow(0, 0, rows);
+    model_->forward(input, /*last_only=*/true, &active);
+}
+
 ModelOutput Worker::execute(const ModelInput& input) {
     profile::Scope execute(profile::Tag::Execute);
     const auto& batches = input.batches();
@@ -108,12 +111,7 @@ ModelOutput Worker::execute(const ModelInput& input) {
         if (batches[i].need_sample()) sample_rows.push_back(row);
     }
 
-    // 前向输出按输入 token 排行。第 i 条请求的末行是 offsets[i + 1] - 1，用它预测下一个 token。
-    const Tensor logits = model_->forward(input);
-    const auto& offsets = input.cu_seqlens_q();
-    for (std::size_t i = 0; i < batches.size(); ++i) {
-        output.batches[i].logits.copy_(logits[offsets[i + 1] - 1].to(logits_buffer_.dtype()));
-    }
+    compute_logits(input);
 
     // 在模型设备上对选中的行做贪心采样，只将选出的 ID 读到 CPU。
     // ids[i] 对应原批次的 sample_rows[i] 行；Scheduler 根据该请求的采样结果判断是否结束。

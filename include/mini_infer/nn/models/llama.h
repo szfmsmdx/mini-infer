@@ -16,7 +16,7 @@ class LlamaDecoderLayer;
 class Llama : public CausalLM {
 public:
     Llama(LlamaConfig config, Device device);
-    Tensor forward(const ModelInput& input) override;
+    Tensor forward(const ModelInput& input, bool last_only, Tensor* logits_out = nullptr) override;
 
 private:
     std::shared_ptr<Embedding> embed_tokens_;

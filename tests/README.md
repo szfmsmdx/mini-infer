@@ -5,10 +5,9 @@
 | 目录 | 内容 |
 | --- | --- |
 | `tensor/` | Tensor、布局、标量和 dtype |
-| `tokenizer/` | 字节 tokenizer、BPE 和 GPT-2 ByteLevel BPE |
+| `tokenizer/` | GPT-2 ByteLevel BPE 和对话模板 |
 | `ops/` | 逐元素、激活、归约、矩阵乘和 Transformer 算子 |
-| `modules/` | Module、Linear 和 RMSNorm |
-| `init/` | 参数初始化 |
+| `modules/` | Module、Linear、RMSNorm 和参数初始化 |
 | `models/` | GPT 和 Llama 权重加载、离线 Engine、nanoGPT 续写 |
 | `inference/` | Scheduler、分页 KV、GPT 增量前向与反向、AsyncEngine 和 HTTP 流式推理 |
 | `autograd/` | CPU/CUDA 自动微分 |
@@ -19,29 +18,40 @@
 
 三个 benchmark 源文件共用 `benchmarks/ops/bench_common.h` 中的计时、均值、中位数、预热和交替采样函数，各程序通过自己的执行回调确定计时范围。
 
+## 构建与运行
+
 需要支持 C++17 的编译器和 CMake 3.18+。从仓库根目录运行：
 
 ```powershell
-cmake -S . -B build/tests -DBUILD_TESTING=ON -DBUILD_SERVER=ON
+cmake -S . -B build/tests -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBUILD_SERVER=ON
 cmake --build build/tests --config Release --parallel 2
 ctest --test-dir build/tests -C Release --output-on-failure
 ```
 
 首次配置时，`BUILD_SERVER` 默认沿用 `BUILD_TESTING`。在线测试在临时目录生成小型 GPT 权重和词表，监听 `127.0.0.1` 的空闲端口，无需下载模型或手动启动服务。启用 CUDA 后，CTest 还会注册 `online_inference_cuda_test`。
 
-只跑推理和分词相关用例可用下列命令。配置时传入 `-DBUILD_SERVER=OFF` 会跳过在线测试，保留离线推理和分词测试。
+只跑推理和分词相关用例时，可按名称筛选。配置时传入 `-DBUILD_SERVER=OFF` 会跳过在线测试和复用其模型的 `offline_inference_test`，仍可运行 Engine 和分词器的单测。
 
 ```powershell
-ctest --test-dir build/tests -C Release -R '^(online_inference|gpt_checkpoint|gpt_generate|gpt2_tokenizer|kv_cache|logger)_' --output-on-failure
+ctest --test-dir build/tests -C Release -R '^(online_inference|offline_inference|engine_failure|incremental|gpt_checkpoint|gpt_generate|gpt2_tokenizer|smollm_chat_template|kv_cache)_' --output-on-failure
 ```
+
+CTest 在构建目录的 `tests/` 下运行正确性测试。默认 Logger 首次写日志时才在进程工作目录打开 `.log`。
+
+### CUDA 构建
+
+CMake 检测到 CUDA Toolkit 12.4+ 和可用的 CUDA 编译器时启用 CUDA，否则只构建 CPU 版。默认目标架构为 SM80。要为 L4 或 RTX 4060 构建，在上面的配置命令末尾加 `-DCMAKE_CUDA_ARCHITECTURES=89`。更换工具链时用新构建目录重新检测。
+
+Windows 需要受支持的 MSVC C++ 工具链。若 Visual Studio 未注册 CUDA toolset，可用本地的 `cmake/windows-cuda.cmake` 从 `CUDA_PATH` 读取集成文件。未指定其他工具链时，CMake 会自动加载该文件。
+
+使用 VS Code 时，安装 C/C++ 和 CMake Tools，运行 `CMake: Configure`。项目不依赖 `.vscode/`，本机的编辑器设置由 Git 忽略。
 
 ## 测试覆盖
 
 | 测试程序 | 覆盖内容 |
 | --- | --- |
-| `tokenizer_test` | 字节词表顺序、编解码往返和词表恢复 |
-| `bpe_tokenizer_test` | 合并顺序、同频选对、片段边界和规则重建 |
-| `gpt2_tokenizer_test` | ByteLevel 分词、合并优先级、前导空格、UTF-8、相邻特殊 token、SmolLM 逐位数字切分、保存与恢复、非法配置 |
+| `gpt2_tokenizer_test` | ByteLevel 分词、合并优先级、前导空格、UTF-8、相邻特殊 token、SmolLM 逐位数字切分、对话模板、保存与恢复、非法配置 |
+| `smollm_chat_template_test` | 对照 Transformers 的对话文本和 token ID。配置时检测到 Python 和本地 SmolLM2 的两个分词器文件才注册；缺少 Transformers 时跳过 |
 | `online_inference_test` / `online_inference_cuda_test` | 并发请求分流、取消与停机、健康检查、SSE 文本与错误事件、跨 token 的 UTF-8、EOS、断连后继续服务、访问日志脱敏 |
 | `transformer_cpu_test` / `transformer_cuda_test` | 重复 token 梯度、索引上下界、RoPE 正逆旋转、Decoder 维度与分页前向、极端 logits 的交叉熵和非连续输入 |
 | `attention_cpu_test` / `attention_cuda_test` | FP64 前向参考、Q/K/V 梯度的中心差分、非连续输入和上游梯度、因果遮罩及输入版本检查 |
@@ -223,30 +233,6 @@ ctest --test-dir build/tests -C Release -R '^rmsnorm' --output-on-failure
 ctest --test-dir build/tests -C Release -R "^tensor_cpu_test$" --output-on-failure
 ```
 
-CMake 检测到 Toolkit >= 12.4 和可用 CUDA 编译器时设置 `ENABLE_CUDA`，否则构建 CPU 版。更换工具链时用新构建目录重新检测。GPU 或驱动不可用时跳过 CUDA 测试。
-
-CTest 从构建目录下的 `tests/` 运行正确性测试。默认 Logger 首次写日志时才在进程工作目录打开 `.log`。
-
-在有 CUDA Toolkit 和 GPU 的 Colab 环境，从已同步最新源码的仓库根目录运行：
-
-```bash
-bash ./test.sh
-```
-
-Windows + RTX 4060 可在 VS Code 的 Git Bash 终端运行同一命令。脚本默认使用 CUDA 架构 `80` 并保留 PTX，适用于 Ampere 及更新 GPU。CMake 从环境选择编译器，生成器可通过 `CMAKE_GENERATOR` 指定。Windows CUDA 构建需要 Toolkit 和受支持的 MSVC C++ 工具链。本机使用被 Git 忽略的 `cmake/windows-cuda.cmake`，从 `CUDA_PATH` 读取 VS 集成文件，补齐未注册的 CUDA toolset。CMake 在该文件存在时自动加载。
-
-其他 GPU 可在运行前指定架构，例如 `CUDA_ARCH=80 bash ./test.sh`。也可以手动执行下面的 CMake/CTest 命令：
-
-```bash
-cmake -S . -B build/tests -DBUILD_TESTING=ON -DCMAKE_CUDA_ARCHITECTURES=89
-cmake --build build/tests --config Release --parallel 2
-ctest --test-dir build/tests -C Release --output-on-failure
-```
-
-上面的 `89` 对应 Colab L4 和 RTX 4060；其他 GPU 应改成其对应架构。
-
-VS Code 安装 C/C++ 与 CMake Tools 后运行 `CMake: Configure`，由 CMake Tools 提供实际编译器、include 和宏定义；`.vscode/` 不保存机器绝对路径。未安装完整 Toolkit 时，可选的 `build/cuda-headers-12.4/include` 仅供本地补全，不参与 CUDA 构建。首次配置如需选择 Kit，Windows CUDA 开发选择 Visual Studio x64。
-
 ## Matmul 正确性与 CPU 性能对比
 
 `matmul_cpu_test` 和 `matmul_cuda_test` 共用二维 matmul 用例。前向覆盖 8 种 dtype、非连续输入、低精度累加和整数回绕；CUDA 用例还覆盖输出元素数超过一个 block 的线程数。
@@ -291,9 +277,15 @@ mini-infer 当前串行计算。ggml 使用算子 API 的上游默认线程配�
 
 ## CUDA matmul 性能对比
 
-在 Colab GPU runtime 按顺序运行 `setup.ipynb`。CMake 单元格根据 GPU 计算能力选择 CUDA 架构，在 `build/cuda-colab` 一次构建 Release 版测试和 benchmark。接下来的 CTest 和 CUDA perf 单元格分别运行已构建的程序。
+从仓库根目录构建 `matmul_cuda_bench`。下面以 SM89 为例，其他 GPU 按实际架构修改 `CMAKE_CUDA_ARCHITECTURES`。
 
-默认测 `M=1/32/128, K=N=1024`。在最后一个单元格的命令末尾加 `--model`，可运行表中的 13 个模型层尺寸。当前单 block 路径跑大尺寸耗时较长。
+```sh
+cmake -S . -B build/cuda-bench -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DBUILD_CUDA_BENCHMARKS=ON -DCMAKE_CUDA_ARCHITECTURES=89
+cmake --build build/cuda-bench --config Release --target matmul_cuda_bench --parallel 2
+./build/cuda-bench/benchmarks/ops/matmul_cuda_bench
+```
+
+Visual Studio 构建时，运行 `build/cuda-bench/benchmarks/ops/Release/matmul_cuda_bench.exe`。默认测 `M=1/32/128, K=N=1024`。运行时加 `--model` 改测上表中的 13 个模型层尺寸。当前 FP32 单 block 路径跑大尺寸耗时较长。
 
 两侧在同一张 GPU 上使用相同的 FP32 输入和 `weight.T` 布局。ggml 运行单个 `ggml_mul_mat` 节点，采用 llama.cpp 的默认 CUDA Graph 配置和 kernel 分发。预分配、上传和输出核对在计时外。预热 3 次后，两侧交替测量各 10 次，计时包含提交和等待 GPU 完成，输出均值、中位数、GFLOP/s 和耗时比。
 

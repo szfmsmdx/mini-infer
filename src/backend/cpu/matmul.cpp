@@ -1,10 +1,14 @@
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+#if defined(_OPENMP) && __has_include(<omp.h>)
+#include <omp.h>
+#endif
 
 #include "ops/matmul/kernels.h"
 #include "backend/cpu/half_math.h"
@@ -13,29 +17,9 @@
 namespace mtensor {
 namespace {
 
-void MatmulFloat(const void* a, const void* b, void* output, int m, int k, int n,
-                 StrideView a_stride,
-                 StrideView b_stride) {
-    const auto* a_data = static_cast<const float*>(a);
-    const auto* b_data = static_cast<const float*>(b);
-    auto* output_data = static_cast<float*>(output);
-    for (int i = 0; i < m; ++i) {
-        auto* output_row = output_data + static_cast<std::size_t>(i) * n;
-        std::fill_n(output_row, n, 0.0f);
-        for (int p = 0; p < k; ++p) {
-            const float a_value = a_data[i * a_stride[0] + p * a_stride[1]];
-            const auto* b_row = b_data + p * b_stride[0];
-            for (int j = 0; j < n; ++j) {
-                output_row[j] += a_value * b_row[j * b_stride[1]];
-            }
-        }
-    }
-}
-
 template <typename U>
 void MatmulInteger(const void* a, const void* b, void* output, int m, int k, int n,
-                   StrideView a_stride,
-                   StrideView b_stride) {
+                   StrideView a_stride, StrideView b_stride) {
     // 用对应的无符号类型访问有符号整数的存储，实现按位宽回绕的运算。
     using Acc = std::conditional_t<(sizeof(U) < sizeof(std::uint32_t)), std::uint32_t, U>;
     const auto* a_data = static_cast<const U*>(a);
@@ -68,8 +52,9 @@ void PackHalfColumns(const Float16* block, StrideView bs, std::size_t k, std::si
 }
 
 // FP16 重载用 AVX-512F 将 16 个 FP16 元素转为 FP32，无需 AVX-512 FP16 算术指令。
-// 每轮广播 A[i, p]，与 B 第 p 行的 16 列做乘加。沿 K 维累加完再转回 FP16。
-__attribute__((target("avx512f"))) void MatmulAVX512(const Float16* a, const Float16* b, Float16* output,
+// 每轮广播 A[i, p]，与 B 第 p 行的 16 列做乘加。沿 K 维累加完再按目标精度写回。
+template <typename Out>
+__attribute__((target("avx512f"))) void MatmulAVX512(const Float16* a, const Float16* b, Out* output,
                                                      std::size_t m, std::size_t k, std::size_t n, StrideView as, StrideView bs) {
     std::vector<Float16> packed;
     for (std::size_t j = 0; j < n; j += 16) {
@@ -88,15 +73,24 @@ __attribute__((target("avx512f"))) void MatmulAVX512(const Float16* a, const Flo
                 const auto rhs = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + p * step));
                 sum = _mm512_fmadd_ps(_mm512_cvtph_ps(lhs), _mm512_cvtph_ps(rhs), sum);
             }
-            std::uint16_t values[16];
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(values), _mm512_cvtps_ph(sum, _MM_FROUND_TO_NEAREST_INT));
-            std::memcpy(output + i * n + j, values, width * sizeof(Float16));
+            auto* dst = output + i * n + j;
+            if constexpr (std::is_same_v<Out, Float16>) {
+                const auto values = _mm512_cvtps_ph(sum, _MM_FROUND_TO_NEAREST_INT);
+                std::memcpy(dst, &values, width * sizeof(Float16));
+            } else if constexpr (std::is_same_v<Out, float>) {
+                _mm512_mask_storeu_ps(dst, static_cast<__mmask16>((1u << width) - 1), sum);
+            } else {
+                float values[16];
+                _mm512_storeu_ps(values, sum);
+                std::transform(values, values + width, dst, cpu::Store<Out>);
+            }
         }
     }
 }
 
 // FP16 的 8 列回退路径。F16C 负责 FP16 与 FP32 互转，AVX 用 FP32 做乘法和累加。
-__attribute__((target("avx,f16c"))) void MatmulF16C(const Float16* a, const Float16* b, Float16* output,
+template <typename Out>
+__attribute__((target("avx,f16c"))) void MatmulF16C(const Float16* a, const Float16* b, Out* output,
                                                     std::size_t m, std::size_t k, std::size_t n, StrideView as, StrideView bs) {
     std::vector<Float16> packed;
     for (std::size_t j = 0; j < n; j += 8) {
@@ -115,9 +109,78 @@ __attribute__((target("avx,f16c"))) void MatmulF16C(const Float16* a, const Floa
                 const auto rhs = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + p * step));
                 sum = _mm256_add_ps(sum, _mm256_mul_ps(lhs, _mm256_cvtph_ps(rhs)));
             }
-            std::uint16_t values[8];
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(values), _mm256_cvtps_ph(sum, _MM_FROUND_TO_NEAREST_INT));
-            std::memcpy(output + i * n + j, values, width * sizeof(Float16));
+            auto* dst = output + i * n + j;
+            if constexpr (std::is_same_v<Out, Float16>) {
+                const auto values = _mm256_cvtps_ph(sum, _MM_FROUND_TO_NEAREST_INT);
+                std::memcpy(dst, &values, width * sizeof(Float16));
+            } else if constexpr (std::is_same_v<Out, float>) {
+                std::memcpy(dst, &sum, width * sizeof(float));
+            } else {
+                float values[8];
+                _mm256_storeu_ps(values, sum);
+                std::transform(values, values + width, dst, cpu::Store<Out>);
+            }
+        }
+    }
+}
+#endif
+
+#ifdef MINI_INFER_X86_AVX2
+// 沿 K 维连续读取 8 个 BF16 权重，补低 16 位得到 FP32。普通 FP32 乘加保留次正规数，
+// 不需要像 VDPBF16PS 那样先扫描整个权重矩阵。
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((target("avx2")))
+#endif
+float
+DotBF16AVX2(const float* x, const BFloat16* w, std::size_t k) {
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    std::size_t p = 0;
+    // 两个累加器交替处理相邻的 8 项，下一组不必等上一组的加法完成。
+    for (; p + 8 <= k; p += 8) {
+        const auto bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + p));
+        const auto weight = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
+        const auto next = _mm256_add_ps(sum0, _mm256_mul_ps(_mm256_loadu_ps(x + p), weight));
+        sum0 = sum1;
+        sum1 = next;
+    }
+    const auto sum = _mm256_add_ps(sum0, sum1);
+    auto halves = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    halves = _mm_add_ps(halves, _mm_movehl_ps(halves, halves));
+    float value = _mm_cvtss_f32(_mm_add_ss(halves, _mm_shuffle_ps(halves, halves, 1)));
+    // 分组求和可能在正负项抵消前溢出，此时按原顺序重算点积。
+    if (!std::isfinite(value)) {
+        value = 0;
+        p = 0;
+    }
+    for (; p < k; ++p) value += x[p] * cpu::Load(w[p]);
+    return value;
+}
+
+// X[M,K] @ W[N,K].T：按 W 的行切分任务，每个线程写独立的输出列。
+// 小批量时先算完同一权重行与 M 个输入的点积，再换下一行。
+template <typename Out>
+void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
+                    int m, int k, int n, std::size_t x_stride, std::size_t w_stride) {
+    // N 个点积复用同一输入行，X 只需展开一次，不复制权重。
+    std::vector<float> input(static_cast<std::size_t>(m) * k);
+    for (int i = 0; i < m; ++i) {
+        const auto* row = x + i * x_stride;
+        std::transform(row, row + k, input.data() + static_cast<std::size_t>(i) * k, cpu::Load<BFloat16>);
+    }
+#if defined(_OPENMP) && __has_include(<omp.h>)
+    // 每个线程至少分到 1 MiB 权重，限制流式读取的并发数，避免在小矩阵上启动线程。
+    const auto workers = std::clamp<std::size_t>(static_cast<std::size_t>(n) * k / (1u << 19), 1, 8);
+    const int threads = std::min({omp_get_max_threads(), n, static_cast<int>(workers)});
+#pragma omp parallel for schedule(static) if (threads > 1) num_threads(threads)
+#endif
+    for (int j = 0; j < n; ++j) {
+        const auto* weight = w + j * w_stride;
+        for (int i = 0; i < m; ++i) {
+            const float value = DotBF16AVX2(input.data() + static_cast<std::size_t>(i) * k, weight, k);
+            output[static_cast<std::size_t>(i) * n + j] = cpu::Store<Out>(value);
         }
     }
 }
@@ -140,7 +203,8 @@ bool HasTinyBF16(const BFloat16* data, int rows, int cols, StrideView stride) {
 
 // BF16 重载用 VDPBF16PS 同时更新 16 个 FP32 累加器，每个累加器对应一列。
 // 指令先算高半字，再算低半字，因此把 K 维的第 p 项放在高位，第 p+1 项放在低位。缺少末项时补零。
-__attribute__((target("avx512f,avx512bf16"))) void MatmulAVX512(const BFloat16* a, const BFloat16* b, BFloat16* output,
+template <typename Out>
+__attribute__((target("avx512f,avx512bf16"))) void MatmulAVX512(const BFloat16* a, const BFloat16* b, Out* output,
                                                                 std::size_t m, std::size_t k, std::size_t n, StrideView as, StrideView bs) {
     std::vector<std::uint32_t> pairs((k + 1) / 2 * 16);
     for (std::size_t j = 0; j < n; j += 16) {
@@ -160,30 +224,33 @@ __attribute__((target("avx512f,avx512bf16"))) void MatmulAVX512(const BFloat16* 
                 const auto y = _mm512_loadu_si512(pairs.data() + p / 2 * 16);
                 sum = _mm512_dpbf16_ps(sum, reinterpret_cast<__m512bh>(x), reinterpret_cast<__m512bh>(y));
             }
-            float values[16];
-            _mm512_storeu_ps(values, sum);
-            for (std::size_t lane = 0; lane < width; ++lane) {
-                output[i * n + j + lane] = cpu::Store<BFloat16>(values[lane]);
+            auto* dst = output + i * n + j;
+            if constexpr (std::is_same_v<Out, float>) {
+                _mm512_mask_storeu_ps(dst, static_cast<__mmask16>((1u << width) - 1), sum);
+            } else {
+                float values[16];
+                _mm512_storeu_ps(values, sum);
+                std::transform(values, values + width, dst, cpu::Store<Out>);
             }
         }
     }
 }
 #endif
 
-// MatmulHalf<T> 按运行时指令集选择已编译的实现。MatmulAVX512 的重载由指针类型 T* 决定。
-// MatmulHalf<Float16>
+// 输入类型决定计算路径，输出类型只决定写回精度。
+// MatmulFloat<Float16>
 //   ├─ AVX-512F     → MatmulAVX512（16 列）
 //   ├─ AVX + F16C   → MatmulF16C（8 列）
 //   └─ 其余情况     → 标量计算
-// MatmulHalf<BFloat16>
+// MatmulFloat<BFloat16>
+//   ├─ 小批量、两侧 K 维连续且支持 AVX2 → MatmulBF16Rows
 //   ├─ AVX-512 BF16 且两个输入均通过极小值检查 → MatmulAVX512（16 列）
 //   └─ 其余情况     → 标量计算
-template <typename T>
-void MatmulHalf(const void* a, const void* b, void* output, int m, int k, int n,
-                StrideView a_stride, StrideView b_stride) {
+template <typename T, typename Out>
+void MatmulFloat(const void* a, const void* b, Out* result, int m, int k, int n,
+                 StrideView a_stride, StrideView b_stride) {
     const auto* lhs = static_cast<const T*>(a);
     const auto* rhs = static_cast<const T*>(b);
-    auto* result = static_cast<T*>(output);
 
 #ifdef MINI_INFER_X86_F16C
     if constexpr (std::is_same_v<T, Float16>) {
@@ -191,18 +258,28 @@ void MatmulHalf(const void* a, const void* b, void* output, int m, int k, int n,
         if (cpu::HasF16C()) return MatmulF16C(lhs, rhs, result, m, k, n, a_stride, b_stride);
     }
 #endif
-#ifdef MINI_INFER_X86_BF16
+#ifdef MINI_INFER_X86_AVX2
     if constexpr (std::is_same_v<T, BFloat16>) {
+        if (m <= 8 && k >= 8 && a_stride[1] == 1 && b_stride[0] == 1 &&
+            b_stride[1] >= static_cast<std::size_t>(k) && cpu::HasAVX2()) {
+            return MatmulBF16Rows(lhs, rhs, result, m, k, n, a_stride[0], b_stride[1]);
+        }
+#ifdef MINI_INFER_X86_BF16
         if (cpu::HasAVX512BF16() && !HasTinyBF16(lhs, m, k, a_stride) && !HasTinyBF16(rhs, k, n, b_stride)) {
             return MatmulAVX512(lhs, rhs, result, m, k, n, a_stride, b_stride);
         }
+#endif
     }
 #endif
 
-    // 标量路径逐行累加，两种类型都在整行算完后才从 FP32 转回原类型。
-    std::vector<float> row(n);
+    // FP32 输出直接用目标行累加；半精度输出只需一行临时空间。
+    std::vector<float> scratch;
+    if constexpr (!std::is_same_v<Out, float>) scratch.resize(n);
     for (int i = 0; i < m; ++i) {
-        std::fill(row.begin(), row.end(), 0.0f);
+        auto* output_row = result + static_cast<std::size_t>(i) * n;
+        auto* row = scratch.data();
+        if constexpr (std::is_same_v<Out, float>) row = output_row;
+        std::fill_n(row, n, 0.0f);
         for (int p = 0; p < k; ++p) {
             const float a_value = cpu::Load(lhs[i * a_stride[0] + p * a_stride[1]]);
             const auto* b_row = rhs + p * b_stride[0];
@@ -210,46 +287,58 @@ void MatmulHalf(const void* a, const void* b, void* output, int m, int k, int n,
                 row[j] += a_value * cpu::Load(b_row[j * b_stride[1]]);
             }
         }
-        auto* output_row = result + static_cast<std::size_t>(i) * n;
-        for (int j = 0; j < n; ++j) {
-            output_row[j] = cpu::Store<T>(row[j]);
+        if constexpr (!std::is_same_v<Out, float>) {
+            std::transform(row, row + n, output_row, cpu::Store<Out>);
         }
     }
 }
 
 }  // namespace
 
-// 按 dtype 分发。FP16 和 BF16 共用 MatmulHalf<T>，由它选择向量或标量实现。
-void MatmulCPU(const void* a, const void* b, void* output, Dtype dtype,
-               int m, int k, int n, StrideView a_stride,
-               StrideView b_stride) {
+void MatmulCPU(const Tensor& activation, const Tensor& rhs, Tensor& result) {
+    const int m = activation.size(0), k = activation.size(1), n = rhs.size(1);
     if (m == 0 || n == 0) return;
 
-    switch (dtype) {
-        case Dtype::kFloat16:
-            MatmulHalf<Float16>(a, b, output, m, k, n, a_stride, b_stride);
-            return;
-        case Dtype::kBFloat16:
-            MatmulHalf<BFloat16>(a, b, output, m, k, n, a_stride, b_stride);
-            return;
-        case Dtype::kInt8:
-        case Dtype::kUInt8:
-            MatmulInteger<std::uint8_t>(a, b, output, m, k, n, a_stride, b_stride);
-            return;
-        case Dtype::kInt16:
-            MatmulInteger<std::uint16_t>(a, b, output, m, k, n, a_stride, b_stride);
-            return;
-        case Dtype::kInt32:
-            MatmulInteger<std::uint32_t>(a, b, output, m, k, n, a_stride, b_stride);
-            return;
-        case Dtype::kInt64:
-            MatmulInteger<std::uint64_t>(a, b, output, m, k, n, a_stride, b_stride);
-            return;
+    const Tensor lhs = MatmulInput(activation, rhs.dtype());
+    const auto* a = lhs.data_ptr();
+    const auto* b = rhs.data_ptr();
+    auto* output = result.data_ptr();
+    const auto a_stride = lhs.stride(), b_stride = rhs.stride();
+    const auto floating = [&](auto* out) {
+        switch (rhs.dtype()) {
         case Dtype::kFloat32:
-            MatmulFloat(a, b, output, m, k, n, a_stride, b_stride);
-            return;
+            return MatmulFloat<float>(a, b, out, m, k, n, a_stride, b_stride);
+        case Dtype::kFloat16:
+            return MatmulFloat<Float16>(a, b, out, m, k, n, a_stride, b_stride);
+        case Dtype::kBFloat16:
+            return MatmulFloat<BFloat16>(a, b, out, m, k, n, a_stride, b_stride);
         default:
-            throw std::invalid_argument("MatmulCPU: unsupported dtype");
+            throw std::invalid_argument("MatmulCPU: unsupported input dtype");
+        }
+    };
+
+    switch (result.dtype()) {
+    case Dtype::kFloat32:
+        return floating(static_cast<float*>(output));
+    case Dtype::kFloat16:
+        return floating(static_cast<Float16*>(output));
+    case Dtype::kBFloat16:
+        return floating(static_cast<BFloat16*>(output));
+    case Dtype::kInt8:
+    case Dtype::kUInt8:
+        MatmulInteger<std::uint8_t>(a, b, output, m, k, n, a_stride, b_stride);
+        return;
+    case Dtype::kInt16:
+        MatmulInteger<std::uint16_t>(a, b, output, m, k, n, a_stride, b_stride);
+        return;
+    case Dtype::kInt32:
+        MatmulInteger<std::uint32_t>(a, b, output, m, k, n, a_stride, b_stride);
+        return;
+    case Dtype::kInt64:
+        MatmulInteger<std::uint64_t>(a, b, output, m, k, n, a_stride, b_stride);
+        return;
+    default:
+        throw std::invalid_argument("MatmulCPU: unsupported dtype");
     }
 }
 

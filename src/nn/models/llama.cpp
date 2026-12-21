@@ -1,12 +1,15 @@
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "mini_infer/nn/models/llama.h"
 #include "core/profiler/profiler.h"
+#include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/ops/activation.h"
 #include "mini_infer/ops/attention.h"
+#include "mini_infer/ops/matmul.h"
 #include "mini_infer/ops/position_embedding.h"
 
 namespace mtensor {
@@ -82,7 +85,8 @@ Llama::Llama(LlamaConfig model_config, Device device)
     }
 }
 
-Tensor Llama::forward(const ModelInput& input) {
+Tensor Llama::forward(const ModelInput& input, bool last_only, Tensor* logits_out) {
+    if (logits_out && EnableGrad()) throw std::invalid_argument("forward: logits_out requires NoGradGuard");
     profile::Scope trace(profile::Tag::Forward);
     const auto& config = static_cast<const LlamaConfig&>(this->config());
     auto x = embed_tokens_->forward(input.pack_ids(embed_tokens_->weight().device(), config.context_length));
@@ -90,9 +94,14 @@ Tensor Llama::forward(const ModelInput& input) {
     positions.reserve(input.batches().size());
     for (const auto& batch : input.batches()) positions.push_back(static_cast<int>(batch.kv_len()));
     for (const auto& layer : layers_) x = layer->forward(x, input, positions, config);
+    if (last_only) x = last_token_rows(x, input);
     x = norm_->forward(x);
     profile::Scope head(profile::Tag::LMHead);
-    // TODO: 推理只需要每条序列的末行 logits 时，在 LM Head 前选行，避免投影整个 prompt。
+    if (logits_out) {
+        // 独立的 LM Head 不带偏置，和共享词嵌入的路径一样直接投影。
+        const auto& weight = lm_head_ ? lm_head_->weight() : embed_tokens_->weight();
+        return matmul_out(x, weight.transpose(0, 1), *logits_out);
+    }
     return lm_head_ ? lm_head_->forward(x) : x.matmul(embed_tokens_->weight().transpose(0, 1));
 }
 

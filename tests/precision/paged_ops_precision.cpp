@@ -120,7 +120,7 @@ json PagedGPT(Device device) {
     int start = 0;
     for (int count : {4, 1, 1}) {
         const ModelInput input({{tokens.narrow(0, start, count), static_cast<std::size_t>(start), pages, start != 0}});
-        const Tensor output = model.forward(input);
+        const Tensor output = model.forward(input, false);
         if (output.dtype() != config.dtype || output.device() != device || output.shape() != std::vector<int>{count, config.vocab_size}) {
             throw std::runtime_error("paged GPT logits metadata mismatch");
         }

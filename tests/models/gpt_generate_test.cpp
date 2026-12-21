@@ -1,6 +1,7 @@
 #include <iostream>
 #include <memory>
 #include <random>
+#include <stdexcept>
 
 #include "gpt_generate.h"
 #include "mini_infer/config/model_config/gpt_config.h"
@@ -14,9 +15,13 @@ public:
     SampleModel()
         : CausalLM("SampleModel", std::make_unique<GPTConfig>(4, 4, 2, 1, 1)) {}
 
-    Tensor forward(const ModelInput& input) override {
-        Tensor logits = full({input.cu_seqlens_q().back(), 4}, 0.0f, Dtype::kBFloat16);
-        logits[logits.size(0) - 1][1].fill_(100.0f);
+    Tensor forward(const ModelInput& input, bool last_only, Tensor* logits_out) override {
+        if (!last_only || input.batches().size() != 1) {
+            throw std::runtime_error("Chat generation must request only the last logits row");
+        }
+        Tensor logits = logits_out ? *logits_out : Tensor({1, 4}, Dtype::kBFloat16);
+        logits.zero_();
+        logits[0][1].fill_(100.0f);
         return logits;
     }
 };

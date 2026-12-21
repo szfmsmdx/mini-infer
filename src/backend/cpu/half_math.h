@@ -10,6 +10,7 @@
 #if defined(__x86_64__) && !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
 #include <immintrin.h>
+#define MINI_INFER_X86_AVX2
 #define MINI_INFER_X86_F16C
 #if (__GNUC__ >= 12) || (defined(__clang__) && __clang_major__ >= 16)
 #define MINI_INFER_X86_FP16
@@ -18,6 +19,9 @@
 #elif defined(_M_X64) && defined(_MSC_VER)
 #include <immintrin.h>
 #include <intrin.h>
+#if !defined(__clang__) || defined(__AVX2__)
+#define MINI_INFER_X86_AVX2
+#endif
 // clang-cl 只在目标指令集启用时声明 F16C 转换和 SSE4.1 舍入常量，否则用软件转换。
 #if !defined(__clang__) || (defined(__F16C__) && defined(__SSE4_1__))
 #define MINI_INFER_MSVC_F16C
@@ -27,6 +31,26 @@
 #include "mini_infer/core/tensor/dtype.h"
 
 namespace mtensor::cpu {
+
+#ifdef MINI_INFER_X86_AVX2
+inline bool HasAVX2() {
+#ifdef _MSC_VER
+    static const bool supported = [] {
+        int info[4];
+        __cpuid(info, 0);
+        if (info[0] < 7) return false;
+        __cpuid(info, 1);
+        constexpr int required = (1 << 27) | (1 << 28); // OSXSAVE、AVX
+        if ((info[2] & required) != required || (_xgetbv(0) & 6) != 6) return false;
+        __cpuidex(info, 7, 0);
+        return (info[1] & (1 << 5)) != 0;
+    }();
+    return supported;
+#else
+    return __builtin_cpu_supports("avx2");
+#endif
+}
+#endif
 
 // F16C 只负责 FP16 与 FP32 之间的转换，不提供 FP16 算术。
 // GCC/Clang 只给专用函数设置 target，避免通用路径也依赖这些指令。
@@ -38,10 +62,6 @@ inline bool HasF16C() {
         return __builtin_cpu_supports("avx") && __get_cpuid(1, &a, &b, &c, &d) && (c & bit_F16C);
     }();
     return supported;
-}
-
-inline bool HasAVX2() {
-    return __builtin_cpu_supports("avx2");
 }
 
 // FP16 矩阵乘法转成 FP32 累加，只需 AVX-512F，无需 AVX-512 FP16 算术。

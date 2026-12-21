@@ -172,6 +172,10 @@ target_link_libraries(mini_infer
     PUBLIC yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json Threads::Threads
     PRIVATE picosha2 safetensors_cpp utf8proc
 )
+find_package(OpenMP QUIET COMPONENTS CXX)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(mini_infer PRIVATE OpenMP::OpenMP_CXX)
+endif()
 target_include_directories(mini_infer
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src

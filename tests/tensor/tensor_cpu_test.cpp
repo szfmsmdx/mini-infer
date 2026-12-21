@@ -506,6 +506,8 @@ void TestToDtype() {
               result.shape() == view.shape() && result.is_contiguous() &&
               result.data_ptr() != view.data_ptr(), "Dtype conversion lost Tensor metadata");
         Tensor round_trip = result.to(Dtype::kFloat32);
+        Check(result.version() == 0 && round_trip.version() == 0,
+              "A freshly converted tensor must start at version zero");
         CheckValues<float>(round_trip, {1, 4, -2, 5, 3, 6});
         CheckValues<float>(source, {values[0], -2, 3, 4, 5, 6});
 
@@ -525,13 +527,15 @@ void TestToDtype() {
     Tensor empty = Tensor().to(Dtype::kFloat16);
     Check(empty.empty() && empty.dtype() == Dtype::kFloat16, "Dtype cast must keep an empty Tensor empty");
 
-    bool threw = false;
-    try {
-        scalar.to(Dtype::kInt32);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    for (const Tensor* input : {&scalar, &empty}) {
+        bool threw = false;
+        try {
+            input->to(Dtype::kInt32);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Check(threw, "Unsupported dtype conversion must throw std::invalid_argument");
     }
-    Check(threw, "Unsupported dtype conversion must throw std::invalid_argument");
 }
 
 void TestInPlaceTo() {
