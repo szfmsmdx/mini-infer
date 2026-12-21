@@ -13,6 +13,7 @@
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/io/model_loader.h"
 #include "mini_infer/ops/sample.h"
+#include "ops/copy/copy.h"
 #include "utils/logger.h"
 
 namespace mtensor {
@@ -87,7 +88,8 @@ std::size_t Worker::compute_kv_cache_budget() {
 void Worker::compute_logits(const ModelInput& input) {
     const Tensor logits = model_->forward(input, /*last_only=*/true);
     const auto rows = static_cast<int>(input.batches().size());
-    logits_buffer_.narrow(0, 0, rows).copy_(logits.to(logits_buffer_.dtype()));
+    Tensor active = logits_buffer_.narrow(0, 0, rows);
+    cast_out(logits, active);
 }
 
 ModelOutput Worker::execute(const ModelInput& input) {

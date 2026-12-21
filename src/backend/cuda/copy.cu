@@ -28,8 +28,12 @@ __device__ float ReadFloat(const void* data, Dtype dtype, std::size_t offset) {
     }
 }
 
+// SM70 起可直接引用只读参数，避免把布局复制到每个线程的栈上。
 __global__ void CastKernel(const void* input, void* output, Dtype in_dtype, Dtype out_dtype,
-                           CUDALayout layout, std::size_t count) {
+#if __CUDA_ARCH__ >= 700
+                           __grid_constant__
+#endif
+                           const CUDALayout layout, std::size_t count) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const std::size_t offset = GetNumelIndex(i, layout);

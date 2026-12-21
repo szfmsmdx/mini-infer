@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "ops/copy/copy.h"
 #include "mini_infer/core/tensor/tensor.h"
 #include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
@@ -14,6 +15,15 @@
 #include "core/tensor/tensor_impl.h"
 
 namespace mtensor {
+namespace {
+
+void CheckCastDtypes(Dtype src, Dtype dst, const char* message) {
+    const bool to_float32 = dst == Dtype::kFloat32 && dtype_size(src) != 0;
+    const bool from_float32 = src == Dtype::kFloat32 && CheckGradDtype(dst);
+    if (!to_float32 && !from_float32) throw std::invalid_argument(message);
+}
+
+}  // namespace
 
 Tensor& Tensor::copy_(const Tensor& src) {
     /*
@@ -63,6 +73,22 @@ Tensor& Tensor::copy_(const Tensor& src) {
     return *this;
 }
 
+Tensor& cast_out(const Tensor& src, Tensor& dst) {
+    if (src.dtype() == dst.dtype()) return dst.copy_(src);
+    profile::Scope trace(profile::Tag::Cast);
+    CheckCastDtypes(src.dtype(), dst.dtype(), "cast_out: unsupported dtype conversion");
+    CheckNotEmpty(src, "cast_out: empty source");
+    CheckNotEmpty(dst, "cast_out: empty destination");
+    CheckSameShape(src, dst, "cast_out: shapes must match");
+    CheckSameDevice(src, dst, "cast_out: devices must match");
+    if (!dst.is_contiguous() || dst.shares_storage(src)) {
+        throw std::invalid_argument("cast_out: output must be contiguous and independent");
+    }
+    dst.update_version();
+    GetKernelTable().cast.call(src.device(), "cast_out", src, dst);
+    return dst;
+}
+
 Tensor Tensor::to(Device device) const {
     if (device == this->device()) {
         return *this;
@@ -92,13 +118,7 @@ Tensor Tensor::to(Device device) const {
 Tensor Tensor::to(Dtype dtype) const {
     if (dtype == this->dtype()) return *this;
     profile::Scope trace(profile::Tag::Cast);
-
-    const bool to_float32 = dtype == Dtype::kFloat32 && dtype_size(this->dtype()) != 0;
-    const bool from_float32 = this->dtype() == Dtype::kFloat32 && CheckGradDtype(dtype);
-    if (!to_float32 && !from_float32) {
-        throw std::invalid_argument("Tensor::to: unsupported dtype conversion");
-    }
-
+    CheckCastDtypes(this->dtype(), dtype, "Tensor::to: unsupported dtype conversion");
     if (empty()) return EmptyWithOptions(dtype, device());
 
     Tensor result(shape(), dtype, device());

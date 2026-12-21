@@ -307,7 +307,9 @@ int main() {
         CheckBF16Projection(8, 576, 48, 0, 0);
         CheckBF16Projection(9, 96, 32, 0, 0);
         CheckBF16Projection(17, 160, 32, 0, 0);
+        CheckBF16Projection(33, 64, 32, 0, 0);
         CheckBF16Projection(65, 576, 48, 0, 0);
+        CheckBF16Projection(128, 160, 32, 0, 0);
         if (kDevice == Device::kCPU) CheckTinyBF16CPU();
         CheckInteger<std::int8_t>(Dtype::kInt8);
         CheckInteger<std::uint8_t>(Dtype::kUInt8);

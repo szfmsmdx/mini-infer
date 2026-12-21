@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 #include <cuda_bf16.h>
@@ -99,20 +100,28 @@ __global__ void MatmulBF16Projection(const __nv_bfloat16* x, const __nv_bfloat16
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int group = lane / 4, pair = lane % 4;
     // 四个相邻线程从同一行各取 8 个 BF16。两个操作数用相同的 K 排列，分两次 MMA 消费。
-    const std::size_t stride = k / 8;
-    const auto* weights = reinterpret_cast<const uint4*>(w) + (col0 + group) * stride + pair;
+    // 64 行块同时寻址 8 组输入。入口检查了 X 的向量数，权重基址仍用 size_t。
+    using Offset = std::conditional_t<Rows == 64, int, std::size_t>;
+    const Offset stride = k / 8;
+    const auto* weights = reinterpret_cast<const uint4*>(w) + static_cast<std::size_t>(col0 + group) * stride + pair;
     const auto* inputs = reinterpret_cast<const uint4*>(x) + pair;
     float sums[groups][4] = {};
     // 较大的行块需要更多累加器，限制循环展开以控制寄存器占用。
     constexpr int unroll_factor = Rows <= 32 ? 3 : 1;
 #pragma unroll unroll_factor
     for (int p = warp * 4; p < k / 8; p += warps * 4) {
+        // 先发出各组独立的读请求，再按原顺序累加。
+        uint4 activations[groups];
+#pragma unroll
+        for (int j = 0; j < groups; ++j) {
+            const int row = min(row0 + j * 8 + group, m - 1);
+            activations[j] = inputs[row * stride + p];
+        }
         const uint4 lo = weights[p];
         const uint4 hi = weights[8 * stride + p];
 #pragma unroll
         for (int j = 0; j < groups; ++j) {
-            const int row = min(row0 + j * 8 + group, m - 1);
-            const uint4 v = inputs[row * stride + p];
+            const uint4 v = activations[j];
             auto& s = sums[j];
             asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -268,6 +277,7 @@ void MatmulCUDA(const void* a, const void* b, void* output, Dtype dtype,
         case Dtype::kBFloat16: {
             // Tensor Core 路径的两个输入均沿 K 连续，行首可按 uint4 读取。
             if (dtype == Dtype::kBFloat16 && m > 1 && m <= 64 * 65535 && k >= 64 && k % 32 == 0 && n % kTile == 0 &&
+                (m <= 32 || static_cast<std::size_t>(m) * (k / 8) <= std::numeric_limits<int>::max()) &&
                 lhs_stride.col == 1 && rhs_stride.row == 1 && lhs_stride.row == static_cast<std::size_t>(k) &&
                 rhs_stride.col == static_cast<std::size_t>(k) &&
                 reinterpret_cast<std::uintptr_t>(a) % alignof(uint4) == 0 &&

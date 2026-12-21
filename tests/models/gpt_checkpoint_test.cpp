@@ -658,7 +658,7 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
 
     const auto check_last_row = [&](const ModelInputItem& input, const ModelOutputItem& output) {
         const Tensor single = reference.forward(ModelInput({input}), false);
-        const Tensor expected = single[single.size(0) - 1].to(Device::kCPU);
+        const Tensor expected = single[single.size(0) - 1].to(Dtype::kFloat32).to(Device::kCPU);
         Check(output.logits.device() == kLoadDevice && output.logits.dtype() == Dtype::kFloat32 &&
                   output.logits.shape() == expected.shape(),
               "Worker must return one vocabulary row on its device");
@@ -677,27 +677,37 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
     check_last_row(a, batch.batches[0]);
     check_last_row(b, batch.batches[1]);
 
+    const auto version = batch.batches[0].logits.version();
     const auto no_sample = worker.execute(ModelInput({a}));
     Check(no_sample.batches.size() == 1 && no_sample.batches[0].req_id == 42 && !no_sample.batches[0].sample_token,
           "a batch without sampling must still return its request");
     Check(no_sample.batches[0].logits.data_ptr() == batch.batches[0].logits.data_ptr(),
           "successive Worker calls must reuse logits slot zero");
+    Check(batch.batches[0].logits.version() == version + 1,
+          "writing the next batch must invalidate previous logits views exactly once");
     check_last_row(a, no_sample.batches[0]);
 }
 
-void CheckLastLogitsBudget(const fs::path& path) {
+void CheckLastLogitsBudget(const fs::path& path, Dtype dtype) {
     // 32 个 token 可由 16 条请求共享。用大词表使投影占用明显超过其余临时空间。
-    const GPTConfig config{8192, 32, 8, 2, 1};
+    GPTConfig config{8192, 32, 8, 2, 1};
+    config.dtype = dtype;
     GPT(config, Device::kCPU).save(path);
     InferenceConfig inference;
     inference.device = kLoadDevice;
     inference.scheduler_config = {16, 32, 0};
     inference.cache_config.block_size = 4;
-    Worker worker(inference, *LoadModelConfig(path / "config.json"));
+    const auto loaded = LoadModelConfig(path / "config.json");
+    Worker worker(inference, *loaded);
     const auto peak = worker.profile_run();
-    const auto row_bytes = config.vocab_size * sizeof(float);
+    // FP32 缓冲区在试跑前已分配，转换 BF16 时不应再分配一份 FP32 logits。
+    const auto row_bytes = config.vocab_size * dtype_size(dtype);
     Check(peak >= 16 * row_bytes && peak < 32 * row_bytes,
-          "Worker must budget for the maximum batch without projecting every input token");
+          "Worker must project one row per request without a temporary FP32 batch");
+    if (dtype == Dtype::kBFloat16) {
+        NoGradGuard no_grad;
+        CheckWorkerExecute(worker, *LoadCausalLM(*loaded, kLoadDevice), inference);
+    }
 }
 
 void TestModelRoundTrip(const fs::path& path) {
@@ -818,7 +828,8 @@ int main() {
         CheckLlama(directory / "llama-tied", true);
         CheckLlama(directory / "llama-untied", false);
         CheckLlama(directory / "llama-bf16", true, Dtype::kBFloat16);
-        CheckLastLogitsBudget(directory / "last-logits");
+        CheckLastLogitsBudget(directory / "last-logits", Dtype::kFloat32);
+        CheckLastLogitsBudget(directory / "last-logits-bf16", Dtype::kBFloat16);
         TestModelRoundTrip(directory / "exported");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
