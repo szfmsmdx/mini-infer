@@ -105,6 +105,53 @@ void CheckStructure(Dtype dtype) {
             }
         }
     }
+    {
+        // SmolLM2 的 576 维：首行仅末 64 项非零。两行均方值分别为 1、13，加 eps 后开方为 2、4。
+        constexpr int features = 576;
+        std::vector<T> packed;
+        for (int j = 0; j < features; ++j) {
+            packed.emplace_back(j % 2 ? 2 : -1);
+            packed.emplace_back(j < 512 ? 0 : 3);
+            packed.emplace_back(j < features / 2 ? 1 : -5);
+        }
+        // 把权重和两行输入交错存放，分别检查步长为 3 的视图和连续布局。
+        const Tensor view = Tensor(packed.data(), {features, 3}, dtype, kDevice).transpose(0, 1);
+        for (const auto& rows : {view, view.contiguous()}) {
+            const Tensor host = rms_norm(rows.narrow(0, 1, 2), rows[0], 3.0f).to(Device::kCPU);
+            const auto* data = static_cast<const T*>(host.data_ptr());
+            for (int j = 0; j < features; ++j) {
+                const float scale = static_cast<float>(packed[3 * j]);
+                Require(static_cast<float>(data[j]) == static_cast<float>(packed[3 * j + 1]) * scale / 2 &&
+                            static_cast<float>(data[features + j]) == static_cast<float>(packed[3 * j + 2]) * scale / 4,
+                        "RMSNorm wide row reduction or feature stride");
+            }
+        }
+    }
+    {
+        // 连续视图也可能从第 2 个元素开始，不能据此假定四元素对齐。
+        Tensor storage({13}, dtype, kDevice);
+        storage.fill_(1);
+        storage.narrow(0, 0, 1).fill_(-1);
+        const auto aligned = storage.narrow(0, 0, 12);
+        const auto shifted = storage.narrow(0, 1, 12);
+        for (const auto& y : {rms_norm(shifted, aligned, 3), rms_norm(aligned, shifted, 3)}) {
+            const auto host = y.to(Device::kCPU);
+            const auto* data = static_cast<const T*>(host.data_ptr());
+            for (int i = 0; i < 12; ++i)
+                Require(static_cast<float>(data[i]) == (i == 0 ? -0.5f : 0.5f), "RMSNorm unaligned contiguous view");
+        }
+    }
+    {
+        // 每个 warp 覆盖 128 项。检查部分填满的最后一个 warp、整块和超过块容量的回退。
+        for (int features : {132, 260, 900, 1024, 1028}) {
+            Tensor row({features}, dtype, kDevice);
+            row.fill_(1);
+            const auto host = rms_norm(row, row, 3.0f).to(Device::kCPU);
+            const auto* data = static_cast<const T*>(host.data_ptr());
+            for (int i = 0; i < features; ++i)
+                Require(static_cast<float>(data[i]) == 0.5f, "RMSNorm partial warp reduction");
+        }
+    }
     for (bool change_weight : {false, true}) {
         Tensor output = module(x);
         if (change_weight) w.fill_(1);
@@ -125,6 +172,37 @@ void CheckStructure(Dtype dtype) {
     rejects([&] { RMSNorm invalid(wrong_length, 1e-5f); invalid(x); });
     Tensor scalar(xv, {}, dtype, kDevice);
     rejects([&] { module(scalar); });
+}
+
+void CheckBFloat16Rounding() {
+    // 首组检查中点舍入，第二组含 NaN，末尾还剩一个标量。
+    Tensor x({17}, Dtype::kBFloat16, Device::kCPU);
+    x.fill_(1);
+    std::vector<BFloat16> scales(17, BFloat16(-3));
+    scales[0] = BFloat16::from_bits(1);
+    scales[1] = BFloat16::from_bits(3);
+    scales[9] = BFloat16::from_bits(0x7fc1);
+    const Tensor weight(scales.data(), {17}, Dtype::kBFloat16, Device::kCPU);
+    const auto result = rms_norm(x, weight, 3.0f);
+    const auto* data = static_cast<const BFloat16*>(result.data_ptr());
+    for (int i = 0; i < 17; ++i)
+        Require(data[i].bits == EncodeBFloat16(0.5f * static_cast<float>(scales[i])), "RMSNorm BF16 rounding");
+}
+
+void CheckSquareSumRange() {
+    // 逐项加到首项平方时，小项被舍去；先把小项合并再加则会溢出。
+    float values[16][2] = {};
+    for (auto& pair : values) pair[0] = 0x1p51f;
+    values[0][0] = 0x1.fffffep63f;
+    const Tensor view = Tensor(values, {16, 2}, Dtype::kFloat32, kDevice).transpose(0, 1)[0];
+    Tensor weight({16}, Dtype::kFloat32, kDevice);
+    weight.fill_(1);
+    // 同一行分别走连续向量化路径和步长为 2 的通用路径。
+    for (const auto& x : {view.contiguous(), view}) {
+        const auto host = rms_norm(x, weight, 0.0f).to(Device::kCPU);
+        const auto* data = static_cast<const float*>(host.data_ptr());
+        Require(std::abs(data[0] - 4.0f) < 1e-5f, "RMSNorm vector sum overflowed");
+    }
 }
 
 void CheckHalfScaleRange() {
@@ -260,6 +338,8 @@ int main(int argc, char** argv) {
             CheckStructure<float>(Dtype::kFloat32);
             CheckStructure<Float16>(Dtype::kFloat16);
             CheckStructure<BFloat16>(Dtype::kBFloat16);
+            if constexpr (kDevice == Device::kCPU) CheckBFloat16Rounding();
+            CheckSquareSumRange();
             CheckHalfScaleRange();
         } else if (argc == 2) {
             std::ofstream out(argv[1]);
