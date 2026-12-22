@@ -97,7 +97,7 @@ bool LaunchFlashPrefill64(const T* q, const T* k, const T* v, const BlockQuery* 
                          int heads, int kv_channels, T* output) {
     const int count = input.cu_seqlens_q().back();
     if (count < 16 || heads > 65535 || reinterpret_cast<std::uintptr_t>(q) % 32 != 0 ||
-        reinterpret_cast<std::uintptr_t>(k) % 32 != 0 || reinterpret_cast<std::uintptr_t>(v) % 8 != 0) {
+        reinterpret_cast<std::uintptr_t>(k) % 32 != 0 || reinterpret_cast<std::uintptr_t>(v) % 16 != 0) {
         return false;
     }
 
@@ -115,14 +115,16 @@ bool LaunchFlashPrefill64(const T* q, const T* k, const T* v, const BlockQuery* 
         FlashPrefill64<16, 4, true><<<dim3((count - 1) / 16 + 1, heads), dim3(32, 4)>>>(
             q, k, v, rows, channels, kv_channels, count, output);
     } else {
-        // 小网格用更多 warp 并行处理 K；并发充分时缩小 KV 块，减少共享内存占用。
-        // V 按整块读取，因此 Keys 必须整除每条请求参与 Flash 的长度。
+        // 并行度低时增大 KV 块，但短序列用 32 列就够了。并行度高时用 2 个 warp 复用 V。
+        // K/V 按整块预取，因此 Keys 必须整除每条请求的长度。
         const dim3 grid(heads, batches.size(), length / 16);
         const auto groups = heads * batches.size();
-        if (length % 64 == 0 && groups <= 32 && groups * grid.z <= 512) {
-            FlashPrefill64<64, 8, false><<<grid, dim3(32, 8)>>>(q, k, v, rows, channels, kv_channels, length, output);
-        } else if (length >= 128 && length % 32 == 0) {
+        if (length >= 256 && length % 64 == 0 && groups <= 16 && groups * grid.z <= 512) {
+            FlashPrefill64<64, 4, false><<<grid, dim3(32, 4)>>>(q, k, v, rows, channels, kv_channels, length, output);
+        } else if (length % 32 == 0 && groups <= 32) {
             FlashPrefill64<32, 4, false><<<grid, dim3(32, 4)>>>(q, k, v, rows, channels, kv_channels, length, output);
+        } else if (length >= 96 && groups * grid.z >= 512) {
+            FlashPrefill64<16, 2, false><<<grid, dim3(32, 2)>>>(q, k, v, rows, channels, kv_channels, length, output);
         } else {
             FlashPrefill64<16, 4, false><<<grid, dim3(32, 4)>>>(q, k, v, rows, channels, kv_channels, length, output);
         }

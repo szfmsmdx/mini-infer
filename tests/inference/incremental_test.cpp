@@ -551,10 +551,12 @@ int main(int argc, char* argv[]) {
         CheckBatchDecode(device);
         CheckPagedBatchForward(device);
         for (const auto dtype : {Dtype::kFloat16, Dtype::kBFloat16}) {
-            // 前两组同为 128 行，单条长度不同。再测 32 列 KV 块、变长拼批和 3 行尾部。
+            // 前两组同为 128 行，单条长度不同。再测双缓冲轮换、每组两行和变长尾块。
             CheckPagedGQA(device, dtype, {32, 32, 32, 32});
             CheckPagedGQA(device, dtype, {64, 64});
             CheckPagedGQA(device, dtype, {160});
+            CheckPagedGQA(device, dtype, {320});
+            CheckPagedGQA(device, dtype, {256, 256, 256, 256});
             CheckPagedGQA(device, dtype, {1, 15, 19, 48});
         }
         CheckPagedBackward(device);
