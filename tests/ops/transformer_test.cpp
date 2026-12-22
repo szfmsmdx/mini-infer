@@ -138,6 +138,28 @@ void CheckRoPE() {
                "rope inverse rotation in backward");
 }
 
+void CheckRoPECache() {
+    const std::int32_t positions[] = {2047, 2048, -1};
+    const Tensor position_ids(positions, {3}, Dtype::kInt32, kDevice);
+    const float values[] = {1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0};
+    Tensor x(values, {3, 4}, kFloat, kDevice);
+    x.requires_grad_(true);
+    const auto expected = [&](float frequency, float sign) {
+        std::vector<float> result;
+        for (const float pos : positions) {
+            result.insert(result.end(), {std::cos(pos), sign * std::sin(pos),
+                                         std::cos(pos * frequency), sign * std::sin(pos * frequency)});
+        }
+        return result;
+    };
+    // 头宽为 4，第二对通道的频率为 1 / sqrt(base)。前后向之间切换底数。
+    const auto output = packed_rope(x, 1, position_ids, 16.0f);
+    ExpectNear(output, expected(0.25f, 1.0f), "RoPE cache boundary and fallback");
+    ExpectNear(packed_rope(x, 1, position_ids, 256.0f), expected(0.0625f, 1.0f), "RoPE cache base change");
+    RunBackward(output, x.detach());
+    ExpectNear(x.grad(), expected(0.25f, -1.0f), "RoPE backward after cache replacement");
+}
+
 void CheckEmbeddingLayer() {
     Embedding layer(3, 2, kDevice);
     auto parameters = layer.parameters();
@@ -284,6 +306,7 @@ int main() {
         CheckDecoderDimensions();
         CheckPagedDecoderForward();
         CheckRoPE();
+        CheckRoPECache();
         CheckCrossEntropy();
         CheckCrossEntropyStrided();
     } catch (const std::exception& error) {
