@@ -395,6 +395,8 @@ int main() {
         if (kDevice == Device::kCPU) {
             // 跨过原来的 8 行边界，同时覆盖不对齐的起点、K 尾项和 N 尾块。
             for (int rows : {8, 9}) CheckBF16Projection(rows, 579, 19, 1);
+            // 7 个列块共用 128 行输入缓冲，最后一批只剩一行，末块只剩一列。
+            CheckBF16Projection(129, 131, 193, 1);
             CheckTinyBF16CPU();
         }
         CheckInteger<std::int8_t>(Dtype::kInt8);
