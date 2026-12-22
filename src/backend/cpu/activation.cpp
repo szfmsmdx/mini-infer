@@ -1,12 +1,19 @@
+#include <algorithm>
+#include <cerrno>
+#include <cfenv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <type_traits>
+#if defined(_OPENMP) && __has_include(<omp.h>)
+#include <omp.h>
+#endif
 
 #include "ops/activation/kernels.h"
 #include "mini_infer/core/tensor/tensor.h"
+#include "backend/common/silu_cache.h"
 #include "backend/cpu/cpu_iteration.h"
 #include "backend/cpu/half_math.h"
 #include "mini_infer/ops/elementwise.h"
@@ -32,6 +39,21 @@ void SigmoidTypedCPU(const Tensor& x, Tensor& out) {
         });
 }
 
+template <typename Output, typename Input>
+Output SiluValue(Input value) {
+    const float v = cpu::Load(value);
+    if (v < -80.0f) {
+        // 负尾部用 double，避免 exp(x) 在乘 x 前下溢。
+        const double t = std::exp(static_cast<double>(v));
+        return cpu::Store<Output>(static_cast<float>(v * t / (1.0 + t)));
+    }
+    const float t = std::exp(-std::abs(v));
+    if constexpr (std::is_same_v<Output, Float16>)
+        return cpu::ScaleHalf((v >= 0.0f ? 1.0f : t) / (1.0f + t), value);
+    else
+        return cpu::Store<Output>(v >= 0.0f ? v / (1.0f + t) : (v * t) / (1.0f + t));
+}
+
 template <typename Input, typename Output>
 void SiluTypedCPU(const Tensor& x, Tensor& out) {
     const auto* src = static_cast<const std::byte*>(x.data_ptr());
@@ -42,22 +64,45 @@ void SiluTypedCPU(const Tensor& x, Tensor& out) {
         [&](std::size_t offset) {
             Input value(0);
             std::memcpy(&value, src + offset * sizeof(Input), sizeof(Input));
-            const float v = cpu::Load(value);
-            Output result(0);
-            if (v < -80.0f) {
-                // 负尾部用 double，避免 exp(x) 在乘 x 前下溢。
-                const double t = std::exp(static_cast<double>(v));
-                result = cpu::Store<Output>(static_cast<float>(v * t / (1.0 + t)));
-            } else {
-                const float t = std::exp(-std::abs(v));
-                if constexpr (std::is_same_v<Output, Float16>)
-                    result = cpu::ScaleHalf((v >= 0.0f ? 1.0f : t) / (1.0f + t), value);
-                else
-                    result = cpu::Store<Output>(v >= 0.0f ? v / (1.0f + t) : (v * t) / (1.0f + t));
-            }
+            const Output result = SiluValue<Output>(value);
             std::memcpy(dst, &result, sizeof(Output));
             dst += sizeof(Output);
         });
+}
+
+SiluCache BuildSiluTable() {
+    // 穷举时会遇到 NaN 和极值，避免建表改变调用线程的浮点环境和 errno。
+    const int saved_errno = errno;
+    std::fenv_t env{};
+    std::fegetenv(&env);
+    std::fesetenv(FE_DFL_ENV);
+
+    SiluCache cache;
+    for (std::size_t i = 0; i < cache.table.size(); ++i) {
+        const auto value = BFloat16::from_bits(static_cast<std::uint16_t>(i));
+        cache.table[i] = SiluValue<BFloat16>(value).bits;
+    }
+
+    std::fesetenv(&env);
+    errno = saved_errno;
+    return cache;
+}
+
+void SiluBF16CPU(const Tensor& x, Tensor& out) {
+    // 小张量不触发建表，非连续视图和非默认舍入模式沿用逐元素计算。
+    if (x.numel() < 1024 || !x.is_contiguous() || std::fegetround() != FE_TONEAREST) {
+        return SiluTypedCPU<BFloat16, BFloat16>(x, out);
+    }
+
+    static const SiluCache cache = BuildSiluTable();
+    const auto* input = static_cast<const BFloat16*>(x.data_ptr());
+    auto* output = static_cast<BFloat16*>(out.data_ptr());
+    const auto count = static_cast<std::ptrdiff_t>(x.numel());
+#if defined(_OPENMP) && __has_include(<omp.h>)
+    const int threads = std::min(8, omp_get_max_threads());
+#pragma omp parallel for schedule(static) if (count >= 8192 && threads > 1) num_threads(threads)
+#endif
+    for (std::ptrdiff_t i = 0; i < count; ++i) output[i] = cache.lookup(input[i]);
 }
 
 template <typename T>
@@ -137,7 +182,7 @@ void SiluCPU(const Tensor& x, Tensor& out) {
     switch (x.dtype()) {
         case Dtype::kFloat32: SiluTypedCPU<float, float>(x, out); break;
         case Dtype::kFloat16: SiluTypedCPU<Float16, Float16>(x, out); break;
-        case Dtype::kBFloat16: SiluTypedCPU<BFloat16, BFloat16>(x, out); break;
+        case Dtype::kBFloat16: SiluBF16CPU(x, out); break;
         case Dtype::kInt8: SiluTypedCPU<std::int8_t, float>(x, out); break;
         case Dtype::kUInt8: SiluTypedCPU<std::uint8_t, float>(x, out); break;
         case Dtype::kInt16: SiluTypedCPU<std::int16_t, float>(x, out); break;

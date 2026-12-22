@@ -1,7 +1,9 @@
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 #ifdef ACTIVATION_TEST_CUDA
@@ -103,6 +105,25 @@ void CheckSiluForward(Device device, Dtype dtype, double rtol) {
         if (v == 0 && std::signbit(got) != std::signbit(v))
             throw std::runtime_error("silu zero sign mismatch");
     }
+}
+
+void CheckSiluLayouts(Device device, Dtype dtype) {
+    // 转置视图走标量路径。覆盖所有 16 位编码，额外一行用于检查非对齐起点和奇数长度。
+    constexpr int rows = 257, cols = 256, count = rows * cols;
+    std::vector<std::uint16_t> bits(count);
+    std::iota(bits.begin(), bits.end(), std::uint16_t{0});
+    const auto view = Tensor(bits.data(), {rows, cols}, dtype, device).transpose(0, 1);
+    const auto expected = silu(view).to(Device::kCPU).reshape({count});
+    const auto flat = view.contiguous().reshape({count});
+    const auto check = [&](int offset, int length) {
+        const auto actual = silu(flat.narrow(0, offset, length)).to(Device::kCPU);
+        const auto ref = expected.narrow(0, offset, length);
+        if (std::memcmp(actual.data_ptr(), ref.data_ptr(), ref.nbytes()) != 0)
+            throw std::runtime_error("silu output bits changed with input layout");
+    };
+    check(0, count);
+    check(1, count - 2);
+    check(0, count - 1);
 }
 
 void CheckSiluBackwardLargeGradient(Device device) {
@@ -342,6 +363,8 @@ int main() {
     CheckSiluForward<float>(device, Dtype::kFloat32, 1.3e-6);
     CheckSiluForward<Float16>(device, Dtype::kFloat16, 1e-3);
     CheckSiluForward<BFloat16>(device, Dtype::kBFloat16, 1.6e-2);
+    CheckSiluLayouts(device, Dtype::kBFloat16);
+    CheckSiluLayouts(device, Dtype::kFloat16);
     CheckSiluBackwardLargeGradient(device);
     CheckHalfActivationEdges<Float16>(device, Dtype::kFloat16, 65504.0f, 1e-3f);
     CheckHalfActivationEdges<BFloat16>(device, Dtype::kBFloat16, 0x1.fep127f, 1.6e-2f);

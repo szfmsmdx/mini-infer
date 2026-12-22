@@ -12,6 +12,7 @@
 #include "mini_infer/core/tensor/tensor.h"
 #include "backend/cuda/cuda_index.cuh"
 #include "backend/cuda/cuda_unary.cuh"
+#include "core/runtime/cuda_check.h"
 #include "mini_infer/ops/elementwise.h"
 
 namespace mtensor {
@@ -42,8 +43,28 @@ void LaunchSigmoid(const Tensor& x, Tensor& out) {
     LaunchUnary<In, Out, SigmoidKernel<In, Out>>(x, out);
 }
 
-// 半精度 SiLU 直接计算 x / (1 + exp(-x))，避免先把 sigmoid(x) 舍入再乘 x。
-// x 过小时 exp(-x) 可能溢出，改用 exp(x) 计算负半轴的等价式。
+// 低于该阈值时 exp(-x) 可能溢出，改用 exp(x) 计算负半轴的等价式。
+template <typename T>
+constexpr float kSiluLower = std::is_same_v<T, __half> ? -11.0f : -80.0f;
+
+template <typename Out, typename In>
+__device__ Out SiluValue(In value) {
+    if constexpr (!std::is_same_v<Out, float>) {
+        // 直接做除法，避免先把 sigmoid(x) 舍入再乘 x。
+        if (__hge(value, In(kSiluLower<In>))) {
+            return __hdiv(value, __hadd(In(1), hexp(__hneg(value))));
+        }
+    }
+    const float v = static_cast<float>(value);
+    if (v < -80.0f) {
+        // 负尾部用 double，避免 exp(x) 在乘 x 前下溢。
+        const double t = ::exp(static_cast<double>(v));
+        return static_cast<Out>(static_cast<float>(v * t / (1.0 + t)));
+    }
+    const float t = expf(-fabsf(v));
+    return static_cast<Out>(v >= 0.0f ? v / (1.0f + t) : (v * t) / (1.0f + t));
+}
+
 template <typename In, typename Out>
 __global__ void SiluKernel(const In* x, Out* out, std::size_t count,
 #if __CUDA_ARCH__ >= 700
@@ -52,30 +73,43 @@ __global__ void SiluKernel(const In* x, Out* out, std::size_t count,
                            const CUDALayout x_layout) {
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
-    const auto xi = GetNumelIndex(i, x_layout);
-    if constexpr (!std::is_same_v<Out, float>) {
-        constexpr float lower = std::is_same_v<In, __half> ? -11.0f : -80.0f;
-        const In v = x[xi];
-        if (__hge(v, In(lower))) {
-            out[i] = __hdiv(v, __hadd(In(1), hexp(__hneg(v))));
-            return;
-        }
-    }
-    const float v = static_cast<float>(x[xi]);
-    float y;
-    if (v < -80.0f) {
-        // 负尾部用 double，避免 exp(x) 在乘 x 前下溢。
-        const double t = ::exp(static_cast<double>(v));
-        y = static_cast<float>(v * t / (1.0 + t));
+    out[i] = SiluValue<Out>(x[GetNumelIndex(i, x_layout)]);
+}
+
+// 连续的 FP16/BF16 每线程处理两个元素。任一元素落入负尾部时，分别按原精度计算。
+template <typename T, typename Pair>
+__global__ void SiluPackedKernel(const Pair* x, Pair* out, std::size_t pairs) {
+    const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    const Pair v = x[i];
+    const T lower(kSiluLower<T>);
+    if (__hbge2(v, Pair(lower, lower))) {
+        const Pair one(T(1), T(1));
+        out[i] = __h2div(v, __hadd2(one, h2exp(__hneg2(v))));
     } else {
-        const float t = expf(-fabsf(v));
-        y = v >= 0.0f ? v / (1.0f + t) : (v * t) / (1.0f + t);
+        out[i] = Pair(SiluValue<T>(v.x), SiluValue<T>(v.y));
     }
-    out[i] = static_cast<Out>(y);
 }
 
 template <typename In, typename Out>
 void LaunchSilu(const Tensor& x, Tensor& out) {
+    if constexpr (!std::is_same_v<Out, float>) {
+        using Pair = std::conditional_t<std::is_same_v<In, __half>, __half2, __nv_bfloat162>;
+        const auto count = x.numel();
+        // 成对处理会减半线程数，小张量保留原有并行度。
+        if (count >= 65536 && count % 2 == 0 && x.is_contiguous() &&
+            reinterpret_cast<std::uintptr_t>(x.data_ptr()) % alignof(Pair) == 0 &&
+            reinterpret_cast<std::uintptr_t>(out.data_ptr()) % alignof(Pair) == 0) {
+            constexpr unsigned threads = 256;
+            const auto pairs = count / 2;
+            const auto blocks = static_cast<unsigned>((pairs - 1) / threads + 1);
+            const auto* input = static_cast<const Pair*>(x.data_ptr());
+            auto* output = static_cast<Pair*>(out.data_ptr());
+            SiluPackedKernel<In><<<blocks, threads>>>(input, output, pairs);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     LaunchUnary<In, Out, SiluKernel<In, Out>>(x, out);
 }
 
