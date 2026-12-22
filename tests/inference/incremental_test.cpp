@@ -418,6 +418,64 @@ void CheckPagedGQA(Device device, Dtype dtype, const std::vector<int>& lengths) 
     }
 }
 
+void CheckPagedPV(Device device, Dtype dtype) {
+    NogradNode no_grad;
+    constexpr int rows = 256, heads = 32, width = 64, kv_heads = 4;
+    constexpr int channels = heads * width, kv = kv_heads * width;
+    BlockManager blocks(MakeBlockManagerConfig({16, 64, kv, kv_heads, 1}, rows / kBlockSize, device));
+    const auto pages = blocks.allocate_block(rows / kBlockSize).value();
+    const ModelInput input({{Tensor({rows}, Dtype::kInt32, device), 0, blocks.block_addresses(pages, 0), false}});
+    std::vector<float> q(rows * channels), k(rows * kv), v(rows * kv);
+    constexpr int group = channels / kv_heads;
+    for (int i = 0; i < rows; ++i) {
+        q[i * channels] = 1.0f;
+        q[i * channels + group] = 8192.0f;
+        q[i * channels + group + 1] = 1.0f;
+        q[i * channels + 2 * group] = 1.0f;
+    }
+
+    // 两个权重都舍入为 1 时，若丢弃残差，正负 V 将完全抵消。
+    k[0] = -1.0f / 1024;
+    v[0] = rows;
+    v[kv] = -rows;
+    // 点积为 2^25 和 2^25 + 4。换底前先求差，才能保留 0.5 的 logit 间距。
+    k[width] = k[kv + width] = 4096.0f;
+    k[kv + width + 1] = 4.0f;
+    v[width] = 1.0f;
+    if (dtype == Dtype::kFloat16) {
+        // 单个概率低于 FP16 范围，乘 V 后的总贡献不能丢。
+        for (int i = 1; i < rows; ++i) {
+            k[i * kv + 2 * width] = -217.0f;
+            v[i * kv + 2 * width] = 65504.0f;
+        }
+    } else {
+        // 若先以权重高位 1 计算，两项相加将溢出，之后再补残差已经来不及。
+        k[2 * width] = -1.0f / 128;
+        v[2 * width] = std::ldexp(255.0f, 120);
+        v[kv + 2 * width] = std::ldexp(1.0f, 120);
+    }
+    v[(rows - 1) * kv + 3 * width] = std::numeric_limits<float>::quiet_NaN();
+
+    const auto matrix = [&](const std::vector<float>& data, int cols) {
+        return Tensor(data.data(), {rows, cols}, Dtype::kFloat32, device).to(dtype);
+    };
+    const auto output = paged_causal_attention(matrix(q, channels), matrix(k, kv), matrix(v, kv), heads, input, 0)
+                            .to(Dtype::kFloat32).to(Device::kCPU);
+    const auto* y = static_cast<const float*>(output.data_ptr());
+    const auto* last = y + (rows - 1) * channels;
+    Check(std::abs(last[0] + 1.0f / 8192) < 1e-6f, "PV lost probability residual");
+    Check(std::abs(y[channels + group] - 1.0 / (1.0 + std::exp(0.5))) < 0.002, "softmax lost logit difference");
+    if (dtype == Dtype::kFloat16) {
+        const double p = std::exp(-217.0 / 8) * (rows - 1);
+        Check(std::abs(last[2 * group] - p * 65504 / (1 + p)) < 1e-7, "FP16 probability underflow");
+    } else {
+        const double p = std::exp(-1.0 / 1024);
+        const double expected = std::ldexp(255 * p + 1, 120) / (rows - 1 + p);
+        Check(std::abs(last[2 * group] / expected - 1) < 0.004, "BF16 PV overflow");
+    }
+    Check(y[(rows - 2) * channels + 3 * group] == 0 && std::isnan(last[3 * group]), "PV leaked future NaN");
+}
+
 void CheckPagedBackward(Device device) {
     const GPTConfig config{16, 8, 4, 2, 1};
     BlockManager blocks(MakeBlockManagerConfig(config, 3, device));
@@ -551,13 +609,17 @@ int main(int argc, char* argv[]) {
         CheckBatchDecode(device);
         CheckPagedBatchForward(device);
         for (const auto dtype : {Dtype::kFloat16, Dtype::kBFloat16}) {
-            // 前两组同为 128 行，单条长度不同。再测双缓冲轮换、每组两行和变长尾块。
+            // 前两组同为 128 行，单条长度不同。再测双缓冲轮换和每组两行。
             CheckPagedGQA(device, dtype, {32, 32, 32, 32});
             CheckPagedGQA(device, dtype, {64, 64});
             CheckPagedGQA(device, dtype, {160});
             CheckPagedGQA(device, dtype, {320});
             CheckPagedGQA(device, dtype, {256, 256, 256, 256});
+            // 每个 warp 独算 16 行，分别由 2、4 个 warp 共享 K/V。最后一组走变长尾块。
+            CheckPagedGQA(device, dtype, {384, 384, 384, 384});
+            CheckPagedGQA(device, dtype, std::vector<int>(16, 192));
             CheckPagedGQA(device, dtype, {1, 15, 19, 48});
+            CheckPagedPV(device, dtype);
         }
         CheckPagedBackward(device);
         CheckPagedGPTBackward(device);

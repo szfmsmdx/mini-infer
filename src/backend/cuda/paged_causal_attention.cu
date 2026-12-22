@@ -115,15 +115,22 @@ bool LaunchFlashPrefill64(const T* q, const T* k, const T* v, const BlockQuery* 
         FlashPrefill64<16, 4, true><<<dim3((count - 1) / 16 + 1, heads), dim3(32, 4)>>>(
             q, k, v, rows, channels, kv_channels, count, output);
     } else {
-        // 并行度低时增大 KV 块，但短序列用 32 列就够了。并行度高时用 2 个 warp 复用 V。
-        // K/V 按整块预取，因此 Keys 必须整除每条请求的长度。
-        const dim3 grid(heads, batches.size(), length / 16);
+        // 以 16 行 Q 的块数估算并行度。块数充足时，合并相邻 Q 块来复用同一份 K/V。
+        // Q 和 K/V 都按整块读取，块大小必须整除每条请求的长度。
+        dim3 grid(heads, batches.size(), length / 16);
         const auto groups = heads * batches.size();
-        if (length >= 256 && length % 64 == 0 && groups <= 16 && groups * grid.z <= 512) {
+        const auto blocks = groups * grid.z;
+        if (length >= 128 && length % 64 == 0 && blocks >= 1536) {
+            grid.z /= 4;
+            FlashPrefillWarp64<4><<<grid, dim3(32, 4)>>>(q, k, v, channels, kv_channels, length, output);
+        } else if (length >= 128 && length % 32 == 0 && blocks >= 512) {
+            grid.z /= 2;
+            FlashPrefillWarp64<2><<<grid, dim3(32, 2)>>>(q, k, v, channels, kv_channels, length, output);
+        } else if (length >= 256 && length % 64 == 0 && groups <= 16 && blocks <= 512) {
             FlashPrefill64<64, 4, false><<<grid, dim3(32, 4)>>>(q, k, v, rows, channels, kv_channels, length, output);
         } else if (length % 32 == 0 && groups <= 32) {
             FlashPrefill64<32, 4, false><<<grid, dim3(32, 4)>>>(q, k, v, rows, channels, kv_channels, length, output);
-        } else if (length >= 96 && groups * grid.z >= 512) {
+        } else if (length >= 96 && blocks >= 512) {
             FlashPrefill64<16, 2, false><<<grid, dim3(32, 2)>>>(q, k, v, rows, channels, kv_channels, length, output);
         } else {
             FlashPrefill64<16, 4, false><<<grid, dim3(32, 4)>>>(q, k, v, rows, channels, kv_channels, length, output);
