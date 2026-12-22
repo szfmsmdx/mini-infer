@@ -13,8 +13,8 @@ namespace mtensor {
 void GreedySampleCUDA(DeviceContext& context, const Tensor& logits, const Tensor& rows, Tensor& token_ids);
 void EmbeddingCUDA(const Tensor& weight, const Tensor& indices, Tensor& output);
 void EmbeddingGradCUDA(const Tensor& grad, const Tensor& indices, Tensor& weight_grad);
-void RoPECUDA(const Tensor& x, int head_width, float base, bool inverse,
-              int pos_offset, bool interleaved, Tensor& output);
+void RoPECUDA(DeviceContext&, const Tensor& q, const Tensor* k, const Tensor& position_ids,
+              const RoPEParams& params, Tensor& q_out, Tensor* k_out);
 void CrossEntropyCUDA(const Tensor& logits, const Tensor& targets, Tensor& row_losses);
 void CrossEntropyBackwardCUDA(const Tensor& logits, const Tensor& targets,
                               const Tensor& grad, Tensor& logits_grad);
@@ -26,8 +26,7 @@ void CausalAttentionGradCUDA(const Tensor& q, const Tensor& k, const Tensor& v, 
                              const Tensor& prob, const Tensor& output_grad,
                              Tensor& dq, Tensor& dk, Tensor& dv);
 void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-                              const ModelInput& input, std::size_t block_size, std::size_t layer_offset,
-                              Tensor& output);
+                              const PagedAttentionParams& params, Tensor& output);
 }
 
 namespace mtensor {
@@ -106,6 +105,8 @@ void RegisterCUDAKernels(KernelTable& table) {
         +[](DeviceContext&, const Tensor& x, Tensor& out) { SigmoidCUDA(x, out); });
     table.silu.register_fn(Device::kCUDA,
         +[](DeviceContext&, const Tensor& x, Tensor& out) { SiluCUDA(x, out); });
+    table.swiglu.register_fn(Device::kCUDA, +[](DeviceContext&, const Tensor& gate, const Tensor& up, Tensor& out) { SwiGLUCUDA(gate, up, out); });
+    table.gate_up_swiglu.register_fn(Device::kCUDA, +[](DeviceContext&, const Tensor& x, const Tensor& gate_weight, const Tensor& up_weight, Tensor& out) { GateUpSwiGLUCUDA(x, gate_weight, up_weight, out); });
     table.sigmoid_backward.register_fn(Device::kCUDA,
         +[](DeviceContext&, const Tensor& x, const Tensor& grad, Tensor& dx) {
             SigmoidBackwardCUDA(x, grad, dx);
@@ -134,7 +135,7 @@ void RegisterCUDAKernels(KernelTable& table) {
         +[](DeviceContext&, const Tensor& grad, const Tensor& indices, Tensor& dw) {
             EmbeddingGradCUDA(grad, indices, dw);
         });
-    table.rope.register_fn(Device::kCUDA, +[](DeviceContext&, const Tensor& x, int head_width, float base, bool inverse, int pos_offset, bool interleaved, Tensor& out) { RoPECUDA(x, head_width, base, inverse, pos_offset, interleaved, out); });
+    table.rope.register_fn(Device::kCUDA, RoPECUDA);
     table.cross_entropy.register_fn(Device::kCUDA,
         +[](DeviceContext&, const Tensor& logits, const Tensor& targets, Tensor& rows) {
             CrossEntropyCUDA(logits, targets, rows);

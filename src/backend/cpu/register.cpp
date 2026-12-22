@@ -11,8 +11,8 @@ namespace mtensor {
 void GreedySampleCPU(DeviceContext&, const Tensor& logits, const Tensor& rows, Tensor& token_ids);
 void EmbeddingCPU(const Tensor& weight, const Tensor& indices, Tensor& output);
 void EmbeddingGradCPU(const Tensor& grad, const Tensor& indices, Tensor& weight_grad);
-void RoPECPU(const Tensor& x, int head_width, float base, bool inverse,
-             int pos_offset, bool interleaved, Tensor& output);
+void RoPECPU(DeviceContext&, const Tensor& q, const Tensor* k, const Tensor& position_ids,
+             const RoPEParams& params, Tensor& q_out, Tensor* k_out);
 void CrossEntropyCPU(const Tensor& logits, const Tensor& targets, Tensor& row_losses);
 void CrossEntropyBackwardCPU(const Tensor& logits, const Tensor& targets, const Tensor& grad, Tensor& dx);
 void CausalAttentionCPU(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
@@ -23,8 +23,7 @@ void CausalAttentionGradCPU(const Tensor& q, const Tensor& k, const Tensor& v, i
                             const Tensor& prob, const Tensor& output_grad,
                             Tensor& dq, Tensor& dk, Tensor& dv);
 void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-                             const ModelInput& input, std::size_t block_size, std::size_t layer_offset,
-                             Tensor& output);
+                             const PagedAttentionParams& params, Tensor& output);
 void RMSNormCPU(const Tensor& x, const Tensor& weight, float eps, Tensor& output);
 void RMSNormBackwardCPU(const Tensor& x, const Tensor& weight, const Tensor& grad,
                         float eps, Tensor& dx, Tensor& dw);
@@ -107,6 +106,7 @@ void RegisterCPUKernels(KernelTable& table) {
         +[](DeviceContext&, const Tensor& x, Tensor& out) { SigmoidCPU(x, out); });
     table.silu.register_fn(Device::kCPU,
         +[](DeviceContext&, const Tensor& x, Tensor& out) { SiluCPU(x, out); });
+    table.swiglu.register_fn(Device::kCPU, +[](DeviceContext&, const Tensor& gate, const Tensor& up, Tensor& out) { SwiGLUCPU(gate, up, out); });
     table.sigmoid_backward.register_fn(Device::kCPU,
         +[](DeviceContext&, const Tensor& x, const Tensor& grad, Tensor& dx) {
             SigmoidBackwardCPU(x, grad, dx);
@@ -135,7 +135,7 @@ void RegisterCPUKernels(KernelTable& table) {
         +[](DeviceContext&, const Tensor& grad, const Tensor& indices, Tensor& dw) {
             EmbeddingGradCPU(grad, indices, dw);
         });
-    table.rope.register_fn(Device::kCPU, +[](DeviceContext&, const Tensor& x, int head_width, float base, bool inverse, int pos_offset, bool interleaved, Tensor& out) { RoPECPU(x, head_width, base, inverse, pos_offset, interleaved, out); });
+    table.rope.register_fn(Device::kCPU, RoPECPU);
     table.cross_entropy.register_fn(Device::kCPU,
         +[](DeviceContext&, const Tensor& logits, const Tensor& targets, Tensor& rows) {
             CrossEntropyCPU(logits, targets, rows);

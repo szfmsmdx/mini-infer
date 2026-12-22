@@ -26,7 +26,7 @@ constexpr const char* names[] = {
     "forward", "layer", "attention", "mlp", "lm_head", "linear", "rms_norm_layer", "embedding_layer",
     "add", "sub", "mul", "div", "neg", "sqrt", "rsqrt", "exp", "log", "sigmoid", "silu", "softmax",
     "matmul", "rmsnorm", "embedding", "rope", "packed_rope", "causal_attention", "paged_causal_attention",
-    "greedy_sample", "sum", "mean", "min", "max", "cross_entropy", "cast"};
+    "greedy_sample", "sum", "mean", "min", "max", "cross_entropy", "cast", "swiglu", "gate_up_swiglu"};
 static_assert(std::size(names) == static_cast<unsigned>(Tag::Count) && std::size(names) < 64);
 
 // Initialize 解析筛选条件，RegisterLayers 得到模型深度后才把层号列表转为按层索引的位图。

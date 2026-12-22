@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -354,6 +355,205 @@ void CheckPagedBatchForward(Device device) {
     CheckNear(last[1], logits[4], "decode token after a longer prefill");
 }
 
+void CheckPackedRoPE(Device device, Dtype dtype, bool interleaved) {
+    constexpr int q_heads = 4, kv_heads = 2, width = 64;
+    constexpr int heads = q_heads + kv_heads, channels = heads * width;
+    constexpr float base = 100000.0f;
+    // 首次 prefill、decode 和续算 prefill 混排；RoPE 只需要位置，不需要 KV 页。
+    const std::vector<ModelInputItem> batch{
+        {Tensor({3}, Dtype::kInt32, device), 0, {}, false},
+        {Tensor({1}, Dtype::kInt32, device), 127, {}, true},
+        {Tensor({2}, Dtype::kInt32, device), 5, {}, false}};
+    const auto matrix = [device, dtype](int seed) {
+        std::vector<float> values(6 * channels);
+        for (int i = 0; i < 6 * channels; ++i) values[i] = ((i * seed + 3) % 17 - 8) * 0.125f;
+        return Tensor(values.data(), {6, channels}, Dtype::kFloat32, device).to(dtype);
+    };
+    Tensor x = matrix(7);
+    x.requires_grad_(true);
+    const auto output = packed_rope(x, heads, ModelInput(batch).position_ids(device), base, interleaved);
+    // 此时临时 ModelInput 已销毁，反向仍需使用前向的各段位置。
+    const auto upstream = matrix(9);
+    RunBackward(output, upstream);
+
+    const std::int32_t data[] = {0, -1, 1, -1, 2, -1, 127, -1, 5, -1, 6, -1};
+    Tensor storage(data, {6, 2}, Dtype::kInt32, device);
+    const auto ids = storage.transpose(0, 1)[0];
+    int start = 0;
+    for (const auto& item : batch) {
+        const int count = item.input_ids().size(0), position = static_cast<int>(item.kv_len());
+        auto segment = x.detach().narrow(0, start, count);
+        segment.requires_grad_(true);
+        const auto expected = interleaved ? rope(segment, heads, base, position)
+                                          : packed_rope(segment, heads, ids.narrow(0, start, count), base, false);
+        RunBackward(expected, upstream.narrow(0, start, count));
+        CheckNear(output.narrow(0, start, count).to(Dtype::kFloat32), expected.to(Dtype::kFloat32),
+                  "packed RoPE position differs from single sequence");
+        CheckNear(x.grad().narrow(0, start, count).to(Dtype::kFloat32), segment.grad().to(Dtype::kFloat32),
+                  "packed RoPE gradient after ModelInput destruction");
+        start += count;
+    }
+
+    // 将 [K | Q] 拆成两个非连续视图，融合旋转应与一次旋转全部头一致。
+    const auto query = [](const Tensor& t) { return t.narrow(1, kv_heads * width, q_heads * width); };
+    const auto key = [](const Tensor& t) { return t.narrow(1, 0, kv_heads * width); };
+    auto q = query(x.detach()), k = key(x.detach());
+    q.requires_grad_(true);
+    k.requires_grad_(true);
+    const auto [rotated_q, rotated_k] = packed_rope(q, k, q_heads, ids, base, interleaved);
+    CheckNear(rotated_q.to(Dtype::kFloat32), query(output).to(Dtype::kFloat32), "fused RoPE Q");
+    CheckNear(rotated_k.to(Dtype::kFloat32), key(output).to(Dtype::kFloat32), "fused RoPE K");
+    RunBackward(rotated_q, query(upstream));
+    Check(!k.has_grad(), "Q backward must not write the K gradient");
+    RunBackward(rotated_k, key(upstream));
+    CheckNear(q.grad().to(Dtype::kFloat32), query(x.grad()).to(Dtype::kFloat32), "fused RoPE Q gradient");
+    CheckNear(k.grad().to(Dtype::kFloat32), key(x.grad()).to(Dtype::kFloat32), "fused RoPE K gradient");
+
+    CheckThrows<std::invalid_argument>([&] { packed_rope(q, k.narrow(0, 0, 5), q_heads, ids); }, "RoPE K row count");
+    CheckThrows<std::invalid_argument>([&] { packed_rope(q, k.narrow(1, 0, width - 2), q_heads, ids); },
+                                       "RoPE K must contain whole heads");
+    const auto other = dtype == Dtype::kFloat32 ? Dtype::kBFloat16 : Dtype::kFloat32;
+    CheckThrows<std::invalid_argument>([&] { packed_rope(q, k.to(other), q_heads, ids); }, "RoPE K dtype");
+
+    // 独立的位置向量也可以是非连续视图；反向需检查原存储而不是连续副本的版本。
+    const auto rotated = packed_rope(x, heads, ids, base, interleaved);
+    CheckNear(rotated.to(Dtype::kFloat32), output.to(Dtype::kFloat32), "strided RoPE positions");
+    const auto key_only = packed_rope(q.detach(), k, q_heads, ids, base, interleaved);
+    Check(!key_only.first.grad_node() && key_only.second.grad_node(), "only K needs a RoPE gradient");
+    storage.zero_();
+    CheckThrows<std::logic_error>([&] { RunBackward(rotated, upstream); }, "modified RoPE positions");
+    CheckThrows<std::logic_error>([&] { RunBackward(key_only.second, key(upstream)); }, "modified fused RoPE positions");
+    CheckThrows<std::invalid_argument>([&] { packed_rope(x, heads, ids.narrow(0, 0, 5)); }, "missing RoPE position");
+    CheckThrows<std::invalid_argument>([&] { packed_rope(x, heads, ids.unsqueeze(0)); }, "RoPE positions must be a vector");
+    CheckThrows<std::invalid_argument>([&] { packed_rope(x, heads, ids.to(Dtype::kFloat32)); }, "RoPE positions must be Int32");
+    if (device == Device::kCUDA) {
+        CheckThrows<std::invalid_argument>([&] { packed_rope(x, heads, ids.to(Device::kCPU)); }, "RoPE position device");
+        CheckThrows<std::invalid_argument>([&] { packed_rope(q, k.to(Device::kCPU), q_heads, ids); }, "RoPE K device");
+    }
+}
+
+void CheckPagedGQA(Device device, Dtype dtype, const std::vector<int>& lengths) {
+    NogradNode no_grad;
+    constexpr int heads = 9, kv_heads = 3, width = 64;
+    constexpr int channels = heads * width, kv_width = kv_heads * width;
+    const int last_rows = lengths.back();
+    std::size_t page_count = 0;
+    for (int rows : lengths) page_count += rows / kBlockSize + 1;
+    BlockManager blocks(MakeBlockManagerConfig({16, 64, kv_width, kv_heads, 1}, page_count, device));
+    std::vector<ModelInputItem> batch;
+    for (int rows : lengths) {
+        // 每条请求预留一个 decode 位置，物理页逆序排列。
+        auto pages = blocks.allocate_block(rows / kBlockSize + 1).value();
+        std::reverse(pages.begin(), pages.end());
+        batch.emplace_back(Tensor({rows}, Dtype::kInt32, device), 0, blocks.block_addresses(pages, 0), false);
+    }
+    const ModelInput prefill(batch);
+    const auto& item = batch.back();
+    const ModelInput decode({{Tensor({1}, Dtype::kInt32, device), item.num_input_tokens(), item.block_addresses(), true}});
+    const int prefill_rows = prefill.cu_seqlens_q().back();
+    const auto matrix = [device, dtype, prefill_rows](int cols, int seed) {
+        std::vector<float> values((prefill_rows + 1) * cols);
+        for (int i = 0; i < (prefill_rows + 1) * cols; ++i) values[i] = ((i * seed + 3) % 509 - 254) / 255.0f;
+        return Tensor(values.data(), {prefill_rows + 1, cols}, Dtype::kFloat32, device).to(dtype);
+    };
+    auto q = matrix(channels, 7), k = matrix(kv_width, 11), v = matrix(kv_width, 13);
+    // 最后一条请求的首行只能看到自己。Q 为零，漏掉任一侧的掩码都会混入其他行的 V。
+    const int last_start = prefill_rows - last_rows;
+    q[last_start].zero_();
+    v[last_start].fill_(1.0f);
+
+    // 将每个 KV 头重复三次，按请求独立做一次 FP32 稠密因果注意力，包含最后的 decode 行。
+    const auto reference = [&](int start, int count) {
+        const auto expand = [&](const Tensor& kv) {
+            const auto by_head = kv.narrow(0, start, count).to(Dtype::kFloat32).reshape({count, kv_heads, 1, width});
+            return by_head.broadcast({count, kv_heads, heads / kv_heads, width}).reshape({count, channels});
+        };
+        AttentionCache cache{Tensor({count, channels}, Dtype::kFloat32, device),
+                             Tensor({count, channels}, Dtype::kFloat32, device), 0};
+        return causal_attention(q.narrow(0, start, count).to(Dtype::kFloat32), expand(k), expand(v), heads, cache);
+    };
+    const auto expected_last = reference(last_start, last_rows + 1);
+    const auto output = paged_causal_attention(q.narrow(0, 0, prefill_rows), k.narrow(0, 0, prefill_rows),
+                                               v.narrow(0, 0, prefill_rows), heads, prefill, 0);
+    const float tolerance = dtype == Dtype::kFloat16 ? 5e-4f : 4e-3f;
+    Check(output.dtype() == dtype && output.device() == device, "paged GQA prefill metadata");
+    const auto actual = output.to(Dtype::kFloat32);
+    const auto& offsets = prefill.cu_seqlens_q();
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        const int start = offsets[i], count = offsets[i + 1] - start;
+        const auto expected = start == last_start ? expected_last.narrow(0, 0, count) : reference(start, count);
+        CheckNear(actual.narrow(0, start, count), expected, "paged GQA causal prefill and request boundary", tolerance);
+    }
+
+    // 再用 FP32 读取同一批历史，避免输出舍入掩盖 KV 精度损失。
+    for (const auto step_dtype : {dtype, Dtype::kFloat32}) {
+        const auto last = [&](const Tensor& x) { return x.narrow(0, prefill_rows, 1).to(step_dtype); };
+        const auto step = paged_causal_attention(last(q), last(k), last(v), heads, decode, 0);
+        Check(step.dtype() == step_dtype && step.device() == device, "paged GQA decode metadata");
+        CheckNear(step.to(Dtype::kFloat32), expected_last.narrow(0, last_rows, 1), "paged GQA decode across pages",
+                  step_dtype == dtype ? tolerance : 2e-5f);
+    }
+}
+
+void CheckPagedPV(Device device, Dtype dtype) {
+    NogradNode no_grad;
+    constexpr int rows = 256, heads = 32, width = 64, kv_heads = 4;
+    constexpr int channels = heads * width, kv = kv_heads * width;
+    BlockManager blocks(MakeBlockManagerConfig({16, 64, kv, kv_heads, 1}, rows / kBlockSize, device));
+    const auto pages = blocks.allocate_block(rows / kBlockSize).value();
+    const ModelInput input({{Tensor({rows}, Dtype::kInt32, device), 0, blocks.block_addresses(pages, 0), false}});
+    std::vector<float> q(rows * channels), k(rows * kv), v(rows * kv);
+    constexpr int group = channels / kv_heads;
+    for (int i = 0; i < rows; ++i) {
+        q[i * channels] = 1.0f;
+        q[i * channels + group] = 8192.0f;
+        q[i * channels + group + 1] = 1.0f;
+        q[i * channels + 2 * group] = 1.0f;
+    }
+
+    // 两个权重都舍入为 1 时，若丢弃残差，正负 V 将完全抵消。
+    k[0] = -1.0f / 1024;
+    v[0] = rows;
+    v[kv] = -rows;
+    // 点积为 2^25 和 2^25 + 4。换底前先求差，才能保留 0.5 的 logit 间距。
+    k[width] = k[kv + width] = 4096.0f;
+    k[kv + width + 1] = 4.0f;
+    v[width] = 1.0f;
+    if (dtype == Dtype::kFloat16) {
+        // 单个概率低于 FP16 范围，乘 V 后的总贡献不能丢。
+        for (int i = 1; i < rows; ++i) {
+            k[i * kv + 2 * width] = -217.0f;
+            v[i * kv + 2 * width] = 65504.0f;
+        }
+    } else {
+        // 若先以权重高位 1 计算，两项相加将溢出，之后再补残差已经来不及。
+        k[2 * width] = -1.0f / 128;
+        v[2 * width] = std::ldexp(255.0f, 120);
+        v[kv + 2 * width] = std::ldexp(1.0f, 120);
+    }
+    v[(rows - 1) * kv + 3 * width] = std::numeric_limits<float>::quiet_NaN();
+
+    const auto matrix = [&](const std::vector<float>& data, int cols) {
+        return Tensor(data.data(), {rows, cols}, Dtype::kFloat32, device).to(dtype);
+    };
+    const auto output = paged_causal_attention(matrix(q, channels), matrix(k, kv), matrix(v, kv), heads, input, 0)
+                            .to(Dtype::kFloat32)
+                            .to(Device::kCPU);
+    const auto* y = static_cast<const float*>(output.data_ptr());
+    const auto* last = y + (rows - 1) * channels;
+    Check(std::abs(last[0] + 1.0f / 8192) < 1e-6f, "PV lost probability residual");
+    Check(std::abs(y[channels + group] - 1.0 / (1.0 + std::exp(0.5))) < 0.002, "softmax lost logit difference");
+    if (dtype == Dtype::kFloat16) {
+        const double p = std::exp(-217.0 / 8) * (rows - 1);
+        Check(std::abs(last[2 * group] - p * 65504 / (1 + p)) < 1e-7, "FP16 probability underflow");
+    } else {
+        const double p = std::exp(-1.0 / 1024);
+        const double expected = std::ldexp(255 * p + 1, 120) / (rows - 1 + p);
+        Check(std::abs(last[2 * group] / expected - 1) < 0.004, "BF16 PV overflow");
+    }
+    Check(y[(rows - 2) * channels + 3 * group] == 0 && std::isnan(last[3 * group]), "PV leaked future NaN");
+}
+
 void CheckPagedBackward(Device device) {
     const GPTConfig config{16, 8, 4, 2, 1};
     BlockManager blocks(MakeBlockManagerConfig(config, 3, device));
@@ -371,16 +571,16 @@ void CheckPagedBackward(Device device) {
     const Tensor prefix_v = matrix(5, 5);
     const Tensor ids({5}, Dtype::kInt32, device);
     const ModelInput prefix({{ids, 0, first_addresses, false}});
-    paged_causal_attention(prefix_k, prefix_k, prefix_v, 2, prefix, 0);
     const ModelInput input({{Tensor({2}, Dtype::kInt32, device), 5, first_addresses, true},
                             {Tensor({3}, Dtype::kInt32, device), 0, second_addresses, false}});
-    const auto& queries = input.block_queries();
-    Check(queries.size() == 5 && input.block_addresses().size() == 3, "packed block table size");
-    for (std::size_t row = 0; row < queries.size(); ++row) {
-        Check(queries[row].block_start == (row < 2 ? 0u : 2u) &&
-                  queries[row].position == (row < 2 ? 5 + row : row - 2),
-              "packed block query mapping");
-    }
+    Check(input.block_addresses().size() == 3 && input.block_starts() == std::vector<std::size_t>{0, 0, 2, 2, 2},
+          "packed block starts");
+    const auto& positions = input.position_ids(device);
+    Check(positions.device() == device && positions.dtype() == Dtype::kInt32 && positions.shape() == std::vector<int>{5},
+          "packed position metadata");
+    const auto host = positions.to(Device::kCPU).contiguous();
+    const std::int32_t expected[] = {5, 6, 0, 1, 2};
+    Check(std::equal(expected, expected + 5, static_cast<const std::int32_t*>(host.data_ptr())), "packed positions");
     Tensor q = matrix(5, 7), k = matrix(5, 11), v = matrix(5, 13);
     CheckThrows<std::invalid_argument>([&] {
         paged_causal_attention(q, k.narrow(1, 0, 3), v.narrow(1, 0, 3), 2, input, 0);
@@ -405,13 +605,18 @@ void CheckPagedBackward(Device device) {
     CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, ModelInput({partial, long_reader}), 0); },
                                        "a partially written page cannot be shared");
 
+    // 同一个批次在推理时可以共享整页，开启梯度后必须重新校验。
+    const ModelInput shared({writer, reader});
+    const Tensor shared_output = paged_causal_attention(q, k, v, 2, shared, 0);
+    CheckNear(shared_output, paged_causal_attention(q, k, v, 2, prefix, 0), "shared KV page differs from full prefill");
     Tensor q_ref = q.clone(), k_ref = k.clone(), v_ref = v.clone();
     for (auto* tensor : {&q, &k, &v, &q_ref, &k_ref, &v_ref}) tensor->requires_grad_(true);
-    CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, ModelInput({writer, reader}), 0); },
+    CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, shared, 0); },
                                        "same-batch KV sharing must not record gradients");
-    const auto& offsets = input.cu_seqlens_q();
-    const Tensor output = paged_causal_attention(packed_rope(q, 2, offsets, {5, 0}),
-                                                 packed_rope(k, 2, offsets, {5, 0}), v, 2, input, 0);
+
+    paged_causal_attention(prefix_k, prefix_k, prefix_v, 2, prefix, 0);
+    const auto [rotated_q, rotated_k] = packed_rope(q, k, 2, positions);
+    const Tensor output = paged_causal_attention(rotated_q, rotated_k, v, 2, input, 0);
 
     // 原物理页可以被覆盖，反向应使用前向读过的历史 KV。
     paged_causal_attention(prefix_k, prefix_v, prefix_k, 2, prefix, 0);
@@ -436,6 +641,11 @@ void CheckPagedBackward(Device device) {
     CheckNear(q.grad(), q_ref.grad(), "paged Q gradient including packed RoPE", 2e-5f);
     CheckNear(k.grad(), k_ref.grad(), "paged K gradient including packed RoPE", 2e-5f);
     CheckNear(v.grad(), v_ref.grad(), "paged V gradient", 2e-5f);
+
+    auto alias = positions;
+    alias[0].zero_();
+    CheckThrows<std::logic_error>([&] { paged_causal_attention(q, k, v, 2, input, 0); },
+                                  "paged attention must reject modified positions");
 }
 
 void CheckPagedGPTBackward(Device device) {
@@ -481,6 +691,24 @@ int main(int argc, char* argv[]) {
         CheckIncrementalForward(device);
         CheckBatchDecode(device);
         CheckPagedBatchForward(device);
+        CheckPackedRoPE(device, Dtype::kFloat32, true);
+        CheckPackedRoPE(device, Dtype::kBFloat16, false);
+        for (const auto dtype : {Dtype::kFloat16, Dtype::kBFloat16}) {
+            // 前两组同为 128 行，单条长度不同。再测双缓冲轮换和每组两行。
+            CheckPagedGQA(device, dtype, {32, 32, 32, 32});
+            CheckPagedGQA(device, dtype, {64, 64});
+            CheckPagedGQA(device, dtype, {160});
+            CheckPagedGQA(device, dtype, {320});
+            CheckPagedGQA(device, dtype, {256, 256, 256, 256});
+            if (device == Device::kCUDA) {
+                // 每个 warp 独算 16 行，分别由 2、4 个 warp 共享 K/V。
+                CheckPagedGQA(device, dtype, {384, 384, 384, 384});
+                CheckPagedGQA(device, dtype, std::vector<int>(16, 192));
+            }
+            // 变长序列覆盖尾块。
+            CheckPagedGQA(device, dtype, {1, 15, 19, 48});
+            CheckPagedPV(device, dtype);
+        }
         CheckPagedBackward(device);
         CheckPagedGPTBackward(device);
     } catch (const std::exception& error) {

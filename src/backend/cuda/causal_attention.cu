@@ -8,9 +8,7 @@
 #include "mini_infer/ops/attention.h"
 #include "backend/common/dtype_dispatch.h"
 #include "backend/dispatch.h"
-#include "mini_infer/inference/model_input.h"
 #include "core/runtime/cuda_check.h"
-#include "core/runtime/memory.h"
 
 namespace mtensor {
 namespace {
@@ -166,52 +164,6 @@ __global__ void CausalAttentionKVGradKernel(const T* q, const T* output_grad, co
     dv[i] = static_cast<T>(dv_sum);
 }
 
-__device__ float* BlockRow(float* const* block_addresses, std::size_t block_size, int channels,
-                           std::size_t layer_offset, std::size_t block_start, std::size_t position) {
-    return block_addresses[block_start + position / block_size] + layer_offset + (position % block_size) * channels;
-}
-
-template <typename T>
-__global__ void WriteBlockKV(const T* k, const T* v, float* const* block_addresses, const BlockQuery* block_queries,
-                             std::size_t block_size, std::size_t layer_offset, int channels, std::size_t count) {
-    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    const auto block_query = block_queries[i / channels];
-    auto* dst = BlockRow(block_addresses, block_size, channels, layer_offset, block_query.block_start, block_query.position) + i % channels;
-    dst[0] = k[i];
-    dst[block_size * channels] = v[i];
-}
-
-// 每线程计算一个 query head；在线 softmax 不需要分配整张注意力矩阵。
-template <typename T>
-__global__ void PagedCausalAttentionKernel(const T* q, float* const* block_addresses, const BlockQuery* block_queries,
-                                           std::size_t block_size, std::size_t layer_offset, int channels, int kv_channels, int heads,
-                                           std::size_t rows, float* output) {
-    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= rows) return;
-    const auto block_query = block_queries[i / heads];
-    const int head_width = channels / heads;
-    const auto head_offset = ((i % heads) / (channels / kv_channels)) * head_width;
-    const auto* q_row = q + i * head_width;
-    auto* out = output + i * head_width;
-    const float scale = rsqrtf(static_cast<float>(head_width));
-    float maximum = -CUDART_INF_F;
-    float denominator = 0.0f;
-    for (int col = 0; col < head_width; ++col) out[col] = 0.0f;
-    for (std::size_t pos = 0; pos <= block_query.position; ++pos) {
-        const auto* key = BlockRow(block_addresses, block_size, kv_channels, layer_offset, block_query.block_start, pos) + head_offset;
-        const auto* value = key + block_size * kv_channels;
-        const float score = Dot(q_row, key, head_width) * scale;
-        const float next_max = fmaxf(maximum, score);
-        const float previous_scale = expf(maximum - next_max);
-        const float weight = expf(score - next_max);
-        denominator = denominator * previous_scale + weight;
-        for (int col = 0; col < head_width; ++col) out[col] = out[col] * previous_scale + weight * value[col];
-        maximum = next_max;
-    }
-    for (int col = 0; col < head_width; ++col) out[col] /= denominator;
-}
-
 }  // namespace
 
 void CausalAttentionCUDA(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
@@ -269,48 +221,6 @@ void CausalAttentionGradCUDA(const Tensor& q, const Tensor& k, const Tensor& v, 
             heads, cached_token_len, static_cast<T*>(dk.data_ptr()), static_cast<T*>(dv.data_ptr()));
     });
     CUDA_CHECK(cudaGetLastError());
-}
-
-void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-                              const ModelInput& input, std::size_t block_size, std::size_t layer_offset,
-                              Tensor& output) {
-    const auto& block_addresses = input.block_addresses();
-    const auto& block_queries = input.block_queries();
-    auto block_count = block_addresses.size();
-    if (input.profile_block_size()) {
-        // 无 KV 试跑只需要为块地址表预留显存。
-        for (const auto& item : input.batches()) {
-            block_count += (item.kv_len() + item.num_input_tokens() - 1) / block_size + 1;
-        }
-    }
-    const auto block_table_bytes = block_count * sizeof(float*);
-    const auto block_query_bytes = block_queries.size() * sizeof(BlockQuery);
-    const auto& allocator = GetAllocator(Device::kCUDA);
-    const auto device_block_addresses = allocator.allocate(block_table_bytes);
-    const auto device_block_queries = allocator.allocate(block_query_bytes);
-    if (input.profile_block_size()) {
-        CUDA_CHECK(cudaMemsetAsync(output.data_ptr(), 0, output.nbytes(), nullptr));
-        return;
-    }
-
-    CopyBytes(device_block_addresses.get(), Device::kCUDA, block_addresses.data(), Device::kCPU, block_table_bytes);
-    CopyBytes(device_block_queries.get(), Device::kCUDA, block_queries.data(), Device::kCPU, block_query_bytes);
-    const auto* block_table = static_cast<float* const*>(device_block_addresses.get());
-    const auto* block_query_table = static_cast<const BlockQuery*>(device_block_queries.get());
-    const auto rows = block_queries.size() * heads;
-    DispatchFloatingDtypes(q.dtype(), [&](auto tag) {
-        using T = CUDAFloat<typename decltype(tag)::type>;
-        const auto* queries = static_cast<const T*>(q.data_ptr());
-        const auto* keys = static_cast<const T*>(k.data_ptr());
-        const auto* values = static_cast<const T*>(v.data_ptr());
-        WriteBlockKV<<<Blocks(k.numel()), kThreads>>>(keys, values, block_table, block_query_table,
-                                                      block_size, layer_offset, k.size(1), k.numel());
-        CUDA_CHECK(cudaGetLastError());
-        PagedCausalAttentionKernel<<<Blocks(rows), kThreads>>>(
-            queries, block_table, block_query_table, block_size, layer_offset, q.size(1), k.size(1),
-            heads, rows, static_cast<float*>(output.data_ptr()));
-        CUDA_CHECK(cudaGetLastError());
-    });
 }
 
 }  // namespace mtensor

@@ -181,15 +181,13 @@ ProjectBF16AVX2(const float* x, const BFloat16* w, Out* output,
 template <typename Out>
 void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
                     int m, int k, int n, std::size_t x_stride, std::size_t w_stride) {
-    constexpr int columns = 64;
+    constexpr int columns = 32;
     const int blocks = 1 + (n - 1) / columns;
     // 分批展开激活，长序列也只需至多 128 行 FP32 临时空间。
     const int rows = std::min(m, 128);
     std::vector<float> input(static_cast<std::size_t>(rows) * k);
 #if defined(_OPENMP) && __has_include(<omp.h>)
-    // 每个线程至少分到 1 MiB 权重，避免在小矩阵上启动线程。
-    const auto workers = std::clamp<std::size_t>(static_cast<std::size_t>(n) * k / (1u << 19), 1, 8);
-    const int threads = std::min({omp_get_max_threads(), (blocks + 1) / 2, static_cast<int>(workers)});
+    const int threads = std::min({blocks, 8, omp_get_max_threads()});
 #endif
     for (int first = 0; first < m;) {
         const int count = std::min(rows, m - first);
@@ -198,8 +196,9 @@ void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
             std::transform(row, row + k, input.data() + static_cast<std::size_t>(i) * k, cpu::Load<BFloat16>);
         }
 #if defined(_OPENMP) && __has_include(<omp.h>)
-        // 连续领取两个列块，既保留顺序读取，又能让先完成的线程分担余下的列。
-#pragma omp parallel for schedule(dynamic, 2) if (threads > 1) num_threads(threads)
+        // 按本批乘加次数决定是否并行。各列块工作量相近，静态分配连续列块。
+        const auto work = static_cast<std::size_t>(count) * n * k;
+#pragma omp parallel for schedule(static) if (threads > 1 && work >= 32768) num_threads(threads)
 #endif
         for (int block = 0; block < blocks; ++block) {
             const int j = block * columns;

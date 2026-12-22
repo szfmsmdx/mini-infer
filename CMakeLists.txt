@@ -100,6 +100,7 @@ add_library(mini_infer STATIC
 
     src/backend/cpu/activation.cpp
     src/backend/cpu/causal_attention.cpp
+    src/backend/cpu/paged_causal_attention.cpp
     src/backend/cpu/copy.cpp
     src/backend/cpu/cross_entropy.cpp
     src/backend/cpu/elementwise.cpp
@@ -116,6 +117,7 @@ add_library(mini_infer STATIC
     src/ops/activation/activation.cpp
     src/ops/activation/softmax.cpp
     src/ops/attention/causal_attention.cpp
+    src/ops/attention/paged_causal_attention.cpp
     src/ops/copy/copy.cpp
     src/ops/elementwise/elementwise.cpp
     src/ops/embedding/embedding.cpp
@@ -206,6 +208,7 @@ if(ENABLE_CUDA)
         src/backend/cuda/reduction.cu
         src/backend/cuda/rope.cu
         src/backend/cuda/causal_attention.cu
+        src/backend/cuda/paged_causal_attention.cu
         src/backend/cuda/cross_entropy.cu
         src/backend/cuda/embedding.cu
         src/backend/cuda/greedy_sample.cu

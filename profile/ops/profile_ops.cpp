@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -84,15 +85,21 @@ Tensor Matrix(int rows, int cols, Dtype dtype, std::mt19937& rng) {
 
 void PackedRoPE(const Config& config) {
     const auto& shape = config.shape;
-    if (shape.size() != 4 || shape[3] % 2 != 0) {
-        throw std::invalid_argument("packed_rope expects [batch, tokens, heads, head_dim] with even head_dim");
+    if ((shape.size() != 4 && shape.size() != 5) || shape.back() % 2 != 0) {
+        throw std::invalid_argument("packed_rope expects [batch, tokens, heads, (kv_heads), head_dim] with even head_dim");
     }
-    const int batch = shape[0], tokens = shape[1], heads = shape[2];
+    const int batch = shape[0], tokens = shape[1], heads = shape[2], head_dim = shape.back();
     std::mt19937 rng(42);
-    const Tensor x = Matrix(Product(batch, tokens), Product(heads, shape[3]), config.dtype, rng);
-    std::vector<int> offsets{0}, positions(batch, 0);
-    for (int i = 0; i < batch; ++i) offsets.push_back(offsets.back() + tokens);
-    Replay(config, [&] { return packed_rope(x, heads, offsets, positions, 10000.0f, /*interleaved=*/false); });
+    const int rows = Product(batch, tokens);
+    const auto q = Matrix(rows, Product(heads, head_dim), config.dtype, rng);
+    std::vector<std::int32_t> positions(rows);
+    for (int row = 0; row < rows; ++row) positions[row] = row % tokens;
+    const Tensor position_ids(positions.data(), {rows}, Dtype::kInt32, kDevice);
+    if (shape.size() == 4) {
+        return Replay(config, [&] { return packed_rope(q, heads, position_ids, 10000.0f, /*interleaved=*/false); });
+    }
+    const auto k = Matrix(rows, Product(shape[3], head_dim), config.dtype, rng);
+    Replay(config, [&] { return packed_rope(q, k, heads, position_ids, 10000.0f, /*interleaved=*/false); });
 }
 
 void PagedAttention(const Config& config) {

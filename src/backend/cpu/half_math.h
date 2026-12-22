@@ -1,6 +1,6 @@
 #pragma once
 
-// CPU 算子共用的半精度指令检测、标量转换和缩放。浮点编码规则由 dtype.h 定义。
+// CPU 算子共用的半精度指令检测、转换和缩放。浮点编码规则由 dtype.h 定义。
 // MINI_INFER_X86_* 决定哪些专用实现参与编译；运行时还要用 Has* 判断能否调用。
 
 #include <cmath>
@@ -49,6 +49,31 @@ inline bool HasAVX2() {
 #else
     return __builtin_cpu_supports("avx2");
 #endif
+}
+
+#ifndef _MSC_VER
+__attribute__((target("avx2")))
+#endif
+inline __m256
+WidenBF16x8(__m128i bits) {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
+}
+
+// 加 0x7fff 和保留位的奇偶位，再截断，实现最近偶数舍入。NaN 保留高位。
+#ifndef _MSC_VER
+__attribute__((target("avx2")))
+#endif
+inline __m128i
+NarrowBF16x8(__m256 value) {
+    const auto bits = _mm256_castps_si256(value);
+    const auto high = _mm256_srli_epi32(bits, 16);
+    const auto odd = _mm256_and_si256(high, _mm256_set1_epi32(1));
+    const auto bias = _mm256_add_epi32(odd, _mm256_set1_epi32(0x7fff));
+    const auto rounded = _mm256_srli_epi32(_mm256_add_epi32(bits, bias), 16);
+    const auto nan = _mm256_castps_si256(_mm256_cmp_ps(value, value, _CMP_UNORD_Q));
+    const auto quiet = _mm256_or_si256(high, _mm256_set1_epi32(0x40));
+    const auto result = _mm256_blendv_epi8(rounded, quiet, nan);
+    return _mm_packus_epi32(_mm256_castsi256_si128(result), _mm256_extracti128_si256(result, 1));
 }
 #endif
 

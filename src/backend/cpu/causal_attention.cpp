@@ -6,8 +6,6 @@
 
 #include "mini_infer/core/tensor/tensor.h"
 #include "backend/common/dtype_dispatch.h"
-#include "backend/dispatch.h"
-#include "mini_infer/inference/model_input.h"
 
 namespace mtensor {
 namespace {
@@ -164,88 +162,6 @@ void CausalAttentionGradCPU(const Tensor& q, const Tensor& k, const Tensor& v, i
                 for (int col = 0; col < head_width; ++col) {
                     dk_data[dst + col] = static_cast<T>(dk_head[src + col]);
                     dv_data[dst + col] = static_cast<T>(dv_head[src + col]);
-                }
-            }
-        }
-    });
-}
-
-void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
-                             const ModelInput& input, std::size_t block_size, std::size_t layer_offset,
-                             Tensor& output) {
-    const auto& batches = input.batches();
-    const auto& cu_seqlens_q = input.cu_seqlens_q();
-    const auto channels = static_cast<std::size_t>(q.size(1));
-    const auto head_width = channels / heads;
-    const auto kv_channels = static_cast<std::size_t>(k.size(1));
-    const auto group_size = channels / kv_channels;
-    const auto value_offset = block_size * kv_channels;
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_width));
-    auto* result = static_cast<float*>(output.data_ptr());
-
-    std::size_t max_kv_len = 0;
-    for (std::size_t i = 0; i < batches.size(); ++i) {
-        const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1] - cu_seqlens_q[i]);
-        max_kv_len = std::max(max_kv_len, batches[i].kv_len() + query_len);
-    }
-    Tensor score_row({static_cast<int>(max_kv_len)}, Dtype::kFloat32, Device::kCPU);
-    auto* scores = static_cast<float*>(score_row.data_ptr()); // 只复用一行，不存整张注意力矩阵。
-    if (input.profile_block_size()) {
-        std::fill_n(result, output.numel(), 0.0f);
-        return;
-    }
-
-    DispatchFloatingDtypes(q.dtype(), [&](auto tag) {
-        using T = typename decltype(tag)::type;
-        const auto* queries = static_cast<const T*>(q.data_ptr());
-        const auto* keys = static_cast<const T*>(k.data_ptr());
-        const auto* values = static_cast<const T*>(v.data_ptr());
-
-        for (std::size_t i = 0; i < batches.size(); ++i) {
-            const auto kv_len = batches[i].kv_len();
-            const auto& block_addresses = batches[i].block_addresses();
-            const auto start = static_cast<std::size_t>(cu_seqlens_q[i]);
-            const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1]) - start;
-            const auto key_at = [&](std::size_t pos) {
-                return block_addresses[pos / block_size] + layer_offset + (pos % block_size) * kv_channels;
-            };
-
-            for (std::size_t row = 0; row < query_len; ++row) {
-                auto* key_row = key_at(kv_len + row);
-                const auto src = (start + row) * kv_channels;
-                for (std::size_t col = 0; col < kv_channels; ++col) {
-                    key_row[col] = static_cast<float>(keys[src + col]);
-                    key_row[value_offset + col] = static_cast<float>(values[src + col]);
-                }
-            }
-
-            for (std::size_t row = 0; row < query_len; ++row) {
-                const auto visible = kv_len + row + 1;
-                for (int head = 0; head < heads; ++head) {
-                    const auto offset = (start + row) * channels + head * head_width;
-                    const auto kv_offset = (head / group_size) * head_width;
-                    const auto* query = queries + offset;
-                    float maximum = -std::numeric_limits<float>::infinity();
-                    for (std::size_t pos = 0; pos < visible; ++pos) {
-                        const auto* key = key_at(pos) + kv_offset;
-                        float dot = 0.0f;
-                        for (std::size_t col = 0; col < head_width; ++col) dot += static_cast<float>(query[col]) * key[col];
-                        scores[pos] = dot * scale;
-                        maximum = std::max(maximum, scores[pos]);
-                    }
-
-                    float denominator = 0.0f;
-                    for (std::size_t pos = 0; pos < visible; ++pos) {
-                        scores[pos] = std::exp(scores[pos] - maximum);
-                        denominator += scores[pos];
-                    }
-                    auto* out = result + offset;
-                    std::fill_n(out, head_width, 0.0f);
-                    for (std::size_t pos = 0; pos < visible; ++pos) {
-                        const auto* value = key_at(pos) + value_offset + kv_offset;
-                        const float weight = scores[pos] / denominator;
-                        for (std::size_t col = 0; col < head_width; ++col) out[col] += weight * value[col];
-                    }
                 }
             }
         }
