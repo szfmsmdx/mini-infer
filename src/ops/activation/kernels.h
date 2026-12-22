@@ -16,6 +16,7 @@ void SoftmaxBackwardCPU(const Tensor& prob, const Tensor& output_grad, int dim, 
 void SigmoidCUDA(const Tensor& x, Tensor& out);
 void SiluCUDA(const Tensor& x, Tensor& out);
 void SwiGLUCUDA(const Tensor& gate, const Tensor& up, Tensor& out);
+void GateUpSwiGLUCUDA(const Tensor& x, const Tensor& gate_weight, const Tensor& up_weight, Tensor& out);
 void SigmoidBackwardCUDA(const Tensor& x, const Tensor& output_grad, Tensor& dx);
 void SiluBackwardCUDA(const Tensor& x, const Tensor& output_grad, Tensor& dx);
 void SoftmaxCUDA(const Tensor& x, int dim, Tensor& prob);

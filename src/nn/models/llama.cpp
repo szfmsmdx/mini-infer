@@ -36,9 +36,7 @@ public:
     }
 
     Tensor forward(const Tensor& x) override {
-        const auto gate = gate_->forward(x);
-        const auto up = up_->forward(x);
-        return down_->forward(swiglu(gate, up));
+        return down_->forward(gate_up_swiglu(x, gate_->weight(), up_->weight()));
     }
 
 private:

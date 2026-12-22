@@ -43,6 +43,7 @@ struct KernelSlot {
 
 using UnaryKernel = void (*)(DeviceContext&, const Tensor&, Tensor&);
 using BinaryKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, Tensor&);
+using TernaryKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&, Tensor&);
 using BinaryBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
                                       const Tensor&, Tensor&, Tensor&);
 using UnaryBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, Tensor&);
@@ -67,8 +68,6 @@ struct RoPEParams {
 using RoPEKernel = void (*)(DeviceContext&, const Tensor& q, const Tensor* k, const Tensor& position_ids,
                             const RoPEParams&, Tensor& q_out, Tensor* k_out);
 
-using TernaryBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
-                                        const Tensor&, Tensor&);
 using AttentionKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&,
                                  int, const Tensor&, const Tensor&, int, Tensor&, Tensor&);
 using AttentionBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&,
@@ -118,6 +117,7 @@ struct KernelTable {
     KernelSlot<UnaryKernel> sigmoid;
     KernelSlot<UnaryKernel> silu;
     KernelSlot<BinaryKernel> swiglu;
+    KernelSlot<TernaryKernel> gate_up_swiglu;
     KernelSlot<SoftmaxKernel> softmax;
     KernelSlot<SoftmaxBackwardKernel> softmax_backward;
     KernelSlot<BinaryKernel> greedy_sample;
@@ -127,7 +127,7 @@ struct KernelTable {
     KernelSlot<BinaryKernel> embedding_backward;
     KernelSlot<RoPEKernel> rope;
     KernelSlot<BinaryKernel> cross_entropy;
-    KernelSlot<TernaryBackwardKernel> cross_entropy_backward;
+    KernelSlot<TernaryKernel> cross_entropy_backward;
     KernelSlot<AttentionKernel> causal_attention;
     KernelSlot<AttentionBackwardKernel> causal_attention_backward;
     KernelSlot<PagedAttentionKernel> paged_causal_attention;

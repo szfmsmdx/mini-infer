@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -94,6 +96,44 @@ Tensor swiglu(const Tensor& gate, const Tensor& up) {
     profile::Scope trace(profile::Tag::SwiGLU);
     Tensor out(gate.shape(), gate.dtype(), gate.device());
     GetKernelTable().swiglu.call(gate.device(), "swiglu", gate, up, out);
+    return out;
+}
+
+Tensor gate_up_swiglu(const Tensor& x, const Tensor& gate_weight, const Tensor& up_weight) {
+    CheckNotEmpty(x, "gate_up_swiglu: empty input");
+    CheckFloatingDtype(x.dtype(), "gate_up_swiglu: inputs must have floating dtype");
+    for (const auto* weight : {&gate_weight, &up_weight}) {
+        CheckNotEmpty(*weight, "gate_up_swiglu: empty weight");
+        CheckSameDevice(x, *weight, "gate_up_swiglu: inputs must be on the same device");
+        CheckSameDtype(x, *weight, "gate_up_swiglu: input dtypes must match");
+    }
+    CheckSameShape(gate_weight, up_weight, "gate_up_swiglu: weight shapes must match");
+    if (x.dim() != 2 || gate_weight.dim() != 2 || x.size(1) != gate_weight.size(1)) {
+        throw std::invalid_argument("gate_up_swiglu: expected input [M,K] and weights [N,K]");
+    }
+
+    // CUDA 沿 K 每次读 8 个 BF16，向量偏移还要能覆盖相隔 8 行的两次读取。
+    const int m = x.size(0), k = x.size(1), n = gate_weight.size(0);
+    const auto aligned = [k](const Tensor& t) {
+        // 单行视图的 is_contiguous() 会忽略行步幅，可能和 matmul 选用不同的归约路径。
+        const auto stride = t.stride();
+        return stride[0] == static_cast<std::size_t>(k) && stride[1] == 1 &&
+               reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 16 == 0;
+    };
+    const bool fuse = x.device() == Device::kCUDA && x.dtype() == Dtype::kBFloat16 &&
+                      m > 0 && m <= 48 * 65535 && n > 0 && n % 16 == 0 && k >= 64 && k % 32 == 0 &&
+                      static_cast<std::size_t>(std::max(m, 9)) * (k / 8) <= std::numeric_limits<int>::max() &&
+                      aligned(x) && aligned(gate_weight) && aligned(up_weight) &&
+                      !ShouldRecordGrad({&x, &gate_weight, &up_weight}, x.dtype());
+    if (!fuse) {
+        const auto gate = x.matmul(gate_weight.transpose(0, 1));
+        const auto up = x.matmul(up_weight.transpose(0, 1));
+        return swiglu(gate, up);
+    }
+
+    profile::Scope trace(profile::Tag::GateUpSwiGLU);
+    Tensor out({m, n}, x.dtype(), x.device());
+    GetKernelTable().gate_up_swiglu.call(x.device(), "gate_up_swiglu", x, gate_weight, up_weight, out);
     return out;
 }
 

@@ -11,6 +11,7 @@
 
 #include "ops/matmul/kernels.h"
 #include "mini_infer/ops/matmul.h"
+#include "backend/cuda/cuda_mma.cuh"
 #include "core/runtime/cuda_check.h"
 
 namespace mtensor {
@@ -153,16 +154,7 @@ __global__ void MatmulBF16Projection(const X* x, const __nv_bfloat16* w, Out* ou
             const uint4 hi = stream ? __ldcs(base + 8 * stride + p) : base[8 * stride + p];
 #pragma unroll
             for (int j = 0; j < groups; ++j) {
-                const uint4 v = activations[j];
-                auto& s = sums[t * groups + j];
-                asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                    : "+f"(s[0]), "+f"(s[1]), "+f"(s[2]), "+f"(s[3])
-                    : "r"(lo.x), "r"(hi.x), "r"(lo.y), "r"(hi.y), "r"(v.x), "r"(v.y));
-                asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                    : "+f"(s[0]), "+f"(s[1]), "+f"(s[2]), "+f"(s[3])
-                    : "r"(lo.z), "r"(hi.z), "r"(lo.w), "r"(hi.w), "r"(v.z), "r"(v.w));
+                MmaBF16(sums[t * groups + j], lo, hi, activations[j]);
             }
         }
     }

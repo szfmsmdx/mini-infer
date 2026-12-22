@@ -4,6 +4,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <vector>
 #ifdef ACTIVATION_TEST_CUDA
@@ -179,6 +180,84 @@ void CheckSwiGLUInputs(Device device) {
     reject(x, x.to(Dtype::kFloat16));
     reject(integers, integers);
     if (device == Device::kCUDA) reject(x, x.to(Device::kCPU));
+}
+
+void CheckGateUpSwiGLU(Device device) {
+    NogradNode no_grad;
+    constexpr auto dtype = Dtype::kBFloat16;
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> sample(-0.5f, 0.5f);
+    const auto matrix = [&](int rows, int cols) {
+        std::vector<BFloat16> data;
+        data.reserve(rows * cols);
+        for (int i = 0; i < rows * cols; ++i) data.emplace_back(sample(rng));
+        return Tensor(data.data(), {rows, cols}, dtype, device);
+    };
+    const auto check = [&](const Tensor& x, const Tensor& gate, const Tensor& up) {
+        const auto g = x.matmul(gate.transpose(0, 1));
+        const auto u = x.matmul(up.transpose(0, 1));
+        const auto expected = swiglu(g, u).to(Device::kCPU);
+        const auto y = gate_up_swiglu(x, gate, up);
+        if (y.shape() != g.shape() || y.dtype() != x.dtype() || y.device() != device || y.grad_node())
+            throw std::runtime_error("incorrect gate_up_swiglu inference metadata");
+        const auto actual = y.to(Device::kCPU);
+        if (std::memcmp(actual.data_ptr(), expected.data_ptr(), expected.nbytes()) != 0)
+            throw std::runtime_error("gate_up_swiglu changed projection or activation rounding");
+    };
+
+    // 覆盖单行归约、各投影分块的边界和尾行。权重保留 Linear 的 [N, K] 布局。
+    const auto x = matrix(257, 576), gate = matrix(32, 576), up = matrix(32, 576);
+    for (int m : {1, 2, 8, 9, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257})
+        check(x.narrow(0, 0, m), gate, up);
+    // K 只有三个 32 元素分块，g = -90，检查 SiLU 负尾部。
+    check(full({9, 96}, 1, dtype, device), full({16, 96}, -0.9375f, dtype, device),
+          full({16, 96}, 0.5f, dtype, device));
+    // 单行视图即使连续也可能有奇数行步幅。用抵消项区分通用矩乘与 GEMV 的归约顺序。
+    std::vector<BFloat16> terms(16 * 64, BFloat16(0));
+    for (int i = 0; i < 16; ++i) {
+        terms[i * 64] = BFloat16(0x1p30f);
+        terms[i * 64 + 16] = BFloat16(1);
+        terms[i * 64 + 32] = BFloat16(-0x1p30f);
+    }
+    check(full({1, 65}, 1, dtype, device).narrow(1, 0, 64), full({16, 64}, 1.0f / 64, dtype, device),
+          Tensor(terms.data(), {16, 64}, dtype, device));
+    check(matrix(3, 63), matrix(17, 63), matrix(17, 63));
+    check(x.narrow(0, 0, 8), matrix(576, 32).transpose(0, 1), up);
+    check(x.reshape({257 * 576}).narrow(0, 1, 8 * 576).reshape({8, 576}), gate, up);
+    for (auto type : {Dtype::kFloat16, Dtype::kFloat32}) {
+        const auto cast = [type](const Tensor& t) { return t.to(Dtype::kFloat32).to(type); };
+        check(cast(x.narrow(0, 0, 2)), cast(gate), cast(up));
+    }
+
+    const auto reject = [&](const Tensor& a, const Tensor& b, const Tensor& c) {
+        try { gate_up_swiglu(a, b, c); } catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error("gate_up_swiglu accepted invalid inputs");
+    };
+    reject(x[0], gate, up);
+    reject(x.narrow(1, 0, 575), gate, up);
+    reject(x, gate, up.narrow(0, 0, 31));
+    reject(x, gate.to(Dtype::kFloat32), up);
+    const auto integers = full({2, 2}, 1, Dtype::kInt32, device);
+    reject(integers, integers, integers);
+    if (device == Device::kCUDA) reject(x, gate, up.to(Device::kCPU));
+}
+
+void CheckGateUpSwiGLUBackward(Device device) {
+    // 即使形状满足融合条件，训练也必须保留两个投影的反向路径。
+    constexpr auto dtype = Dtype::kBFloat16;
+    auto x = full({8, 64}, 0.5f, dtype, device);
+    auto gate = full({16, 64}, 1.25f, dtype, device);
+    auto up = full({16, 64}, 0.5f, dtype, device);
+    x.requires_grad_(true);
+    gate.requires_grad_(true);
+    up.requires_grad_(true);
+    gate_up_swiglu(x, gate, up).backward(full({8, 16}, 1, dtype, device));
+    if (!x.has_grad() || !gate.has_grad() || !up.has_grad())
+        throw std::runtime_error("missing gate_up_swiglu gradient");
+    // g = 40，u = 16，故 dg = 16、du = 40；dx = 16*(1.25*dg + 0.5*du)，两组权重梯度分别为 8*0.5*(dg, du)。
+    Near<BFloat16>(x.grad(), std::vector<float>(x.numel(), 640).data(), 0);
+    Near<BFloat16>(gate.grad(), std::vector<float>(gate.numel(), 64).data(), 0);
+    Near<BFloat16>(up.grad(), std::vector<float>(up.numel(), 160).data(), 0);
 }
 
 void CheckSiluBackwardLargeGradient(Device device) {
@@ -424,6 +503,8 @@ int main() {
     CheckSwiGLU<Float16>(device, Dtype::kFloat16);
     CheckSwiGLU<BFloat16>(device, Dtype::kBFloat16);
     CheckSwiGLUInputs(device);
+    CheckGateUpSwiGLU(device);
+    CheckGateUpSwiGLUBackward(device);
     CheckSiluBackwardLargeGradient(device);
     CheckHalfActivationEdges<Float16>(device, Dtype::kFloat16, 65504.0f, 1e-3f);
     CheckHalfActivationEdges<BFloat16>(device, Dtype::kBFloat16, 0x1.fep127f, 1.6e-2f);

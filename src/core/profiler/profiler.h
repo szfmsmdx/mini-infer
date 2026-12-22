@@ -65,6 +65,7 @@ enum class Tag : unsigned {
     CrossEntropy,
     Cast,
     SwiGLU,
+    GateUpSwiGLU,
     Count
 };
 
