@@ -78,4 +78,23 @@ Tensor silu(const Tensor& x) {
     return y;
 }
 
+Tensor swiglu(const Tensor& gate, const Tensor& up) {
+    CheckNotEmpty(gate, "swiglu: empty gate");
+    CheckNotEmpty(up, "swiglu: empty up");
+    CheckSameShape(gate, up, "swiglu: input shapes must match");
+    CheckSameDevice(gate, up, "swiglu: inputs must be on the same device");
+    CheckSameDtype(gate, up, "swiglu: input dtypes must match");
+    CheckFloatingDtype(gate.dtype(), "swiglu: inputs must have floating dtype");
+
+    // 非连续视图沿用通用路径；训练复用 SiLU 和乘法的反向节点。
+    if (!gate.is_contiguous() || !up.is_contiguous() || ShouldRecordGrad({&gate, &up}, gate.dtype())) {
+        return silu(gate) * up;
+    }
+
+    profile::Scope trace(profile::Tag::SwiGLU);
+    Tensor out(gate.shape(), gate.dtype(), gate.device());
+    GetKernelTable().swiglu.call(gate.device(), "swiglu", gate, up, out);
+    return out;
+}
+
 }  // namespace mtensor

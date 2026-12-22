@@ -157,7 +157,7 @@ __m256
 Load8(const T* input) {
     const auto bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(input));
     if constexpr (std::is_same_v<T, Float16>) return _mm256_cvtph_ps(bits);
-    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
+    return cpu::WidenBF16x8(bits);
 }
 
 // 将 8 个 FP32 结果按最近偶数舍入为 FP16 或 BF16，再写回内存。
@@ -169,16 +169,7 @@ __attribute__((target("avx2,f16c"))) void Store8(T* output, __m256 value) {
         const auto nan = _mm_cmpgt_epi16(_mm_and_si128(half, _mm_set1_epi16(0x7fff)), _mm_set1_epi16(0x7c00));
         encoded = _mm_andnot_si128(_mm_and_si128(nan, _mm_set1_epi16(0x1ff)), half);
     } else {
-        // 加 0x7fff 和保留位的奇偶位，再截断，实现最近偶数舍入。NaN 保留高位。
-        const auto bits = _mm256_castps_si256(value);
-        const auto high = _mm256_srli_epi32(bits, 16);
-        const auto odd = _mm256_and_si256(high, _mm256_set1_epi32(1));
-        const auto bias = _mm256_add_epi32(odd, _mm256_set1_epi32(0x7fff));
-        const auto rounded = _mm256_srli_epi32(_mm256_add_epi32(bits, bias), 16);
-        const auto nan = _mm256_castps_si256(_mm256_cmp_ps(value, value, _CMP_UNORD_Q));
-        const auto quiet = _mm256_or_si256(high, _mm256_set1_epi32(0x40));
-        const auto result = _mm256_blendv_epi8(rounded, quiet, nan);
-        encoded = _mm_packus_epi32(_mm256_castsi256_si128(result), _mm256_extracti128_si256(result, 1));
+        encoded = cpu::NarrowBF16x8(value);
     }
     _mm_storeu_si128(reinterpret_cast<__m128i*>(output), encoded);
 }

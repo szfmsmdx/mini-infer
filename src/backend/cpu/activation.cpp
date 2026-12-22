@@ -13,6 +13,7 @@
 
 #include "ops/activation/kernels.h"
 #include "mini_infer/core/tensor/tensor.h"
+#include "backend/common/dtype_dispatch.h"
 #include "backend/common/silu_cache.h"
 #include "backend/cpu/cpu_iteration.h"
 #include "backend/cpu/half_math.h"
@@ -88,13 +89,19 @@ SiluCache BuildSiluTable() {
     return cache;
 }
 
-void SiluBF16CPU(const Tensor& x, Tensor& out) {
+const SiluCache* GetSiluCache(const Tensor& x) {
     // 小张量不触发建表，非连续视图和非默认舍入模式沿用逐元素计算。
     if (x.numel() < 1024 || !x.is_contiguous() || std::fegetround() != FE_TONEAREST) {
-        return SiluTypedCPU<BFloat16, BFloat16>(x, out);
+        return nullptr;
     }
-
     static const SiluCache cache = BuildSiluTable();
+    return &cache;
+}
+
+void SiluBF16CPU(const Tensor& x, Tensor& out) {
+    const auto* cache = GetSiluCache(x);
+    if (!cache) return SiluTypedCPU<BFloat16, BFloat16>(x, out);
+
     const auto* input = static_cast<const BFloat16*>(x.data_ptr());
     auto* output = static_cast<BFloat16*>(out.data_ptr());
     const auto count = static_cast<std::ptrdiff_t>(x.numel());
@@ -102,7 +109,46 @@ void SiluBF16CPU(const Tensor& x, Tensor& out) {
     const int threads = std::min(8, omp_get_max_threads());
 #pragma omp parallel for schedule(static) if (count >= 8192 && threads > 1) num_threads(threads)
 #endif
-    for (std::ptrdiff_t i = 0; i < count; ++i) output[i] = cache.lookup(input[i]);
+    for (std::ptrdiff_t i = 0; i < count; ++i) output[i] = cache->lookup(input[i]);
+}
+
+#ifdef MINI_INFER_X86_AVX2
+// 查表结果已按 BF16 舍入。与独立 Mul 一样，转成 FP32 相乘后再舍入一次。
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((target("avx2")))
+#endif
+void SwiGLUBF16x8(const SiluCache& cache, const BFloat16* gate, const BFloat16* up, BFloat16* out) {
+    std::uint16_t activated[8];
+    for (int i = 0; i < 8; ++i) activated[i] = cache.lookup(gate[i]).bits;
+    const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(activated));
+    const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(up));
+    const auto product = _mm256_mul_ps(cpu::WidenBF16x8(a), cpu::WidenBF16x8(b));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), cpu::NarrowBF16x8(product));
+}
+#endif
+
+void SwiGLUFromTable(const SiluCache& cache, const BFloat16* gate, const BFloat16* up,
+                    BFloat16* out, std::ptrdiff_t count) {
+#ifdef MINI_INFER_X86_AVX2
+    const bool vectorize = cpu::HasAVX2();
+#endif
+#if defined(_OPENMP) && __has_include(<omp.h>)
+    const int threads = std::min(8, omp_get_max_threads());
+#pragma omp parallel for schedule(static) if (count >= 8192 && threads > 1) num_threads(threads)
+#endif
+    for (std::ptrdiff_t i = 0; i < count; i += 8) {
+#ifdef MINI_INFER_X86_AVX2
+        if (vectorize && i + 8 <= count) {
+            SwiGLUBF16x8(cache, gate + i, up + i, out + i);
+            continue;
+        }
+#endif
+        for (auto j = i; j < std::min(i + 8, count); ++j) {
+            out[j] = cpu::Store<BFloat16>(cpu::Load(cache.lookup(gate[j])) * cpu::Load(up[j]));
+        }
+    }
 }
 
 template <typename T>
@@ -190,6 +236,23 @@ void SiluCPU(const Tensor& x, Tensor& out) {
         case Dtype::kInt64: SiluTypedCPU<std::int64_t, float>(x, out); break;
         default: throw std::invalid_argument("silu: unsupported dtype");
     }
+}
+
+void SwiGLUCPU(const Tensor& gate, const Tensor& up, Tensor& out) {
+    DispatchFloatingDtypes(gate.dtype(), [&](auto tag) {
+        using T = typename decltype(tag)::type;
+        const auto* g = static_cast<const T*>(gate.data_ptr());
+        const auto* u = static_cast<const T*>(up.data_ptr());
+        auto* y = static_cast<T*>(out.data_ptr());
+        const auto count = static_cast<std::ptrdiff_t>(gate.numel());
+        if constexpr (std::is_same_v<T, BFloat16>) {
+            if (const auto* cache = GetSiluCache(gate)) return SwiGLUFromTable(*cache, g, u, y, count);
+        }
+        for (std::ptrdiff_t i = 0; i < count; ++i) {
+            const T activated = SiluValue<T>(g[i]);
+            y[i] = cpu::Store<T>(cpu::Load(activated) * cpu::Load(u[i]));
+        }
+    });
 }
 
 void SigmoidBackwardCPU(const Tensor& x, const Tensor& output_grad, Tensor& dx) {

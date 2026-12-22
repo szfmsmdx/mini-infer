@@ -64,6 +64,7 @@ enum class Tag : unsigned {
     Max,
     CrossEntropy,
     Cast,
+    SwiGLU,
     Count
 };
 

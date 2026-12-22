@@ -117,6 +117,7 @@ struct KernelTable {
     KernelSlot<UnaryBackwardKernel> log_backward;
     KernelSlot<UnaryKernel> sigmoid;
     KernelSlot<UnaryKernel> silu;
+    KernelSlot<BinaryKernel> swiglu;
     KernelSlot<SoftmaxKernel> softmax;
     KernelSlot<SoftmaxBackwardKernel> softmax_backward;
     KernelSlot<BinaryKernel> greedy_sample;

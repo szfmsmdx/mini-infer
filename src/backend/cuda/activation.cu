@@ -76,19 +76,22 @@ __global__ void SiluKernel(const In* x, Out* out, std::size_t count,
     out[i] = SiluValue<Out>(x[GetNumelIndex(i, x_layout)]);
 }
 
-// 连续的 FP16/BF16 每线程处理两个元素。任一元素落入负尾部时，分别按原精度计算。
+// 任一元素落入负尾部时，分别按原精度计算。
+template <typename T, typename Pair>
+__device__ Pair SiluPairValue(Pair v) {
+    const T lower(kSiluLower<T>);
+    if (__hbge2(v, Pair(lower, lower))) {
+        const Pair one(T(1), T(1));
+        return __h2div(v, __hadd2(one, h2exp(__hneg2(v))));
+    }
+    return Pair(SiluValue<T>(v.x), SiluValue<T>(v.y));
+}
+
 template <typename T, typename Pair>
 __global__ void SiluPackedKernel(const Pair* x, Pair* out, std::size_t pairs) {
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= pairs) return;
-    const Pair v = x[i];
-    const T lower(kSiluLower<T>);
-    if (__hbge2(v, Pair(lower, lower))) {
-        const Pair one(T(1), T(1));
-        out[i] = __h2div(v, __hadd2(one, h2exp(__hneg2(v))));
-    } else {
-        out[i] = Pair(SiluValue<T>(v.x), SiluValue<T>(v.y));
-    }
+    out[i] = SiluPairValue<T>(x[i]);
 }
 
 template <typename In, typename Out>
@@ -111,6 +114,46 @@ void LaunchSilu(const Tensor& x, Tensor& out) {
         }
     }
     LaunchUnary<In, Out, SiluKernel<In, Out>>(x, out);
+}
+
+// 保留独立 SiLU 的舍入，只省去中间张量的写回和重读。
+template <typename T, typename Value>
+__global__ void SwiGLUKernel(const Value* gate, const Value* up, Value* out, std::size_t count) {
+    const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    if constexpr (std::is_same_v<T, float>) {
+        out[i] = SiluValue<float>(gate[i]) * up[i];
+    } else if constexpr (std::is_same_v<T, Value>) {
+        out[i] = __hmul(SiluValue<T>(gate[i]), up[i]);
+    } else {
+        out[i] = __hmul2(SiluPairValue<T>(gate[i]), up[i]);
+    }
+}
+
+template <typename T>
+void LaunchSwiGLU(const Tensor& gate, const Tensor& up, Tensor& out) {
+    const auto count = gate.numel();
+    if (count == 0) return;
+    constexpr unsigned threads = 256;
+    if constexpr (!std::is_same_v<T, float>) {
+        using Pair = std::conditional_t<std::is_same_v<T, __half>, __half2, __nv_bfloat162>;
+        if (count % 2 == 0 && reinterpret_cast<std::uintptr_t>(gate.data_ptr()) % alignof(Pair) == 0 &&
+            reinterpret_cast<std::uintptr_t>(up.data_ptr()) % alignof(Pair) == 0 &&
+            reinterpret_cast<std::uintptr_t>(out.data_ptr()) % alignof(Pair) == 0) {
+            const auto pairs = count / 2;
+            const auto blocks = static_cast<unsigned>((pairs - 1) / threads + 1);
+            SwiGLUKernel<T><<<blocks, threads>>>(static_cast<const Pair*>(gate.data_ptr()),
+                                                  static_cast<const Pair*>(up.data_ptr()),
+                                                  static_cast<Pair*>(out.data_ptr()), pairs);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+    const auto blocks = static_cast<unsigned>((count - 1) / threads + 1);
+    SwiGLUKernel<T><<<blocks, threads>>>(static_cast<const T*>(gate.data_ptr()),
+                                          static_cast<const T*>(up.data_ptr()),
+                                          static_cast<T*>(out.data_ptr()), count);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // Sigmoid 和 SiLU 反向共用的缩放步骤。用 FP32 导数乘上游梯度，数值范围允许时用半精度乘法。
@@ -213,6 +256,15 @@ void SiluCUDA(const Tensor& x, Tensor& out) {
         case Dtype::kInt32: LaunchSilu<std::int32_t, float>(x, out); break;
         case Dtype::kInt64: LaunchSilu<std::int64_t, float>(x, out); break;
         default: throw std::invalid_argument("silu: unsupported dtype");
+    }
+}
+
+void SwiGLUCUDA(const Tensor& gate, const Tensor& up, Tensor& out) {
+    switch (gate.dtype()) {
+        case Dtype::kFloat32: LaunchSwiGLU<float>(gate, up, out); break;
+        case Dtype::kFloat16: LaunchSwiGLU<__half>(gate, up, out); break;
+        case Dtype::kBFloat16: LaunchSwiGLU<__nv_bfloat16>(gate, up, out); break;
+        default: throw std::invalid_argument("swiglu: unsupported dtype");
     }
 }
 

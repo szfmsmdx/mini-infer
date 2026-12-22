@@ -126,6 +126,61 @@ void CheckSiluLayouts(Device device, Dtype dtype) {
     check(0, count - 1);
 }
 
+template <typename T>
+void CheckSwiGLU(Device device, Dtype dtype) {
+    const T gates[] = {T(0), T(40), T(-90), T(1.25f), T(-12), T(-0.0f), T(-1.5f), T(2)};
+    const T ups[] = {T(3), T(-2), T(8), T(-1.5f), T(5), T(-3), T(0.25f), T(7)};
+    const Tensor gate(gates, {8}, dtype, device), up(ups, {8}, dtype, device);
+    {
+        NogradNode no_grad;
+        const auto check = [&](const Tensor& g, const Tensor& u) {
+            const auto expected = (silu(g) * u).to(Device::kCPU);
+            const auto y = swiglu(g, u);
+            if (y.shape() != g.shape() || y.dtype() != dtype || y.device() != device || y.grad_node())
+                throw std::runtime_error("incorrect swiglu inference metadata");
+            const auto actual = y.to(Device::kCPU);
+            if (std::memcmp(actual.data_ptr(), expected.data_ptr(), expected.nbytes()) != 0)
+                throw std::runtime_error("swiglu differs from silu(gate) * up");
+        };
+        // 成对计算和标量路径都要保留 SiLU 写回原精度后的舍入。
+        check(gate, up);
+        const auto large_gate = gate.broadcast({8192, 8}).contiguous();
+        const auto large_up = up.broadcast({8192, 8}).contiguous();
+        check(large_gate, large_up);
+        // 超过 BF16 建表阈值，首地址错开一个元素，最后一组不足 8 个。
+        check(large_gate.reshape({65536}).narrow(0, 1, 1027), large_up.reshape({65536}).narrow(0, 1, 1027));
+        check(gate.narrow(0, 0, 6), up.narrow(0, 1, 6));
+        check(gate.narrow(0, 1, 6), up.narrow(0, 0, 6));
+        check(gate.narrow(0, 0, 7), up.narrow(0, 0, 7));
+        check(gate.reshape({2, 4}).transpose(0, 1), up.reshape({4, 2}));
+        check(gate.reshape({4, 2}), up.reshape({2, 4}).transpose(0, 1));
+    }
+
+    // gate 为 0 和 40 时，SiLU 的导数在三种精度下分别为 0.5 和 1。
+    Tensor g = gate.narrow(0, 0, 2), u = up.narrow(0, 0, 2);
+    g.requires_grad_(true);
+    u.requires_grad_(true);
+    const T upstream[] = {T(4), T(3)};
+    swiglu(g, u).backward(Tensor(upstream, {2}, dtype, device));
+    if (!g.has_grad() || !u.has_grad()) throw std::runtime_error("missing swiglu gradient");
+    const float dg[] = {6, -6}, du[] = {0, 120};
+    Near<T>(g.grad(), dg, 0);
+    Near<T>(u.grad(), du, 0);
+}
+
+void CheckSwiGLUInputs(Device device) {
+    const auto reject = [](const Tensor& gate, const Tensor& up) {
+        try { swiglu(gate, up); } catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error("swiglu accepted invalid inputs");
+    };
+    const auto x = full({2, 2}, 1, Dtype::kFloat32, device);
+    const auto integers = full({2, 2}, 1, Dtype::kInt32, device);
+    reject(x, x[0]);  // 可广播，但形状不同。
+    reject(x, x.to(Dtype::kFloat16));
+    reject(integers, integers);
+    if (device == Device::kCUDA) reject(x, x.to(Device::kCPU));
+}
+
 void CheckSiluBackwardLargeGradient(Device device) {
     const float largest = std::numeric_limits<float>::max();
     const float values[] = {-200, -200, 200, 200};
@@ -365,6 +420,10 @@ int main() {
     CheckSiluForward<BFloat16>(device, Dtype::kBFloat16, 1.6e-2);
     CheckSiluLayouts(device, Dtype::kBFloat16);
     CheckSiluLayouts(device, Dtype::kFloat16);
+    CheckSwiGLU<float>(device, Dtype::kFloat32);
+    CheckSwiGLU<Float16>(device, Dtype::kFloat16);
+    CheckSwiGLU<BFloat16>(device, Dtype::kBFloat16);
+    CheckSwiGLUInputs(device);
     CheckSiluBackwardLargeGradient(device);
     CheckHalfActivationEdges<Float16>(device, Dtype::kFloat16, 65504.0f, 1e-3f);
     CheckHalfActivationEdges<BFloat16>(device, Dtype::kBFloat16, 0x1.fep127f, 1.6e-2f);

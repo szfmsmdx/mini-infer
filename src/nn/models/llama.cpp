@@ -24,6 +24,27 @@ public:
 
 } // namespace
 
+class LlamaMLP : public Module {
+public:
+    LlamaMLP(const LlamaConfig& config, Device device)
+        : Module("LlamaMLP", {}, config.dtype) {
+        const int hidden = config.channels;
+        const int intermediate = config.intermediate_size;
+        gate_ = register_module("gate_proj", std::make_shared<Linear>(hidden, intermediate, false, device, dtype()));
+        up_ = register_module("up_proj", std::make_shared<Linear>(hidden, intermediate, false, device, dtype()));
+        down_ = register_module("down_proj", std::make_shared<Linear>(intermediate, hidden, false, device, dtype()));
+    }
+
+    Tensor forward(const Tensor& x) override {
+        const auto gate = gate_->forward(x);
+        const auto up = up_->forward(x);
+        return down_->forward(swiglu(gate, up));
+    }
+
+private:
+    std::shared_ptr<Linear> gate_, up_, down_;
+};
+
 class LlamaDecoderLayer : public Module {
 public:
     LlamaDecoderLayer(const LlamaConfig& config, int layer, Device device)
@@ -31,7 +52,6 @@ public:
         const int hidden = config.channels;
         const int q_dim = config.heads * config.head_dim;
         const int kv_dim = config.kv_width();
-        const int intermediate = config.intermediate_size;
         input_norm_ = register_module("input_layernorm", std::make_shared<RMSNorm>(hidden, config.rms_norm_eps, device, dtype()));
         post_norm_ = register_module("post_attention_layernorm", std::make_shared<RMSNorm>(hidden, config.rms_norm_eps, device, dtype()));
         auto attn = register_module("self_attn", std::make_shared<ModuleGroup>("LlamaAttention", dtype()));
@@ -39,10 +59,7 @@ public:
         k_ = attn->register_module("k_proj", std::make_shared<Linear>(hidden, kv_dim, false, device, dtype()));
         v_ = attn->register_module("v_proj", std::make_shared<Linear>(hidden, kv_dim, false, device, dtype()));
         o_ = attn->register_module("o_proj", std::make_shared<Linear>(q_dim, hidden, false, device, dtype()));
-        auto mlp = register_module("mlp", std::make_shared<ModuleGroup>("LlamaMLP", dtype()));
-        gate_ = mlp->register_module("gate_proj", std::make_shared<Linear>(hidden, intermediate, false, device, dtype()));
-        up_ = mlp->register_module("up_proj", std::make_shared<Linear>(hidden, intermediate, false, device, dtype()));
-        down_ = mlp->register_module("down_proj", std::make_shared<Linear>(intermediate, hidden, false, device, dtype()));
+        mlp_ = register_module("mlp", std::make_shared<LlamaMLP>(config, device));
     }
 
     Tensor forward(const Tensor& x, const ModelInput& input, const LlamaConfig& config) {
@@ -57,13 +74,14 @@ public:
         attention.finish();
         profile::Scope mlp(profile::Tag::MLP);
         const auto mlp_input = post_norm_->forward(h);
-        return h + down_->forward(silu(gate_->forward(mlp_input)) * up_->forward(mlp_input));
+        return h + mlp_->forward(mlp_input);
     }
 
 private:
     int layer_;
     std::shared_ptr<RMSNorm> input_norm_, post_norm_;
-    std::shared_ptr<Linear> q_, k_, v_, o_, gate_, up_, down_;
+    std::shared_ptr<Linear> q_, k_, v_, o_;
+    std::shared_ptr<LlamaMLP> mlp_;
 };
 
 Llama::Llama(LlamaConfig model_config, Device device)
