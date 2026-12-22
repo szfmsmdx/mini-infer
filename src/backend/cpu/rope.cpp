@@ -59,7 +59,7 @@ void RotateHeads(const T* input, T* output, int width, const RoPEParams& params,
     }
 }
 
-}  // namespace
+} // namespace
 
 void RoPECPU(DeviceContext&, const Tensor& q, const Tensor* k, const Tensor& position_ids,
              const RoPEParams& params, Tensor& q_out, Tensor* k_out) {

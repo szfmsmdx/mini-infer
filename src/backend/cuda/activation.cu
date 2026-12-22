@@ -69,7 +69,7 @@ __device__ Out SiluValue(In value) {
 template <typename In, typename Out>
 __global__ void SiluKernel(const In* x, Out* out, std::size_t count,
 #if __CUDA_ARCH__ >= 700
-                           __grid_constant__    // 整个 grid 共用只读布局，避免每个线程复制一份。
+                           __grid_constant__ // 整个 grid 共用只读布局，避免每个线程复制一份。
 #endif
                            const CUDALayout x_layout) {
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -144,16 +144,16 @@ void LaunchSwiGLU(const Tensor& gate, const Tensor& up, Tensor& out) {
             const auto pairs = count / 2;
             const auto blocks = static_cast<unsigned>((pairs - 1) / threads + 1);
             SwiGLUKernel<T><<<blocks, threads>>>(static_cast<const Pair*>(gate.data_ptr()),
-                                                  static_cast<const Pair*>(up.data_ptr()),
-                                                  static_cast<Pair*>(out.data_ptr()), pairs);
+                                                 static_cast<const Pair*>(up.data_ptr()),
+                                                 static_cast<Pair*>(out.data_ptr()), pairs);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
     }
     const auto blocks = static_cast<unsigned>((count - 1) / threads + 1);
     SwiGLUKernel<T><<<blocks, threads>>>(static_cast<const T*>(gate.data_ptr()),
-                                          static_cast<const T*>(up.data_ptr()),
-                                          static_cast<T*>(out.data_ptr()), count);
+                                         static_cast<const T*>(up.data_ptr()),
+                                         static_cast<T*>(out.data_ptr()), count);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -373,10 +373,17 @@ void SiluCUDA(const Tensor& x, Tensor& out) {
 
 void SwiGLUCUDA(const Tensor& gate, const Tensor& up, Tensor& out) {
     switch (gate.dtype()) {
-        case Dtype::kFloat32: LaunchSwiGLU<float>(gate, up, out); break;
-        case Dtype::kFloat16: LaunchSwiGLU<__half>(gate, up, out); break;
-        case Dtype::kBFloat16: LaunchSwiGLU<__nv_bfloat16>(gate, up, out); break;
-        default: throw std::invalid_argument("swiglu: unsupported dtype");
+    case Dtype::kFloat32:
+        LaunchSwiGLU<float>(gate, up, out);
+        break;
+    case Dtype::kFloat16:
+        LaunchSwiGLU<__half>(gate, up, out);
+        break;
+    case Dtype::kBFloat16:
+        LaunchSwiGLU<__nv_bfloat16>(gate, up, out);
+        break;
+    default:
+        throw std::invalid_argument("swiglu: unsupported dtype");
     }
 }
 
@@ -389,8 +396,8 @@ void GateUpSwiGLUCUDA(const Tensor& x, const Tensor& gate_weight, const Tensor& 
     const dim3 block(32, 4);
     if (m == 1) {
         GateUpGemv<<<n / 4, block>>>(reinterpret_cast<const __nv_bfloat162*>(a),
-                                    reinterpret_cast<const __nv_bfloat162*>(gate),
-                                    reinterpret_cast<const __nv_bfloat162*>(up), y, k / 2);
+                                     reinterpret_cast<const __nv_bfloat162*>(gate),
+                                     reinterpret_cast<const __nv_bfloat162*>(up), y, k / 2);
     } else if (m <= 8) {
         GateUpProjection<8, 4><<<n / 16, block>>>(a, gate, up, y, m, k, n);
     } else if (m <= 16) {

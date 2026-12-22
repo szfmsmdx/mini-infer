@@ -15,6 +15,6 @@ Tensor packed_rope(const Tensor& x, int heads, const Tensor& position_ids,
 
 // Q/K 共用位置和头宽。heads 是 Q 头数，K 的头数由列数推得。
 std::pair<Tensor, Tensor> packed_rope(const Tensor& q, const Tensor& k, int heads, const Tensor& position_ids,
-                                     float base = 10000.0f, bool interleaved = true);
+                                      float base = 10000.0f, bool interleaved = true);
 
 }  // namespace mtensor

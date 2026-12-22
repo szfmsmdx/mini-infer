@@ -54,7 +54,8 @@ inline bool HasAVX2() {
 #ifndef _MSC_VER
 __attribute__((target("avx2")))
 #endif
-inline __m256 WidenBF16x8(__m128i bits) {
+inline __m256
+WidenBF16x8(__m128i bits) {
     return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
 }
 
@@ -62,7 +63,8 @@ inline __m256 WidenBF16x8(__m128i bits) {
 #ifndef _MSC_VER
 __attribute__((target("avx2")))
 #endif
-inline __m128i NarrowBF16x8(__m256 value) {
+inline __m128i
+NarrowBF16x8(__m256 value) {
     const auto bits = _mm256_castps_si256(value);
     const auto high = _mm256_srli_epi32(bits, 16);
     const auto odd = _mm256_and_si256(high, _mm256_set1_epi32(1));

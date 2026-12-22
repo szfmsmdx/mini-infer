@@ -92,7 +92,7 @@ __device__ T Calculate(T a, T b) {
 template <typename T, Op op>
 __global__ void ElementwiseKernel(const T* a, const T* b, T* out, int numel,
 #if __CUDA_ARCH__ >= 700
-                                  __grid_constant__    // 整个 grid 共用只读布局，避免每个线程复制一份。
+                                  __grid_constant__ // 整个 grid 共用只读布局，避免每个线程复制一份。
 #endif
                                   const CUDALayout a_layout,
 #if __CUDA_ARCH__ >= 700

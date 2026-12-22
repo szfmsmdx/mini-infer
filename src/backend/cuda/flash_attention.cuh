@@ -387,4 +387,4 @@ __global__ void FlashPrefill64(const T* q, const T* k, const T* v, const std::in
     }
 }
 
-}  // namespace mtensor
+} // namespace mtensor

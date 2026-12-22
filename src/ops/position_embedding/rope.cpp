@@ -62,7 +62,7 @@ void CheckPositions(const Tensor& x, const Tensor& position_ids) {
     CheckSameDevice(x, position_ids, "packed_rope: positions and input must be on the same device");
 }
 
-}  // namespace
+} // namespace
 
 Tensor rope(const Tensor& x, int heads, float base, int pos_offset) {
     profile::Scope trace(profile::Tag::Rope);
@@ -81,7 +81,7 @@ Tensor packed_rope(const Tensor& x, int heads, const Tensor& position_ids, float
 }
 
 std::pair<Tensor, Tensor> packed_rope(const Tensor& q, const Tensor& k, int heads, const Tensor& position_ids,
-                                     float base, bool interleaved) {
+                                      float base, bool interleaved) {
     profile::Scope trace(profile::Tag::PackedRope);
     const int head_width = CheckRoPE(q, heads, base);
     CheckPositions(q, position_ids);

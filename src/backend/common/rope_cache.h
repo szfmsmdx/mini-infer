@@ -22,4 +22,4 @@ struct RoPECache {
     }
 };
 
-}  // namespace mtensor
+} // namespace mtensor

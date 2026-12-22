@@ -18,4 +18,4 @@ __device__ __forceinline__ void MmaBF16(float (&s)[4], uint4 lo, uint4 hi, uint4
 }
 #endif
 
-}  // namespace mtensor
+} // namespace mtensor

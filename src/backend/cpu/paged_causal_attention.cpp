@@ -32,9 +32,10 @@ __declspec(noinline)
 #else
 __attribute__((target("avx2")))
 #endif
-void PagedHead64AVX2(const T* query, float* const* pages, std::size_t page_offset,
-                     std::size_t block_size, std::size_t kv_channels, std::size_t visible,
-                     float scale, float* scores, T* output) {
+void
+PagedHead64AVX2(const T* query, float* const* pages, std::size_t page_offset,
+                std::size_t block_size, std::size_t kv_channels, std::size_t visible,
+                float scale, float* scores, T* output) {
     float x[64];
     std::transform(query, query + 64, x, cpu::Load<T>);
     float maximum = -std::numeric_limits<float>::infinity();
@@ -82,7 +83,7 @@ void PagedHead64AVX2(const T* query, float* const* pages, std::size_t page_offse
 }
 #endif
 
-}  // namespace
+} // namespace
 
 void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                              const PagedAttentionParams& params, Tensor& output) {
@@ -195,4 +196,4 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
     });
 }
 
-}  // namespace mtensor
+} // namespace mtensor

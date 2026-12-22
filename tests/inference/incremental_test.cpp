@@ -537,7 +537,8 @@ void CheckPagedPV(Device device, Dtype dtype) {
         return Tensor(data.data(), {rows, cols}, Dtype::kFloat32, device).to(dtype);
     };
     const auto output = paged_causal_attention(matrix(q, channels), matrix(k, kv), matrix(v, kv), heads, input, 0)
-                            .to(Dtype::kFloat32).to(Device::kCPU);
+                            .to(Dtype::kFloat32)
+                            .to(Device::kCPU);
     const auto* y = static_cast<const float*>(output.data_ptr());
     const auto* last = y + (rows - 1) * channels;
     Check(std::abs(last[0] + 1.0f / 8192) < 1e-6f, "PV lost probability residual");

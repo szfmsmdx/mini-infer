@@ -106,10 +106,7 @@ void RegisterCPUKernels(KernelTable& table) {
         +[](DeviceContext&, const Tensor& x, Tensor& out) { SigmoidCPU(x, out); });
     table.silu.register_fn(Device::kCPU,
         +[](DeviceContext&, const Tensor& x, Tensor& out) { SiluCPU(x, out); });
-    table.swiglu.register_fn(Device::kCPU,
-        +[](DeviceContext&, const Tensor& gate, const Tensor& up, Tensor& out) {
-            SwiGLUCPU(gate, up, out);
-        });
+    table.swiglu.register_fn(Device::kCPU, +[](DeviceContext&, const Tensor& gate, const Tensor& up, Tensor& out) { SwiGLUCPU(gate, up, out); });
     table.sigmoid_backward.register_fn(Device::kCPU,
         +[](DeviceContext&, const Tensor& x, const Tensor& grad, Tensor& dx) {
             SigmoidBackwardCPU(x, grad, dx);

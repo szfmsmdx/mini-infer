@@ -45,7 +45,7 @@ __global__ void WriteBlockKV(const T* k, const T* v, PagedAttentionParams params
 // 每组同时读一行的 8 个相邻列，在线维护自己的 softmax 和加权输出。
 template <typename T>
 __global__ void PagedAttentionWarp64(const T* q, PagedAttentionParams params,
-                                      int kv_channels, int heads, std::size_t count, T* output) {
+                                     int kv_channels, int heads, std::size_t count, T* output) {
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.y + threadIdx.y;
     if (i >= count) return;
     const auto block_start = params.block_starts[i / heads];
@@ -94,7 +94,7 @@ __global__ void PagedAttentionWarp64(const T* q, PagedAttentionParams params,
 // 只在整批都能直接读取当前 K/V 时走 Flash，否则由分页 warp 读取历史。
 template <typename T>
 bool LaunchFlashPrefill64(const T* q, const T* k, const T* v, const PagedAttentionParams& params,
-                         int count, int heads, int kv_channels, T* output) {
+                          int count, int heads, int kv_channels, T* output) {
     if (params.has_history || count < 16 || heads > 65535 || reinterpret_cast<std::uintptr_t>(q) % 32 != 0 ||
         reinterpret_cast<std::uintptr_t>(k) % 32 != 0 || reinterpret_cast<std::uintptr_t>(v) % 16 != 0) {
         return false;
@@ -167,7 +167,7 @@ __global__ void PagedCausalAttentionKernel(const T* q, PagedAttentionParams para
     for (int col = 0; col < head_width; ++col) out[col] /= denominator;
 }
 
-}  // namespace
+} // namespace
 
 void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                               const PagedAttentionParams& params, Tensor& output) {
@@ -201,4 +201,4 @@ void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, 
     });
 }
 
-}  // namespace mtensor
+} // namespace mtensor

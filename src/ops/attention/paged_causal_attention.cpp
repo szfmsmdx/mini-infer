@@ -90,7 +90,7 @@ AttentionCache SnapshotHistory(const ModelInputItem& item, const Tensor& key,
     return cache;
 }
 
-}  // namespace
+} // namespace
 
 Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                               const ModelInput& input, int layer) {
@@ -143,4 +143,4 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     return output;
 }
 
-}  // namespace mtensor
+} // namespace mtensor

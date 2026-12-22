@@ -105,14 +105,8 @@ void RegisterCUDAKernels(KernelTable& table) {
         +[](DeviceContext&, const Tensor& x, Tensor& out) { SigmoidCUDA(x, out); });
     table.silu.register_fn(Device::kCUDA,
         +[](DeviceContext&, const Tensor& x, Tensor& out) { SiluCUDA(x, out); });
-    table.swiglu.register_fn(Device::kCUDA,
-        +[](DeviceContext&, const Tensor& gate, const Tensor& up, Tensor& out) {
-            SwiGLUCUDA(gate, up, out);
-        });
-    table.gate_up_swiglu.register_fn(Device::kCUDA,
-        +[](DeviceContext&, const Tensor& x, const Tensor& gate_weight, const Tensor& up_weight, Tensor& out) {
-            GateUpSwiGLUCUDA(x, gate_weight, up_weight, out);
-        });
+    table.swiglu.register_fn(Device::kCUDA, +[](DeviceContext&, const Tensor& gate, const Tensor& up, Tensor& out) { SwiGLUCUDA(gate, up, out); });
+    table.gate_up_swiglu.register_fn(Device::kCUDA, +[](DeviceContext&, const Tensor& x, const Tensor& gate_weight, const Tensor& up_weight, Tensor& out) { GateUpSwiGLUCUDA(x, gate_weight, up_weight, out); });
     table.sigmoid_backward.register_fn(Device::kCUDA,
         +[](DeviceContext&, const Tensor& x, const Tensor& grad, Tensor& dx) {
             SigmoidBackwardCUDA(x, grad, dx);

@@ -57,8 +57,7 @@ json PackedRoPE(Device device, bool interleaved, Dtype dtype = Dtype::kFloat32) 
         throw std::runtime_error("packed RoPE output or gradient metadata mismatch");
     }
     // PyTorch 参考按两段的起始位置独立计算。
-    return {{"dtype", dtype_name(dtype)}, {"interleaved", interleaved}, {"offsets", {0, 2, 5}}, {"positions", {5, 0}},
-            {"input", Values(x)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dx", Values(dx)}};
+    return {{"dtype", dtype_name(dtype)}, {"interleaved", interleaved}, {"offsets", {0, 2, 5}}, {"positions", {5, 0}}, {"input", Values(x)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dx", Values(dx)}};
 }
 
 json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dtype dtype = Dtype::kFloat32) {

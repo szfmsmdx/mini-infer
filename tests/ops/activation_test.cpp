@@ -171,12 +171,16 @@ void CheckSwiGLU(Device device, Dtype dtype) {
 
 void CheckSwiGLUInputs(Device device) {
     const auto reject = [](const Tensor& gate, const Tensor& up) {
-        try { swiglu(gate, up); } catch (const std::invalid_argument&) { return; }
+        try {
+            swiglu(gate, up);
+        } catch (const std::invalid_argument&) {
+            return;
+        }
         throw std::runtime_error("swiglu accepted invalid inputs");
     };
     const auto x = full({2, 2}, 1, Dtype::kFloat32, device);
     const auto integers = full({2, 2}, 1, Dtype::kInt32, device);
-    reject(x, x[0]);  // 可广播，但形状不同。
+    reject(x, x[0]); // 可广播，但形状不同。
     reject(x, x.to(Dtype::kFloat16));
     reject(integers, integers);
     if (device == Device::kCUDA) reject(x, x.to(Device::kCPU));
@@ -230,7 +234,11 @@ void CheckGateUpSwiGLU(Device device) {
     }
 
     const auto reject = [&](const Tensor& a, const Tensor& b, const Tensor& c) {
-        try { gate_up_swiglu(a, b, c); } catch (const std::invalid_argument&) { return; }
+        try {
+            gate_up_swiglu(a, b, c);
+        } catch (const std::invalid_argument&) {
+            return;
+        }
         throw std::runtime_error("gate_up_swiglu accepted invalid inputs");
     };
     reject(x[0], gate, up);

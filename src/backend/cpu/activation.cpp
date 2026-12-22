@@ -119,7 +119,8 @@ __declspec(noinline)
 #else
 __attribute__((target("avx2")))
 #endif
-void SwiGLUBF16x8(const SiluCache& cache, const BFloat16* gate, const BFloat16* up, BFloat16* out) {
+void
+SwiGLUBF16x8(const SiluCache& cache, const BFloat16* gate, const BFloat16* up, BFloat16* out) {
     std::uint16_t activated[8];
     for (int i = 0; i < 8; ++i) activated[i] = cache.lookup(gate[i]).bits;
     const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(activated));
@@ -130,7 +131,7 @@ void SwiGLUBF16x8(const SiluCache& cache, const BFloat16* gate, const BFloat16* 
 #endif
 
 void SwiGLUFromTable(const SiluCache& cache, const BFloat16* gate, const BFloat16* up,
-                    BFloat16* out, std::ptrdiff_t count) {
+                     BFloat16* out, std::ptrdiff_t count) {
 #ifdef MINI_INFER_X86_AVX2
     const bool vectorize = cpu::HasAVX2();
 #endif
@@ -228,7 +229,9 @@ void SiluCPU(const Tensor& x, Tensor& out) {
     switch (x.dtype()) {
         case Dtype::kFloat32: SiluTypedCPU<float, float>(x, out); break;
         case Dtype::kFloat16: SiluTypedCPU<Float16, Float16>(x, out); break;
-        case Dtype::kBFloat16: SiluBF16CPU(x, out); break;
+        case Dtype::kBFloat16:
+            SiluBF16CPU(x, out);
+            break;
         case Dtype::kInt8: SiluTypedCPU<std::int8_t, float>(x, out); break;
         case Dtype::kUInt8: SiluTypedCPU<std::uint8_t, float>(x, out); break;
         case Dtype::kInt16: SiluTypedCPU<std::int16_t, float>(x, out); break;
