@@ -13,8 +13,8 @@ namespace mtensor {
 void GreedySampleCUDA(DeviceContext& context, const Tensor& logits, const Tensor& rows, Tensor& token_ids);
 void EmbeddingCUDA(const Tensor& weight, const Tensor& indices, Tensor& output);
 void EmbeddingGradCUDA(const Tensor& grad, const Tensor& indices, Tensor& weight_grad);
-void RoPECUDA(DeviceContext&, const Tensor& x, int head_width, float base, bool inverse,
-              int pos_offset, const Tensor& position_ids, bool interleaved, Tensor& output);
+void RoPECUDA(DeviceContext&, const Tensor& q, const Tensor* k, const Tensor& position_ids,
+              const RoPEParams& params, Tensor& q_out, Tensor* k_out);
 void CrossEntropyCUDA(const Tensor& logits, const Tensor& targets, Tensor& row_losses);
 void CrossEntropyBackwardCUDA(const Tensor& logits, const Tensor& targets,
                               const Tensor& grad, Tensor& logits_grad);

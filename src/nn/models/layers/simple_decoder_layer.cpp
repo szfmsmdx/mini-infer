@@ -45,8 +45,7 @@ Tensor SimpleDecoderLayer::forward(const Tensor& x, const ModelInput& input) {
     profile::Scope attn(profile::Tag::Attention);
     const Tensor attention_input = attention_norm_->forward(x);
     const auto& position_ids = input.position_ids(x.device());
-    const Tensor q = packed_rope(q_->forward(attention_input), heads_, position_ids);
-    const Tensor k = packed_rope(k_->forward(attention_input), heads_, position_ids);
+    const auto [q, k] = packed_rope(q_->forward(attention_input), k_->forward(attention_input), heads_, position_ids);
     const Tensor v = v_->forward(attention_input);
     const Tensor attention = paged_causal_attention(q, k, v, heads_, input, kv_cache_slot_);
     const Tensor residual = x + attention_projection_->forward(attention);

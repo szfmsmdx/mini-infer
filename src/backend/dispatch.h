@@ -54,7 +54,19 @@ using MeanBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&
 using ExtremaKernel = void (*)(DeviceContext&, const Tensor&, Tensor&, std::size_t, bool);
 using ExtremaBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
                                        const Tensor&, Tensor&, std::size_t);
-using RoPEKernel = void (*)(DeviceContext&, const Tensor&, int, float, bool, int, const Tensor&, bool, Tensor&);
+
+struct RoPEParams {
+    int head_width;
+    float base;
+    bool interleaved;
+    int pos_offset = 0;
+    bool inverse = false;
+};
+
+// 单张量旋转和反向只传 Q，K 输入、输出同时为空。
+using RoPEKernel = void (*)(DeviceContext&, const Tensor& q, const Tensor* k, const Tensor& position_ids,
+                            const RoPEParams&, Tensor& q_out, Tensor* k_out);
+
 using TernaryBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
                                         const Tensor&, Tensor&);
 using AttentionKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&,

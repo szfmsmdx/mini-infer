@@ -356,7 +356,8 @@ void CheckPagedBatchForward(Device device) {
 }
 
 void CheckPackedRoPE(Device device, Dtype dtype, bool interleaved) {
-    constexpr int heads = 2, channels = heads * 64;
+    constexpr int q_heads = 4, kv_heads = 2, width = 64;
+    constexpr int heads = q_heads + kv_heads, channels = heads * width;
     constexpr float base = 100000.0f;
     // 首次 prefill、decode 和续算 prefill 混排；RoPE 只需要位置，不需要 KV 页。
     const std::vector<ModelInputItem> batch{
@@ -393,16 +394,41 @@ void CheckPackedRoPE(Device device, Dtype dtype, bool interleaved) {
         start += count;
     }
 
+    // 将 [K | Q] 拆成两个非连续视图，融合旋转应与一次旋转全部头一致。
+    const auto query = [](const Tensor& t) { return t.narrow(1, kv_heads * width, q_heads * width); };
+    const auto key = [](const Tensor& t) { return t.narrow(1, 0, kv_heads * width); };
+    auto q = query(x.detach()), k = key(x.detach());
+    q.requires_grad_(true);
+    k.requires_grad_(true);
+    const auto [rotated_q, rotated_k] = packed_rope(q, k, q_heads, ids, base, interleaved);
+    CheckNear(rotated_q.to(Dtype::kFloat32), query(output).to(Dtype::kFloat32), "fused RoPE Q");
+    CheckNear(rotated_k.to(Dtype::kFloat32), key(output).to(Dtype::kFloat32), "fused RoPE K");
+    RunBackward(rotated_q, query(upstream));
+    Check(!k.has_grad(), "Q backward must not write the K gradient");
+    RunBackward(rotated_k, key(upstream));
+    CheckNear(q.grad().to(Dtype::kFloat32), query(x.grad()).to(Dtype::kFloat32), "fused RoPE Q gradient");
+    CheckNear(k.grad().to(Dtype::kFloat32), key(x.grad()).to(Dtype::kFloat32), "fused RoPE K gradient");
+
+    CheckThrows<std::invalid_argument>([&] { packed_rope(q, k.narrow(0, 0, 5), q_heads, ids); }, "RoPE K row count");
+    CheckThrows<std::invalid_argument>([&] { packed_rope(q, k.narrow(1, 0, width - 2), q_heads, ids); },
+                                       "RoPE K must contain whole heads");
+    const auto other = dtype == Dtype::kFloat32 ? Dtype::kBFloat16 : Dtype::kFloat32;
+    CheckThrows<std::invalid_argument>([&] { packed_rope(q, k.to(other), q_heads, ids); }, "RoPE K dtype");
+
     // 独立的位置向量也可以是非连续视图；反向需检查原存储而不是连续副本的版本。
     const auto rotated = packed_rope(x, heads, ids, base, interleaved);
     CheckNear(rotated.to(Dtype::kFloat32), output.to(Dtype::kFloat32), "strided RoPE positions");
+    const auto key_only = packed_rope(q.detach(), k, q_heads, ids, base, interleaved);
+    Check(!key_only.first.grad_node() && key_only.second.grad_node(), "only K needs a RoPE gradient");
     storage.zero_();
     CheckThrows<std::logic_error>([&] { RunBackward(rotated, upstream); }, "modified RoPE positions");
+    CheckThrows<std::logic_error>([&] { RunBackward(key_only.second, key(upstream)); }, "modified fused RoPE positions");
     CheckThrows<std::invalid_argument>([&] { packed_rope(x, heads, ids.narrow(0, 0, 5)); }, "missing RoPE position");
     CheckThrows<std::invalid_argument>([&] { packed_rope(x, heads, ids.unsqueeze(0)); }, "RoPE positions must be a vector");
     CheckThrows<std::invalid_argument>([&] { packed_rope(x, heads, ids.to(Dtype::kFloat32)); }, "RoPE positions must be Int32");
     if (device == Device::kCUDA) {
         CheckThrows<std::invalid_argument>([&] { packed_rope(x, heads, ids.to(Device::kCPU)); }, "RoPE position device");
+        CheckThrows<std::invalid_argument>([&] { packed_rope(q, k.to(Device::kCPU), q_heads, ids); }, "RoPE K device");
     }
 }
 
@@ -588,8 +614,8 @@ void CheckPagedBackward(Device device) {
                                        "same-batch KV sharing must not record gradients");
 
     paged_causal_attention(prefix_k, prefix_k, prefix_v, 2, prefix, 0);
-    const Tensor output = paged_causal_attention(packed_rope(q, 2, positions), packed_rope(k, 2, positions),
-                                                 v, 2, input, 0);
+    const auto [rotated_q, rotated_k] = packed_rope(q, k, 2, positions);
+    const Tensor output = paged_causal_attention(rotated_q, rotated_k, v, 2, input, 0);
 
     // 原物理页可以被覆盖，反向应使用前向读过的历史 KV。
     paged_causal_attention(prefix_k, prefix_v, prefix_k, 2, prefix, 0);

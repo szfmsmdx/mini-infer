@@ -50,11 +50,8 @@ public:
         profile::Scope attention(profile::Tag::Attention);
         const auto normalized = input_norm_->forward(x);
         const auto& position_ids = input.position_ids(x.device());
-        const auto rotate = [&](const Tensor& projected, int heads) {
-            return packed_rope(projected, heads, position_ids, config.rope_theta, config.rope_interleaved);
-        };
-        const auto q = rotate(q_->forward(normalized), config.heads);
-        const auto k = rotate(k_->forward(normalized), config.num_key_value_heads);
+        const auto [q, k] = packed_rope(q_->forward(normalized), k_->forward(normalized), config.heads,
+                                        position_ids, config.rope_theta, config.rope_interleaved);
         const auto v = v_->forward(normalized);
         const auto h = x + o_->forward(paged_causal_attention(q, k, v, config.heads, input, layer_));
         attention.finish();

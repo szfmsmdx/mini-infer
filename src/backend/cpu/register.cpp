@@ -11,8 +11,8 @@ namespace mtensor {
 void GreedySampleCPU(DeviceContext&, const Tensor& logits, const Tensor& rows, Tensor& token_ids);
 void EmbeddingCPU(const Tensor& weight, const Tensor& indices, Tensor& output);
 void EmbeddingGradCPU(const Tensor& grad, const Tensor& indices, Tensor& weight_grad);
-void RoPECPU(DeviceContext&, const Tensor& x, int head_width, float base, bool inverse,
-             int pos_offset, const Tensor& position_ids, bool interleaved, Tensor& output);
+void RoPECPU(DeviceContext&, const Tensor& q, const Tensor* k, const Tensor& position_ids,
+             const RoPEParams& params, Tensor& q_out, Tensor* k_out);
 void CrossEntropyCPU(const Tensor& logits, const Tensor& targets, Tensor& row_losses);
 void CrossEntropyBackwardCPU(const Tensor& logits, const Tensor& targets, const Tensor& grad, Tensor& dx);
 void CausalAttentionCPU(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
