@@ -45,7 +45,11 @@ void LaunchSigmoid(const Tensor& x, Tensor& out) {
 // 半精度 SiLU 直接计算 x / (1 + exp(-x))，避免先把 sigmoid(x) 舍入再乘 x。
 // x 过小时 exp(-x) 可能溢出，改用 exp(x) 计算负半轴的等价式。
 template <typename In, typename Out>
-__global__ void SiluKernel(const In* x, Out* out, std::size_t count, CUDALayout x_layout) {
+__global__ void SiluKernel(const In* x, Out* out, std::size_t count,
+#if __CUDA_ARCH__ >= 700
+                           __grid_constant__    // 整个 grid 共用只读布局，避免每个线程复制一份。
+#endif
+                           const CUDALayout x_layout) {
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const auto xi = GetNumelIndex(i, x_layout);

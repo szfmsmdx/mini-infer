@@ -91,7 +91,14 @@ __device__ T Calculate(T a, T b) {
 // 每个线程写一个连续输出元素，按各自的布局读取输入，支持广播和转置视图。
 template <typename T, Op op>
 __global__ void ElementwiseKernel(const T* a, const T* b, T* out, int numel,
-                                  CUDALayout a_layout, CUDALayout b_layout) {
+#if __CUDA_ARCH__ >= 700
+                                  __grid_constant__    // 整个 grid 共用只读布局，避免每个线程复制一份。
+#endif
+                                  const CUDALayout a_layout,
+#if __CUDA_ARCH__ >= 700
+                                  __grid_constant__
+#endif
+                                  const CUDALayout b_layout) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= numel) return;
     const T av = a[GetNumelIndex(idx, a_layout)];
