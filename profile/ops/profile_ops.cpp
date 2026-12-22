@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -89,10 +90,12 @@ void PackedRoPE(const Config& config) {
     }
     const int batch = shape[0], tokens = shape[1], heads = shape[2];
     std::mt19937 rng(42);
-    const Tensor x = Matrix(Product(batch, tokens), Product(heads, shape[3]), config.dtype, rng);
-    std::vector<int> offsets{0}, positions(batch, 0);
-    for (int i = 0; i < batch; ++i) offsets.push_back(offsets.back() + tokens);
-    Replay(config, [&] { return packed_rope(x, heads, offsets, positions, 10000.0f, /*interleaved=*/false); });
+    const int rows = Product(batch, tokens);
+    const Tensor x = Matrix(rows, Product(heads, shape[3]), config.dtype, rng);
+    std::vector<std::int32_t> positions(rows);
+    for (int row = 0; row < rows; ++row) positions[row] = row % tokens;
+    const Tensor position_ids(positions.data(), {rows}, Dtype::kInt32, kDevice);
+    Replay(config, [&] { return packed_rope(x, heads, position_ids, 10000.0f, /*interleaved=*/false); });
 }
 
 void PagedAttention(const Config& config) {

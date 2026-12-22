@@ -2,7 +2,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "mini_infer/nn/models/llama.h"
 #include "core/profiler/profiler.h"
@@ -46,13 +45,13 @@ public:
         down_ = mlp->register_module("down_proj", std::make_shared<Linear>(intermediate, hidden, false, device, dtype()));
     }
 
-    Tensor forward(const Tensor& x, const ModelInput& input, const std::vector<int>& positions,
-                   const LlamaConfig& config) {
+    Tensor forward(const Tensor& x, const ModelInput& input, const LlamaConfig& config) {
         profile::Context layer(layer_);
         profile::Scope attention(profile::Tag::Attention);
         const auto normalized = input_norm_->forward(x);
+        const auto& position_ids = input.position_ids(x.device());
         const auto rotate = [&](const Tensor& projected, int heads) {
-            return packed_rope(projected, heads, input.cu_seqlens_q(), positions, config.rope_theta, config.rope_interleaved);
+            return packed_rope(projected, heads, position_ids, config.rope_theta, config.rope_interleaved);
         };
         const auto q = rotate(q_->forward(normalized), config.heads);
         const auto k = rotate(k_->forward(normalized), config.num_key_value_heads);
@@ -90,10 +89,7 @@ Tensor Llama::forward(const ModelInput& input, bool last_only, Tensor* logits_ou
     profile::Scope trace(profile::Tag::Forward);
     const auto& config = static_cast<const LlamaConfig&>(this->config());
     auto x = embed_tokens_->forward(input.pack_ids(embed_tokens_->weight().device(), config.context_length));
-    std::vector<int> positions;
-    positions.reserve(input.batches().size());
-    for (const auto& batch : input.batches()) positions.push_back(static_cast<int>(batch.kv_len()));
-    for (const auto& layer : layers_) x = layer->forward(x, input, positions, config);
+    for (const auto& layer : layers_) x = layer->forward(x, input, config);
     if (last_only) x = last_token_rows(x, input);
     x = norm_->forward(x);
     profile::Scope head(profile::Tag::LMHead);

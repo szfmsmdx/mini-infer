@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <stdexcept>
@@ -113,12 +114,17 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     const bool record_grad = ShouldRecordGrad({&q, &k, &v}, q.dtype());
     const auto block_size = input.validate_blocks(record_grad);
     const auto layer_offset = static_cast<std::size_t>(layer) * 2 * block_size * k.size(1);
+    const auto& position_ids = input.position_ids(q.device());
+    const auto [blocks, block_starts] = input.block_tables(q.device());
+    const PagedAttentionParams params{
+        blocks, block_starts, static_cast<const std::int32_t*>(position_ids.data_ptr()), block_size, layer_offset,
+        static_cast<int>(input.batches().size()), input.max_kv_len(), input.has_history(), input.profile_block_size() != 0};
 
     // D64 在寄存器中完成 FP32 累加，直接写回 Q 的类型；通用路径用输出作 FP32 暂存。
     Tensor output(q.shape(), head_dim == 64 ? q.dtype() : Dtype::kFloat32, q.device());
     const Tensor packed_q = Packed(q), packed_k = Packed(k), packed_v = Packed(v);
     GetKernelTable().paged_causal_attention.call(q.device(), "paged_causal_attention",
-                                                 packed_q, packed_k, packed_v, heads, input, block_size, layer_offset, output);
+                                                 packed_q, packed_k, packed_v, heads, params, output);
     if (output.dtype() != q.dtype()) output = output.to(q.dtype());
     if (record_grad) {
         auto node = std::make_shared<PagedCausalAttentionNode>();

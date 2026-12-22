@@ -1,8 +1,6 @@
-#include <cstddef>
 #include <limits>
 #include <memory>
 #include <stdexcept>
-#include <vector>
 
 #include "mini_infer/nn/models/layers/simple_decoder_layer.h"
 #include "core/profiler/profiler.h"
@@ -41,19 +39,14 @@ SimpleDecoderLayer::SimpleDecoderLayer(int channels, int heads, float norm_eps, 
 
 Tensor SimpleDecoderLayer::forward(const Tensor& x, const ModelInput& input) {
     profile::Context layer(kv_cache_slot_);
-    const auto& offsets = input.cu_seqlens_q();
-    if (x.dim() != 2 || x.size(0) != offsets.back()) {
+    if (x.dim() != 2 || x.size(0) != input.cu_seqlens_q().back()) {
         throw std::invalid_argument("SimpleDecoderLayer expects [total_tokens, channels] for paged input");
     }
     profile::Scope attn(profile::Tag::Attention);
     const Tensor attention_input = attention_norm_->forward(x);
-    std::vector<int> positions;
-    positions.reserve(input.batches().size());
-    for (const auto& item : input.batches()) {
-        positions.push_back(static_cast<int>(item.kv_len()));
-    }
-    const Tensor q = packed_rope(q_->forward(attention_input), heads_, offsets, positions);
-    const Tensor k = packed_rope(k_->forward(attention_input), heads_, offsets, positions);
+    const auto& position_ids = input.position_ids(x.device());
+    const Tensor q = packed_rope(q_->forward(attention_input), heads_, position_ids);
+    const Tensor k = packed_rope(k_->forward(attention_input), heads_, position_ids);
     const Tensor v = v_->forward(attention_input);
     const Tensor attention = paged_causal_attention(q, k, v, heads_, input, kv_cache_slot_);
     const Tensor residual = x + attention_projection_->forward(attention);

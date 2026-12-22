@@ -45,10 +45,10 @@ std::vector<float> Values(const Tensor& tensor) {
 json PackedRoPE(Device device, bool interleaved, Dtype dtype = Dtype::kFloat32) {
     Tensor x = Matrix(5, 7, device).to(dtype);
     x.requires_grad_(true);
-    const std::vector<int> offsets{0, 2, 5};
-    const std::vector<int> positions{5, 0};
+    const std::int32_t positions[] = {5, 6, 0, 1, 2};
+    const Tensor position_ids(positions, {5}, Dtype::kInt32, device);
     const Tensor upstream = Matrix(5, 9, device).to(dtype);
-    const Tensor output = packed_rope(x, kHeads, offsets, positions, 10000.0f, interleaved);
+    const Tensor output = packed_rope(x, kHeads, position_ids, 10000.0f, interleaved);
     RunBackward(output, upstream);
     const Tensor dx = x.grad();
     if (output.dtype() != dtype || dx.dtype() != dtype ||
@@ -56,7 +56,9 @@ json PackedRoPE(Device device, bool interleaved, Dtype dtype = Dtype::kFloat32) 
         output.shape() != x.shape() || dx.shape() != x.shape()) {
         throw std::runtime_error("packed RoPE output or gradient metadata mismatch");
     }
-    return {{"dtype", dtype_name(dtype)}, {"interleaved", interleaved}, {"offsets", offsets}, {"positions", positions}, {"input", Values(x)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dx", Values(dx)}};
+    // PyTorch 参考按两段的起始位置独立计算。
+    return {{"dtype", dtype_name(dtype)}, {"interleaved", interleaved}, {"offsets", {0, 2, 5}}, {"positions", {5, 0}},
+            {"input", Values(x)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dx", Values(dx)}};
 }
 
 json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dtype dtype = Dtype::kFloat32) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -10,7 +11,6 @@
 namespace mtensor {
 
 class DeviceContext;
-class ModelInput;
 class Tensor;
 DeviceContext& GetDeviceContext(Device device);
 
@@ -54,7 +54,7 @@ using MeanBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&
 using ExtremaKernel = void (*)(DeviceContext&, const Tensor&, Tensor&, std::size_t, bool);
 using ExtremaBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
                                        const Tensor&, Tensor&, std::size_t);
-using RoPEKernel = void (*)(DeviceContext&, const Tensor&, int, float, bool, int, bool, Tensor&);
+using RoPEKernel = void (*)(DeviceContext&, const Tensor&, int, float, bool, int, const Tensor&, bool, Tensor&);
 using TernaryBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
                                         const Tensor&, Tensor&);
 using AttentionKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&,
@@ -62,8 +62,22 @@ using AttentionKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, c
 using AttentionBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&,
                                          int, const Tensor&, const Tensor&, int,
                                          const Tensor&, const Tensor&, Tensor&, Tensor&, Tensor&);
+
+// 指针借用当前设备的批次数据，后端只负责寻址和计算。
+struct PagedAttentionParams {
+    float* const* blocks;
+    const std::size_t* block_starts;
+    const std::int32_t* position_ids;
+    std::size_t block_size;
+    std::size_t layer_offset;
+    int batch_size;
+    int max_kv_len;
+    bool has_history;
+    bool profile;
+};
+
 using PagedAttentionKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&, int,
-                                      const ModelInput&, std::size_t, std::size_t, Tensor&);
+                                      const PagedAttentionParams&, Tensor&);
 using NormKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, float, Tensor&);
 using NormBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
                                      const Tensor&, float, Tensor&, Tensor&);

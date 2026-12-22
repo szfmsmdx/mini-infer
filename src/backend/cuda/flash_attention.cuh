@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <type_traits>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -8,8 +9,6 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <mma.h>
-
-#include "mini_infer/inference/model_input.h"
 
 namespace mtensor {
 
@@ -233,7 +232,7 @@ __global__ void FlashPrefillWarp64(const T* q, const T* k, const T* v, int chann
 // 每个 block 处理一个头的 16 行 Q。等长请求按 (头, 请求, Q 块) 排布，
 // 先发最靠后的 Q 块，让可见 KV 最多的块先算。变长拼批按行查请求边界。
 template <int Keys, int Warps, bool Ragged, typename T>
-__global__ void FlashPrefill64(const T* q, const T* k, const T* v, const BlockQuery* rows,
+__global__ void FlashPrefill64(const T* q, const T* k, const T* v, const std::int32_t* position_ids,
                                int channels, int kv_channels, int length, T* output) {
     static_assert(Keys % 16 == 0 && Keys / 16 <= Warps);
     static_assert(Warps == 2 || Warps == 4);
@@ -253,10 +252,10 @@ __global__ void FlashPrefill64(const T* q, const T* k, const T* v, const BlockQu
     int begin = start, last_begin = start;
     if constexpr (Ragged) {
         // 借来的 Q 可能属于上一条长请求，从首个实际输出行定位 KV 起点。
-        start = (tile - static_cast<int>(rows[tile].position)) / 16 * 16;
-        begin = token - static_cast<int>(rows[token].position);
+        start = (tile - position_ids[tile]) / 16 * 16;
+        begin = token - position_ids[token];
         // 请求起点单调递增。末行也能看到整个 KV 块时，才可统一跳过左侧掩码。
-        last_begin = first + 15 - static_cast<int>(rows[first + 15].position);
+        last_begin = first + 15 - position_ids[first + 15];
     }
 
     // 两份 K/V 保留输入精度。K 每行多留 8 列，错开 WMMA 读取的 bank。
