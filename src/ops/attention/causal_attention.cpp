@@ -3,7 +3,6 @@
 #include <initializer_list>
 #include <memory>
 #include <stdexcept>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -11,7 +10,6 @@
 #include "core/profiler/profiler.h"
 #include "backend/dispatch.h"
 #include "core/runtime/memory.h"
-#include "inference/block_manager.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/core/tensor/tensor.h"
 #include "mini_infer/inference/model_input.h"
@@ -208,42 +206,16 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         throw std::invalid_argument("paged_causal_attention input must match the Q rows");
     }
     if (layer < 0) throw std::out_of_range("KV cache layer is out of range");
-    const auto profile_block_size = input.profile_block_size();
-    const auto block_size = profile_block_size ? profile_block_size : Block::block_size();
-    if (block_size == 0) throw std::logic_error("Initialize the KV block pool before paged attention");
-    const auto layer_offset = static_cast<std::size_t>(layer) * 2 * block_size * k.size(1);
     const bool record_grad = ShouldRecordGrad({&q, &k, &v}, q.dtype());
-    if (!profile_block_size) {
-        std::unordered_map<float*, bool> readable;
-        for (const auto& item : input.batches()) {
-            const auto& block_addresses = item.block_addresses();
-            const auto total_len = item.kv_len() + item.num_input_tokens();
-            const auto needed_blocks = (total_len - 1) / block_size + 1;
-            if (block_addresses.size() < needed_blocks) {
-                throw std::out_of_range("KV block table does not cover the input tokens");
-            }
+    const auto block_size = input.validate_blocks(record_grad);
+    const auto layer_offset = static_cast<std::size_t>(layer) * 2 * block_size * k.size(1);
 
-            // CPU 和 CUDA 都先写全批 KV 再读。推理时前序 prefill 写满的块
-            // 可供后续请求只读；半块不能共享，也不能先读后写或有多个写入者。
-            const auto first_writable_block = item.kv_len() / block_size;
-            for (std::size_t block = 0; block < needed_blocks; ++block) {
-                auto* block_address = block_addresses[block];
-                const bool writable = block >= first_writable_block;
-                const bool shareable = !writable || (!record_grad && item.is_prefill() && block < total_len / block_size);
-                const auto [previous, inserted] = readable.emplace(block_address, shareable);
-                if (!inserted && (writable || !previous->second)) {
-                    throw std::invalid_argument("Invalid read/write order for a shared KV block");
-                }
-            }
-        }
-    }
-
-    // 在线 softmax 用 FP32 累加，结束后再把输出转成 Q 的 dtype。
-    Tensor output(q.shape(), Dtype::kFloat32, q.device());
+    // D64 在寄存器中完成 FP32 累加，直接写回 Q 的类型；通用路径用输出作 FP32 暂存。
+    Tensor output(q.shape(), head_dim == 64 ? q.dtype() : Dtype::kFloat32, q.device());
     const Tensor packed_q = Packed(q), packed_k = Packed(k), packed_v = Packed(v);
     GetKernelTable().paged_causal_attention.call(q.device(), "paged_causal_attention",
                                                  packed_q, packed_k, packed_v, heads, input, block_size, layer_offset, output);
-    output = output.to(q.dtype());
+    if (output.dtype() != q.dtype()) output = output.to(q.dtype());
     if (record_grad) {
         auto node = std::make_shared<PagedCausalAttentionNode>();
         node->record_inputs({q, k, v});

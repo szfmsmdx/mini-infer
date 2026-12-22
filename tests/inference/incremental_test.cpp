@@ -421,7 +421,6 @@ void CheckPagedBackward(Device device) {
     const Tensor prefix_v = matrix(5, 5);
     const Tensor ids({5}, Dtype::kInt32, device);
     const ModelInput prefix({{ids, 0, first_addresses, false}});
-    paged_causal_attention(prefix_k, prefix_k, prefix_v, 2, prefix, 0);
     const ModelInput input({{Tensor({2}, Dtype::kInt32, device), 5, first_addresses, true},
                             {Tensor({3}, Dtype::kInt32, device), 0, second_addresses, false}});
     const auto& queries = input.block_queries();
@@ -455,10 +454,16 @@ void CheckPagedBackward(Device device) {
     CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, ModelInput({partial, long_reader}), 0); },
                                        "a partially written page cannot be shared");
 
+    // 同一个批次在推理时可以共享整页，开启梯度后必须重新校验。
+    const ModelInput shared({writer, reader});
+    const Tensor shared_output = paged_causal_attention(q, k, v, 2, shared, 0);
+    CheckNear(shared_output, paged_causal_attention(q, k, v, 2, prefix, 0), "shared KV page differs from full prefill");
     Tensor q_ref = q.clone(), k_ref = k.clone(), v_ref = v.clone();
     for (auto* tensor : {&q, &k, &v, &q_ref, &k_ref, &v_ref}) tensor->requires_grad_(true);
-    CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, ModelInput({writer, reader}), 0); },
+    CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, shared, 0); },
                                        "same-batch KV sharing must not record gradients");
+
+    paged_causal_attention(prefix_k, prefix_k, prefix_v, 2, prefix, 0);
     const auto& offsets = input.cu_seqlens_q();
     const Tensor output = paged_causal_attention(packed_rope(q, 2, offsets, {5, 0}),
                                                  packed_rope(k, 2, offsets, {5, 0}), v, 2, input, 0);

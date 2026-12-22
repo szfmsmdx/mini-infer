@@ -13,7 +13,6 @@
 #include "backend/dispatch.h"
 #include "mini_infer/inference/model_input.h"
 #include "core/runtime/cuda_check.h"
-#include "core/runtime/memory.h"
 
 namespace mtensor {
 namespace {
@@ -190,7 +189,7 @@ __global__ void WriteBlockKV(const T* k, const T* v, float* const* block_address
 template <typename T>
 __global__ void PagedAttentionWarp64(const T* q, float* const* blocks, const BlockQuery* rows,
                                       std::size_t block_size, std::size_t layer_offset,
-                                      int kv_channels, int heads, std::size_t count, float* output) {
+                                      int kv_channels, int heads, std::size_t count, T* output) {
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.y + threadIdx.y;
     if (i >= count) return;
     const auto row = rows[i / heads];
@@ -203,6 +202,8 @@ __global__ void PagedAttentionWarp64(const T* q, float* const* blocks, const Blo
     for (int j = 0; j < 8; ++j) query[j] = static_cast<float>(q[i * 64 + lane + 8 * j]);
 
     float maximum = -CUDART_INF_F, sum = 0.0f;
+    // 展开相邻迭代，让后续 KV 的寻址和读取与当前行的点积重叠。
+#pragma unroll 4
     for (std::size_t pos = group; pos <= row.position; pos += 4) {
         const auto* key = BlockRow(blocks, block_size, kv_channels, layer_offset, row.block_start, pos) + kv_offset;
         const auto* value = key + block_size * kv_channels;
@@ -229,7 +230,7 @@ __global__ void PagedAttentionWarp64(const T* q, float* const* blocks, const Blo
     for (int j = 0; j < 8; ++j) {
         float value = acc[j] * scale;
         for (int d = 16; d >= 8; d /= 2) value += __shfl_xor_sync(0xffffffff, value, d);
-        if (group == 0) output[i * 64 + lane + 8 * j] = value / sum;
+        if (group == 0) output[i * 64 + lane + 8 * j] = static_cast<T>(value / sum);
     }
 }
 
@@ -237,7 +238,7 @@ __global__ void PagedAttentionWarp64(const T* q, float* const* blocks, const Blo
 // 每个 block 负责同一头的 16 行 Q，逐块计算 QK^T；softmax 和 V 加权均保留 FP32。
 template <typename T>
 __global__ void PagedPrefill64(const T* q, const T* k, const T* v, const BlockQuery* rows,
-                                int channels, int kv_channels, float* output) {
+                                int channels, int kv_channels, T* output) {
     const int lane = threadIdx.x, row = threadIdx.y;
     const int first = blockIdx.x * 16, token = first + row;
     const int begin = token - static_cast<int>(rows[token].position);
@@ -296,7 +297,7 @@ __global__ void PagedPrefill64(const T* q, const T* k, const T* v, const BlockQu
     }
     auto* out = output + static_cast<std::size_t>(token) * channels + blockIdx.y * 64 + lane;
 #pragma unroll
-    for (int c = 0; c < 4; ++c) out[16 * c] = acc[c] / sum;
+    for (int c = 0; c < 4; ++c) out[16 * c] = static_cast<T>(acc[c] / sum);
 }
 
 // 其他头宽的通用路径。
@@ -391,30 +392,15 @@ void CausalAttentionGradCUDA(const Tensor& q, const Tensor& k, const Tensor& v, 
 void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                               const ModelInput& input, std::size_t block_size, std::size_t layer_offset,
                               Tensor& output) {
-    const auto& block_addresses = input.block_addresses();
-    const auto& block_queries = input.block_queries();
-    auto block_count = block_addresses.size();
-    if (input.profile_block_size()) {
-        // 无 KV 试跑只需要为块地址表预留显存。
-        for (const auto& item : input.batches()) {
-            block_count += (item.kv_len() + item.num_input_tokens() - 1) / block_size + 1;
-        }
-    }
-    const auto block_table_bytes = block_count * sizeof(float*);
-    const auto block_query_bytes = block_queries.size() * sizeof(BlockQuery);
-    const auto& allocator = GetAllocator(Device::kCUDA);
-    const auto device_block_addresses = allocator.allocate(block_table_bytes);
-    const auto device_block_queries = allocator.allocate(block_query_bytes);
+    const auto tables = input.cuda_block_tables();
     if (input.profile_block_size()) {
         CUDA_CHECK(cudaMemsetAsync(output.data_ptr(), 0, output.nbytes(), nullptr));
         return;
     }
 
-    CopyBytes(device_block_addresses.get(), Device::kCUDA, block_addresses.data(), Device::kCPU, block_table_bytes);
-    CopyBytes(device_block_queries.get(), Device::kCUDA, block_queries.data(), Device::kCPU, block_query_bytes);
-    const auto* block_table = static_cast<float* const*>(device_block_addresses.get());
-    const auto* block_query_table = static_cast<const BlockQuery*>(device_block_queries.get());
-    const auto rows = block_queries.size() * heads;
+    const auto* block_table = tables.first;
+    const auto* block_query_table = tables.second;
+    const auto rows = input.block_queries().size() * heads;
     DispatchFloatingDtypes(q.dtype(), [&](auto tag) {
         using T = CUDAFloat<typename decltype(tag)::type>;
         const auto* queries = static_cast<const T*>(q.data_ptr());
@@ -423,8 +409,8 @@ void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, 
         WriteBlockKV<<<Blocks(k.numel()), kThreads>>>(keys, values, block_table, block_query_table,
                                                       block_size, layer_offset, k.size(1), k.numel());
         CUDA_CHECK(cudaGetLastError());
-        auto* out = static_cast<float*>(output.data_ptr());
         if (q.size(1) / heads == 64) {
+            auto* out = static_cast<T*>(output.data_ptr());
             int first = 0;
             if constexpr (!std::is_same_v<T, float>) {
                 // WMMA 要求 32 字节对齐；带历史、非对齐视图和尾行都走分页 warp 路径。
@@ -453,7 +439,7 @@ void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, 
         }
         PagedCausalAttentionKernel<<<Blocks(rows), kThreads>>>(
             queries, block_table, block_query_table, block_size, layer_offset, q.size(1), k.size(1),
-            heads, rows, out);
+            heads, rows, static_cast<float*>(output.data_ptr()));
         CUDA_CHECK(cudaGetLastError());
     });
 }

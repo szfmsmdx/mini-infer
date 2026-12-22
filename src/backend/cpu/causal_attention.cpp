@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <vector>
 #if defined(_OPENMP) && __has_include(<omp.h>)
@@ -9,6 +10,7 @@
 
 #include "mini_infer/core/tensor/tensor.h"
 #include "backend/common/dtype_dispatch.h"
+#include "backend/cpu/half_math.h"
 #include "backend/dispatch.h"
 #include "mini_infer/inference/model_input.h"
 
@@ -26,6 +28,73 @@ template <typename T, typename CacheT>
 float ReadKV(const Tensor& current, const Tensor& cache, int history, int pos, int col) {
     return pos < history ? ReadMatrix<CacheT>(cache, pos, col) : ReadMatrix<T>(current, pos - history, col);
 }
+
+float ExpScores(float* scores, std::size_t visible, float maximum) {
+    float denominator = 0.0f;
+    for (std::size_t pos = 0; pos < visible; ++pos) {
+        scores[pos] = std::exp(scores[pos] - maximum);
+        denominator += scores[pos];
+    }
+    return denominator;
+}
+
+#ifdef MINI_INFER_X86_AVX2
+// D64 的一个 Q 头正好放进 8 个 AVX2 向量。按页扫描 KV，页内按固定行距前进。
+template <typename T>
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((target("avx2")))
+#endif
+void PagedHead64AVX2(const T* query, float* const* pages, std::size_t page_offset,
+                     std::size_t block_size, std::size_t kv_channels, std::size_t visible,
+                     float scale, float* scores, T* output) {
+    float x[64];
+    std::transform(query, query + 64, x, cpu::Load<T>);
+    float maximum = -std::numeric_limits<float>::infinity();
+    for (std::size_t first = 0, page = 0; first < visible; first += block_size, ++page) {
+        const auto* keys = pages[page] + page_offset;
+        const auto count = std::min(block_size, visible - first);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto* key = keys + i * kv_channels;
+            __m256 sums[4];
+            for (int col = 0; col < 32; col += 8) {
+                const auto lo = _mm256_mul_ps(_mm256_loadu_ps(x + col), _mm256_loadu_ps(key + col));
+                const auto hi = _mm256_mul_ps(_mm256_loadu_ps(x + col + 32), _mm256_loadu_ps(key + col + 32));
+                sums[col / 8] = _mm256_add_ps(lo, hi);
+            }
+            const auto sum = _mm256_add_ps(_mm256_add_ps(sums[0], sums[1]), _mm256_add_ps(sums[2], sums[3]));
+            auto halves = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+            halves = _mm_add_ps(halves, _mm_movehl_ps(halves, halves));
+            float dot = _mm_cvtss_f32(_mm_add_ss(halves, _mm_shuffle_ps(halves, halves, 1)));
+            // 分组求和可能在正负项抵消前溢出，按原顺序重算。
+            if (!std::isfinite(dot)) {
+                dot = 0.0f;
+                for (int col = 0; col < 64; ++col) dot += x[col] * key[col];
+            }
+            scores[first + i] = dot * scale;
+            maximum = std::max(maximum, scores[first + i]);
+        }
+    }
+
+    // 沿头宽并行，保留每个通道按 token 顺序累加的 FP32 结果。
+    const float denominator = ExpScores(scores, visible, maximum);
+    __m256 acc[8] = {};
+    for (std::size_t first = 0, page = 0; first < visible; first += block_size, ++page) {
+        const auto* values = pages[page] + page_offset + block_size * kv_channels;
+        const auto count = std::min(block_size, visible - first);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto weight = _mm256_set1_ps(scores[first + i] / denominator);
+            const auto* value = values + i * kv_channels;
+            for (int j = 0; j < 8; ++j) {
+                acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(weight, _mm256_loadu_ps(value + j * 8)));
+            }
+        }
+    }
+    for (int j = 0; j < 8; ++j) _mm256_storeu_ps(x + j * 8, acc[j]);
+    std::transform(x, x + 64, output, cpu::Store<T>);
+}
+#endif
 
 }  // namespace
 
@@ -184,7 +253,7 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
     const auto group_size = channels / kv_channels;
     const auto value_offset = block_size * kv_channels;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_width));
-    auto* result = static_cast<float*>(output.data_ptr());
+    auto* result = output.data_ptr();
 
     std::size_t max_kv_len = 0;
     for (const auto& batch : input.batches()) {
@@ -204,7 +273,7 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
     Tensor score_rows({threads, static_cast<int>(max_kv_len)}, Dtype::kFloat32, Device::kCPU);
     auto* scratch = static_cast<float*>(score_rows.data_ptr());
     if (input.profile_block_size()) {
-        std::fill_n(result, output.numel(), 0.0f);
+        std::memset(result, 0, output.nbytes());
         return;
     }
 
@@ -218,22 +287,29 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
             return blocks[row.block_start + pos / block_size] + layer_offset + (pos % block_size) * kv_channels;
         };
 
-        // 同批后续请求可能读取前序 prefill 刚写满的块，先写完全部 KV 再并行读。
-        for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto write_kv = [&](std::size_t i) {
             auto* key = key_at(rows[i], rows[i].position);
             const auto src = i * kv_channels;
-            for (std::size_t col = 0; col < kv_channels; ++col) {
-                key[col] = static_cast<float>(keys[src + col]);
-                key[value_offset + col] = static_cast<float>(values[src + col]);
-            }
-        }
+            std::transform(keys + src, keys + src + kv_channels, key, cpu::Load<T>);
+            std::transform(values + src, values + src + kv_channels, key + value_offset, cpu::Load<T>);
+        };
 
+#ifdef MINI_INFER_X86_AVX2
+        const bool avx2 = head_width == 64 && cpu::HasAVX2();
+#endif
         const auto attend = [&](std::ptrdiff_t job, float* scores) {
             const auto& row = rows[job / heads];
             const auto visible = row.position + 1;
             const auto offset = job * head_width;
             const auto kv_offset = (job % heads / group_size) * head_width;
             const auto* query = queries + offset;
+#ifdef MINI_INFER_X86_AVX2
+            if (avx2) {
+                PagedHead64AVX2(query, blocks.data() + row.block_start, layer_offset + kv_offset, block_size,
+                                kv_channels, visible, scale, scores, static_cast<T*>(result) + offset);
+                return;
+            }
+#endif
             float maximum = -std::numeric_limits<float>::infinity();
             for (std::size_t pos = 0; pos < visible; ++pos) {
                 const auto* key = key_at(row, pos) + kv_offset;
@@ -243,30 +319,36 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
                 maximum = std::max(maximum, scores[pos]);
             }
 
-            float denominator = 0.0f;
-            for (std::size_t pos = 0; pos < visible; ++pos) {
-                scores[pos] = std::exp(scores[pos] - maximum);
-                denominator += scores[pos];
-            }
-            auto* out = result + offset;
+            const float denominator = ExpScores(scores, visible, maximum);
+            // D64 在所有 CPU 上都直接写回输入类型，其他头宽仍由算子入口转换。
+            float local[64];
+            auto* out = head_width == 64 ? local : static_cast<float*>(result) + offset;
             std::fill_n(out, head_width, 0.0f);
             for (std::size_t pos = 0; pos < visible; ++pos) {
                 const auto* value = key_at(row, pos) + value_offset + kv_offset;
                 const float weight = scores[pos] / denominator;
                 for (std::size_t col = 0; col < head_width; ++col) out[col] += weight * value[col];
             }
+            if (head_width == 64) std::transform(local, local + 64, static_cast<T*>(result) + offset, cpu::Store<T>);
         };
 #if defined(_OPENMP) && __has_include(<omp.h>)
         if (threads > 1) {
             // 长短请求混排时动态分配整行；行数较少时拆到单个 Q 头。
             const int chunk = q.size(0) >= 2 * threads ? heads : 1;
-#pragma omp parallel for schedule(dynamic, chunk) num_threads(threads)
-            for (std::ptrdiff_t job = 0; job < jobs; ++job) {
-                attend(job, scratch + omp_get_thread_num() * max_kv_len);
+            const int tokens = q.size(0);
+#pragma omp parallel num_threads(threads)
+            {
+                // 每个 token 唯一写入自己的 KV。隐式屏障保证后续请求能读到同批刚写满的共享页。
+#pragma omp for schedule(static)
+                for (int i = 0; i < tokens; ++i) write_kv(i);
+                auto* scores = scratch + omp_get_thread_num() * max_kv_len;
+#pragma omp for schedule(dynamic, chunk)
+                for (std::ptrdiff_t job = 0; job < jobs; ++job) attend(job, scores);
             }
             return;
         }
 #endif
+        for (std::size_t i = 0; i < rows.size(); ++i) write_kv(i);
         for (std::ptrdiff_t job = 0; job < jobs; ++job) attend(job, scratch);
     });
 }

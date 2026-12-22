@@ -1,10 +1,21 @@
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 #include "mini_infer/inference/model_input.h"
+#include "core/runtime/memory.h"
+#include "inference/block_manager.h"
 
 namespace mtensor {
+
+struct ModelInput::BlockCache {
+    std::once_flag validated[2]; // 反向不能复用推理时较宽松的共享页校验。
+    std::once_flag uploaded;
+    std::optional<DataPtr> tables;
+};
 
 ModelInputItem::ModelInputItem(Tensor input_ids, std::size_t kv_len, std::vector<float*> block_addresses,
                                bool is_decode, std::optional<std::size_t> req_id, bool need_sample)
@@ -16,7 +27,7 @@ ModelInputItem::ModelInputItem(Tensor input_ids, std::size_t kv_len, std::vector
 }
 
 ModelInput::ModelInput(std::vector<ModelInputItem> batches)
-    : batches_(std::move(batches)), cu_seqlens_q_{0} {
+    : block_cache_(std::make_shared<BlockCache>()), batches_(std::move(batches)), cu_seqlens_q_{0} {
     for (const auto& item : batches_) {
         const int tokens = item.input_ids().size(0);
         const auto start = cu_seqlens_q_.back();
@@ -33,6 +44,60 @@ ModelInput::ModelInput(std::vector<ModelInputItem> batches)
             block_queries_.push_back({block_start, item.kv_len() + static_cast<std::size_t>(row)});
         }
     }
+}
+
+std::size_t ModelInput::validate_blocks(bool record_grad) const {
+    if (profile_block_size_) return profile_block_size_;
+    const auto block_size = Block::block_size();
+    if (!block_size) throw std::logic_error("Initialize the KV block pool before paged attention");
+    std::call_once(block_cache_->validated[record_grad], [&] {
+        std::unordered_map<float*, bool> readable;
+        for (const auto& item : batches_) {
+            const auto& block_addresses = item.block_addresses();
+            const auto total_len = item.kv_len() + item.num_input_tokens();
+            const auto needed_blocks = (total_len - 1) / block_size + 1;
+            if (block_addresses.size() < needed_blocks) {
+                throw std::out_of_range("KV block table does not cover the input tokens");
+            }
+
+            // CPU 和 CUDA 都先写全批 KV 再读。推理时前序 prefill 写满的块
+            // 可供后续请求只读；半块不能共享，也不能先读后写或有多个写入者。
+            const auto first_writable_block = item.kv_len() / block_size;
+            for (std::size_t block = 0; block < needed_blocks; ++block) {
+                auto* block_address = block_addresses[block];
+                const bool writable = block >= first_writable_block;
+                const bool shareable = !writable || (!record_grad && item.is_prefill() && block < total_len / block_size);
+                const auto [previous, inserted] = readable.emplace(block_address, shareable);
+                if (!inserted && (writable || !previous->second)) {
+                    throw std::invalid_argument("Invalid read/write order for a shared KV block");
+                }
+            }
+        }
+    });
+    return block_size;
+}
+
+std::pair<float* const*, const BlockQuery*> ModelInput::cuda_block_tables() const {
+    std::call_once(block_cache_->uploaded, [&] {
+        auto count = block_addresses_.size();
+        if (profile_block_size_) {
+            // 无 KV 试跑也要把整步常驻的页表计入峰值显存。
+            for (const auto& item : batches_) {
+                count += (item.kv_len() + item.num_input_tokens() - 1) / profile_block_size_ + 1;
+            }
+        }
+        const auto query_bytes = block_queries_.size() * sizeof(BlockQuery);
+        const auto address_bytes = count * sizeof(float*);
+        auto tables = GetAllocator(Device::kCUDA).allocate(query_bytes + address_bytes);
+        if (!profile_block_size_) {
+            auto* data = static_cast<std::byte*>(tables.get());
+            CopyBytes(data, Device::kCUDA, block_queries_.data(), Device::kCPU, query_bytes);
+            CopyBytes(data + query_bytes, Device::kCUDA, block_addresses_.data(), Device::kCPU, address_bytes);
+        }
+        block_cache_->tables.emplace(std::move(tables));
+    });
+    const auto* queries = static_cast<const BlockQuery*>(block_cache_->tables->get());
+    return {reinterpret_cast<float* const*>(queries + block_queries_.size()), queries};
 }
 
 Tensor ModelInput::pack_ids(Device device, std::size_t context_length) const {

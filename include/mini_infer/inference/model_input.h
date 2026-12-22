@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "mini_infer/core/tensor/tensor.h"
@@ -48,11 +50,16 @@ public:
     const std::vector<int>& cu_seqlens_q() const noexcept { return cu_seqlens_q_; }
     const std::vector<float*>& block_addresses() const noexcept { return block_addresses_; }
     const std::vector<BlockQuery>& block_queries() const noexcept { return block_queries_; }
+    // 同一步的各层共用页表。校验后返回每块容量；设备指针只在本批次内有效。
+    std::size_t validate_blocks(bool record_grad) const;
+    std::pair<float* const*, const BlockQuery*> cuda_block_tables() const;
     // 非零仅用于 Worker 的无 KV 试跑；给分页后端计算页表大小。
     std::size_t profile_block_size() const noexcept { return profile_block_size_; }
 
 private:
     friend class Worker;
+    struct BlockCache;
+    std::shared_ptr<BlockCache> block_cache_;
     std::size_t profile_block_size_ = 0;
     std::vector<ModelInputItem> batches_;
     std::vector<int> cu_seqlens_q_;
