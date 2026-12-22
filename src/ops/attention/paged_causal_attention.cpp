@@ -1,0 +1,140 @@
+#include <algorithm>
+#include <cstddef>
+#include <initializer_list>
+#include <memory>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "mini_infer/ops/attention.h"
+#include "core/profiler/profiler.h"
+#include "backend/dispatch.h"
+#include "core/runtime/memory.h"
+#include "mini_infer/core/autograd/autograd.h"
+#include "mini_infer/core/tensor/tensor.h"
+#include "mini_infer/inference/model_input.h"
+#include "ops/common/attention_shape.h"
+#include "ops/common/input_checks.h"
+#include "core/tensor/check.h"
+
+namespace mtensor {
+
+namespace {
+
+constexpr std::initializer_list<Dtype> kAttentionDtypes = {Dtype::kFloat32, Dtype::kFloat16, Dtype::kBFloat16};
+
+class PagedCausalAttentionNode : public AutogradNode {
+public:
+    int heads = 0;
+    SavedTensor saved_inputs[3];
+    std::vector<int> offsets;
+    std::vector<AttentionCache> history;
+
+    std::vector<Tensor> backward(const Tensor& output_grad) override {
+        const Tensor q = Packed(saved_inputs[0].unpack("paged attention Q"));
+        const Tensor k = Packed(saved_inputs[1].unpack("paged attention K"));
+        const Tensor v = Packed(saved_inputs[2].unpack("paged attention V"));
+        const Tensor grad = Packed(output_grad);
+        Tensor dq(q.shape(), q.dtype(), q.device());
+        Tensor dk(k.shape(), k.dtype(), k.device());
+        Tensor dv(v.shape(), v.dtype(), v.device());
+
+        const auto& kernels = GetKernelTable();
+        for (std::size_t i = 0; i < history.size(); ++i) {
+            const int start = offsets[i];
+            const int count = offsets[i + 1] - start;
+            const auto query = q.narrow(0, start, count);
+            const auto key = k.narrow(0, start, count);
+            const auto value = v.narrow(0, start, count);
+            const auto& cache = history[i];
+            const int kv_len = cache.cached_token_len;
+            // 零历史长度时内核不会读取缓存，传当前 K/V 以提供有效的矩阵布局。
+            const auto& k_cache = kv_len == 0 ? key : cache.k;
+            const auto& v_cache = kv_len == 0 ? value : cache.v;
+
+            // 分页前向不保存 softmax 矩阵，反向按序列重算并复用现有梯度内核。
+            Tensor prob({heads, count, kv_len + count}, Dtype::kFloat32, q.device());
+            Tensor scratch(query.shape(), q.dtype(), q.device());
+            kernels.causal_attention.call(q.device(), "paged attention recompute", query, key, value,
+                                          heads, k_cache, v_cache, kv_len, prob, scratch);
+            auto query_grad = dq.narrow(0, start, count);
+            auto key_grad = dk.narrow(0, start, count);
+            auto value_grad = dv.narrow(0, start, count);
+            kernels.causal_attention_backward.call(q.device(), "paged attention backward", query, key, value,
+                                                   heads, k_cache, v_cache, kv_len, prob,
+                                                   grad.narrow(0, start, count), query_grad, key_grad, value_grad);
+        }
+        return {dq, dk, dv};
+    }
+};
+
+AttentionCache SnapshotHistory(const ModelInputItem& item, const Tensor& key,
+                               std::size_t block_size, std::size_t layer_offset) {
+    const auto kv_len = item.kv_len();
+    if (kv_len == 0) return {{}, {}, 0};
+
+    const auto channels = key.size(1);
+    const auto block_elements = block_size * channels;
+    const auto cache_len = static_cast<int>(kv_len);
+    AttentionCache cache{Tensor({cache_len, channels}, Dtype::kFloat32, key.device()),
+                         Tensor({cache_len, channels}, Dtype::kFloat32, key.device()), cache_len};
+    auto* k = static_cast<float*>(cache.k.data_ptr());
+    auto* v = static_cast<float*>(cache.v.data_ptr());
+    for (std::size_t start = 0; start < kv_len; start += block_size) {
+        const auto* block = item.block_addresses()[start / block_size] + layer_offset;
+        const auto bytes = std::min(block_size, kv_len - start) * channels * sizeof(float);
+        CopyBytes(k + start * channels, key.device(), block, key.device(), bytes);
+        CopyBytes(v + start * channels, key.device(), block + block_elements, key.device(), bytes);
+    }
+    return cache;
+}
+
+}  // namespace
+
+Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
+                              const ModelInput& input, int layer) {
+    profile::Scope trace(profile::Tag::PagedCausalAttention);
+    CheckFloatMatrix(q, "paged_causal_attention Q must be a nonempty floating-point matrix", kAttentionDtypes);
+    CheckFloatMatrix(k, "paged_causal_attention K must be a nonempty floating-point matrix", kAttentionDtypes);
+    CheckSameDtype(q, k, "paged_causal_attention K and Q must have the same dtype");
+    CheckSameShape(k, v, "paged_causal_attention K and V must have the same shape");
+    const int head_dim = HeadWidth(q.size(1), heads);
+    if (q.size(0) != k.size(0) || k.size(1) % head_dim != 0 || q.size(1) % k.size(1) != 0) {
+        throw std::invalid_argument("Paged attention requires equal token counts, head widths and whole Q groups");
+    }
+    CheckSameDtype(q, v, "paged_causal_attention V and Q must have the same dtype");
+    CheckSameDevice(q, k, "paged_causal_attention K and Q must be on the same device");
+    CheckSameDevice(q, v, "paged_causal_attention V and Q must be on the same device");
+
+    if (q.size(0) != input.cu_seqlens_q().back()) {
+        throw std::invalid_argument("paged_causal_attention input must match the Q rows");
+    }
+    if (layer < 0) throw std::out_of_range("KV cache layer is out of range");
+    const bool record_grad = ShouldRecordGrad({&q, &k, &v}, q.dtype());
+    const auto block_size = input.validate_blocks(record_grad);
+    const auto layer_offset = static_cast<std::size_t>(layer) * 2 * block_size * k.size(1);
+
+    // D64 在寄存器中完成 FP32 累加，直接写回 Q 的类型；通用路径用输出作 FP32 暂存。
+    Tensor output(q.shape(), head_dim == 64 ? q.dtype() : Dtype::kFloat32, q.device());
+    const Tensor packed_q = Packed(q), packed_k = Packed(k), packed_v = Packed(v);
+    GetKernelTable().paged_causal_attention.call(q.device(), "paged_causal_attention",
+                                                 packed_q, packed_k, packed_v, heads, input, block_size, layer_offset, output);
+    if (output.dtype() != q.dtype()) output = output.to(q.dtype());
+    if (record_grad) {
+        auto node = std::make_shared<PagedCausalAttentionNode>();
+        node->record_inputs({q, k, v});
+        node->heads = heads;
+        node->saved_inputs[0] = SavedTensor(q);
+        node->saved_inputs[1] = SavedTensor(k);
+        node->saved_inputs[2] = SavedTensor(v);
+        node->offsets = input.cu_seqlens_q();
+        node->history.reserve(input.batches().size());
+        for (const auto& item : input.batches()) {
+            node->history.push_back(SnapshotHistory(item, k, block_size, layer_offset));
+        }
+        output.set_grad_node(std::move(node));
+    }
+    return output;
+}
+
+}  // namespace mtensor

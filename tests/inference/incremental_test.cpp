@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -354,25 +355,35 @@ void CheckPagedBatchForward(Device device) {
     CheckNear(last[1], logits[4], "decode token after a longer prefill");
 }
 
-void CheckPagedGQA(Device device, Dtype dtype) {
+void CheckPagedGQA(Device device, Dtype dtype, const std::vector<int>& lengths) {
     NogradNode no_grad;
     constexpr int heads = 9, kv_heads = 3, width = 64;
     constexpr int channels = heads * width, kv_width = kv_heads * width;
-    constexpr int first = 19, second = 16, prefill_rows = first + second;
-    // 两条请求的物理页交错排列。第二条恰好写满四页，下一步 decode 写入新页。
-    BlockManager blocks(MakeBlockManagerConfig({16, 32, kv_width, kv_heads, 1}, 10, device));
-    const auto pages = blocks.block_addresses(blocks.allocate_block(10).value(), 0);
-    const std::vector<float*> a{pages[0], pages[2], pages[4], pages[6], pages[8]};
-    const std::vector<float*> b{pages[1], pages[3], pages[5], pages[7], pages[9]};
-    const ModelInput prefill({{Tensor({first}, Dtype::kInt32, device), 0, a, false},
-                              {Tensor({second}, Dtype::kInt32, device), 0, b, false}});
-    const ModelInput decode({{Tensor({1}, Dtype::kInt32, device), second, b, true}});
-    const auto matrix = [device, dtype](int cols, int seed) {
+    const int last_rows = lengths.back();
+    std::size_t page_count = 0;
+    for (int rows : lengths) page_count += rows / kBlockSize + 1;
+    BlockManager blocks(MakeBlockManagerConfig({16, 64, kv_width, kv_heads, 1}, page_count, device));
+    std::vector<ModelInputItem> batch;
+    for (int rows : lengths) {
+        // 每条请求预留一个 decode 位置，物理页逆序排列。
+        auto pages = blocks.allocate_block(rows / kBlockSize + 1).value();
+        std::reverse(pages.begin(), pages.end());
+        batch.emplace_back(Tensor({rows}, Dtype::kInt32, device), 0, blocks.block_addresses(pages, 0), false);
+    }
+    const ModelInput prefill(batch);
+    const auto& item = batch.back();
+    const ModelInput decode({{Tensor({1}, Dtype::kInt32, device), item.num_input_tokens(), item.block_addresses(), true}});
+    const int prefill_rows = prefill.cu_seqlens_q().back();
+    const auto matrix = [device, dtype, prefill_rows](int cols, int seed) {
         std::vector<float> values((prefill_rows + 1) * cols);
         for (int i = 0; i < (prefill_rows + 1) * cols; ++i) values[i] = ((i * seed + 3) % 509 - 254) / 255.0f;
         return Tensor(values.data(), {prefill_rows + 1, cols}, Dtype::kFloat32, device).to(dtype);
     };
-    const auto q = matrix(channels, 7), k = matrix(kv_width, 11), v = matrix(kv_width, 13);
+    auto q = matrix(channels, 7), k = matrix(kv_width, 11), v = matrix(kv_width, 13);
+    // 最后一条请求的首行只能看到自己。Q 为零，漏掉任一侧的掩码都会混入其他行的 V。
+    const int last_start = prefill_rows - last_rows;
+    q[last_start].zero_();
+    v[last_start].fill_(1.0f);
 
     // 将每个 KV 头重复三次，按请求独立做一次 FP32 稠密因果注意力，包含最后的 decode 行。
     const auto reference = [&](int start, int count) {
@@ -384,22 +395,25 @@ void CheckPagedGQA(Device device, Dtype dtype) {
                              Tensor({count, channels}, Dtype::kFloat32, device), 0};
         return causal_attention(q.narrow(0, start, count).to(Dtype::kFloat32), expand(k), expand(v), heads, cache);
     };
-    const auto expected_a = reference(0, first);
-    const auto expected_b = reference(first, second + 1);
+    const auto expected_last = reference(last_start, last_rows + 1);
     const auto output = paged_causal_attention(q.narrow(0, 0, prefill_rows), k.narrow(0, 0, prefill_rows),
                                                v.narrow(0, 0, prefill_rows), heads, prefill, 0);
     const float tolerance = dtype == Dtype::kFloat16 ? 5e-4f : 4e-3f;
     Check(output.dtype() == dtype && output.device() == device, "paged GQA prefill metadata");
     const auto actual = output.to(Dtype::kFloat32);
-    CheckNear(actual.narrow(0, 0, first), expected_a, "paged GQA causal prefill tail", tolerance);
-    CheckNear(actual.narrow(0, first, second), expected_b.narrow(0, 0, second), "paged GQA request boundary", tolerance);
+    const auto& offsets = prefill.cu_seqlens_q();
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        const int start = offsets[i], count = offsets[i + 1] - start;
+        const auto expected = start == last_start ? expected_last.narrow(0, 0, count) : reference(start, count);
+        CheckNear(actual.narrow(0, start, count), expected, "paged GQA causal prefill and request boundary", tolerance);
+    }
 
     // 再用 FP32 读取同一批历史，避免输出舍入掩盖 KV 精度损失。
     for (const auto step_dtype : {dtype, Dtype::kFloat32}) {
         const auto last = [&](const Tensor& x) { return x.narrow(0, prefill_rows, 1).to(step_dtype); };
         const auto step = paged_causal_attention(last(q), last(k), last(v), heads, decode, 0);
         Check(step.dtype() == step_dtype && step.device() == device, "paged GQA decode metadata");
-        CheckNear(step.to(Dtype::kFloat32), expected_b.narrow(0, second, 1), "paged GQA decode across pages",
+        CheckNear(step.to(Dtype::kFloat32), expected_last.narrow(0, last_rows, 1), "paged GQA decode across pages",
                   step_dtype == dtype ? tolerance : 2e-5f);
     }
 }
@@ -536,8 +550,13 @@ int main(int argc, char* argv[]) {
         CheckIncrementalForward(device);
         CheckBatchDecode(device);
         CheckPagedBatchForward(device);
-        CheckPagedGQA(device, Dtype::kFloat16);
-        CheckPagedGQA(device, Dtype::kBFloat16);
+        for (const auto dtype : {Dtype::kFloat16, Dtype::kBFloat16}) {
+            // 前两组同为 128 行，单条长度不同。再测 32 列 KV 块、变长拼批和 3 行尾部。
+            CheckPagedGQA(device, dtype, {32, 32, 32, 32});
+            CheckPagedGQA(device, dtype, {64, 64});
+            CheckPagedGQA(device, dtype, {160});
+            CheckPagedGQA(device, dtype, {1, 15, 19, 48});
+        }
         CheckPagedBackward(device);
         CheckPagedGPTBackward(device);
     } catch (const std::exception& error) {
