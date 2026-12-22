@@ -354,6 +354,56 @@ void CheckPagedBatchForward(Device device) {
     CheckNear(last[1], logits[4], "decode token after a longer prefill");
 }
 
+void CheckPagedGQA(Device device, Dtype dtype) {
+    NogradNode no_grad;
+    constexpr int heads = 9, kv_heads = 3, width = 64;
+    constexpr int channels = heads * width, kv_width = kv_heads * width;
+    constexpr int first = 19, second = 16, prefill_rows = first + second;
+    // 两条请求的物理页交错排列。第二条恰好写满四页，下一步 decode 写入新页。
+    BlockManager blocks(MakeBlockManagerConfig({16, 32, kv_width, kv_heads, 1}, 10, device));
+    const auto pages = blocks.block_addresses(blocks.allocate_block(10).value(), 0);
+    const std::vector<float*> a{pages[0], pages[2], pages[4], pages[6], pages[8]};
+    const std::vector<float*> b{pages[1], pages[3], pages[5], pages[7], pages[9]};
+    const ModelInput prefill({{Tensor({first}, Dtype::kInt32, device), 0, a, false},
+                              {Tensor({second}, Dtype::kInt32, device), 0, b, false}});
+    const ModelInput decode({{Tensor({1}, Dtype::kInt32, device), second, b, true}});
+    const auto matrix = [device, dtype](int cols, int seed) {
+        std::vector<float> values((prefill_rows + 1) * cols);
+        for (int i = 0; i < (prefill_rows + 1) * cols; ++i) values[i] = ((i * seed + 3) % 509 - 254) / 255.0f;
+        return Tensor(values.data(), {prefill_rows + 1, cols}, Dtype::kFloat32, device).to(dtype);
+    };
+    const auto q = matrix(channels, 7), k = matrix(kv_width, 11), v = matrix(kv_width, 13);
+
+    // 将每个 KV 头重复三次，按请求独立做一次 FP32 稠密因果注意力，包含最后的 decode 行。
+    const auto reference = [&](int start, int count) {
+        const auto expand = [&](const Tensor& kv) {
+            const auto by_head = kv.narrow(0, start, count).to(Dtype::kFloat32).reshape({count, kv_heads, 1, width});
+            return by_head.broadcast({count, kv_heads, heads / kv_heads, width}).reshape({count, channels});
+        };
+        AttentionCache cache{Tensor({count, channels}, Dtype::kFloat32, device),
+                             Tensor({count, channels}, Dtype::kFloat32, device), 0};
+        return causal_attention(q.narrow(0, start, count).to(Dtype::kFloat32), expand(k), expand(v), heads, cache);
+    };
+    const auto expected_a = reference(0, first);
+    const auto expected_b = reference(first, second + 1);
+    const auto output = paged_causal_attention(q.narrow(0, 0, prefill_rows), k.narrow(0, 0, prefill_rows),
+                                               v.narrow(0, 0, prefill_rows), heads, prefill, 0);
+    const float tolerance = dtype == Dtype::kFloat16 ? 5e-4f : 4e-3f;
+    Check(output.dtype() == dtype && output.device() == device, "paged GQA prefill metadata");
+    const auto actual = output.to(Dtype::kFloat32);
+    CheckNear(actual.narrow(0, 0, first), expected_a, "paged GQA causal prefill tail", tolerance);
+    CheckNear(actual.narrow(0, first, second), expected_b.narrow(0, 0, second), "paged GQA request boundary", tolerance);
+
+    // 再用 FP32 读取同一批历史，避免输出舍入掩盖 KV 精度损失。
+    for (const auto step_dtype : {dtype, Dtype::kFloat32}) {
+        const auto last = [&](const Tensor& x) { return x.narrow(0, prefill_rows, 1).to(step_dtype); };
+        const auto step = paged_causal_attention(last(q), last(k), last(v), heads, decode, 0);
+        Check(step.dtype() == step_dtype && step.device() == device, "paged GQA decode metadata");
+        CheckNear(step.to(Dtype::kFloat32), expected_b.narrow(0, second, 1), "paged GQA decode across pages",
+                  step_dtype == dtype ? tolerance : 2e-5f);
+    }
+}
+
 void CheckPagedBackward(Device device) {
     const GPTConfig config{16, 8, 4, 2, 1};
     BlockManager blocks(MakeBlockManagerConfig(config, 3, device));
@@ -481,6 +531,8 @@ int main(int argc, char* argv[]) {
         CheckIncrementalForward(device);
         CheckBatchDecode(device);
         CheckPagedBatchForward(device);
+        CheckPagedGQA(device, Dtype::kFloat16);
+        CheckPagedGQA(device, Dtype::kBFloat16);
         CheckPagedBackward(device);
         CheckPagedGPTBackward(device);
     } catch (const std::exception& error) {

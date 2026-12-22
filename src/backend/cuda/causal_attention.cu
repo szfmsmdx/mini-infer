@@ -1,9 +1,12 @@
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <type_traits>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
+#include <mma.h>
 
 #include "mini_infer/ops/attention.h"
 #include "backend/common/dtype_dispatch.h"
@@ -182,7 +185,121 @@ __global__ void WriteBlockKV(const T* k, const T* v, float* const* block_address
     dst[block_size * channels] = v[i];
 }
 
-// 每线程计算一个 query head；在线 softmax 不需要分配整张注意力矩阵。
+// D=64：一个 warp 算一个 query head。四组各 8 个线程交错遍历 KV，
+// 每组同时读一行的 8 个相邻列，在线维护自己的 softmax 和加权输出。
+template <typename T>
+__global__ void PagedAttentionWarp64(const T* q, float* const* blocks, const BlockQuery* rows,
+                                      std::size_t block_size, std::size_t layer_offset,
+                                      int kv_channels, int heads, std::size_t count, float* output) {
+    const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+    if (i >= count) return;
+    const auto row = rows[i / heads];
+    const int group = threadIdx.x / 8, lane = threadIdx.x % 8;
+    const int group_size = heads / (kv_channels / 64);
+    const auto kv_offset = (i % heads / group_size) * 64 + lane;
+    const unsigned mask = 0xffu << (8 * group);
+    float query[8], acc[8] = {};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) query[j] = static_cast<float>(q[i * 64 + lane + 8 * j]);
+
+    float maximum = -CUDART_INF_F, sum = 0.0f;
+    for (std::size_t pos = group; pos <= row.position; pos += 4) {
+        const auto* key = BlockRow(blocks, block_size, kv_channels, layer_offset, row.block_start, pos) + kv_offset;
+        const auto* value = key + block_size * kv_channels;
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dot += query[j] * key[8 * j];
+        for (int d = 4; d; d /= 2) dot += __shfl_xor_sync(mask, dot, d);
+        const float score = dot * 0.125f;
+        const float next = fmaxf(maximum, score);
+        const float scale = expf(maximum - next), weight = expf(score - next);
+        sum = sum * scale + weight;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] = acc[j] * scale + weight * value[8 * j];
+        maximum = next;
+    }
+
+    // 各组先换到共同的最大值，再合并分子、分母。未读到 KV 的组贡献为零。
+    float peak = maximum;
+    for (int d = 16; d >= 8; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+    const float scale = expf(maximum - peak);
+    sum *= scale;
+    for (int d = 16; d >= 8; d /= 2) sum += __shfl_xor_sync(0xffffffff, sum, d);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float value = acc[j] * scale;
+        for (int d = 16; d >= 8; d /= 2) value += __shfl_xor_sync(0xffffffff, value, d);
+        if (group == 0) output[i * 64 + lane + 8 * j] = value / sum;
+    }
+}
+
+// 无历史的完整 16 行直接读本轮 packed K/V，避免把 FP32 历史重新舍入。
+// 每个 block 负责同一头的 16 行 Q，逐块计算 QK^T；softmax 和 V 加权均保留 FP32。
+template <typename T>
+__global__ void PagedPrefill64(const T* q, const T* k, const T* v, const BlockQuery* rows,
+                                int channels, int kv_channels, float* output) {
+    const int lane = threadIdx.x, row = threadIdx.y;
+    const int first = blockIdx.x * 16, token = first + row;
+    const int begin = token - static_cast<int>(rows[token].position);
+    const int kv_offset = (blockIdx.y / (channels / kv_channels)) * 64;
+    q += static_cast<std::size_t>(first) * channels + blockIdx.y * 64;
+    k += kv_offset;
+    v += kv_offset;
+    __shared__ __align__(32) float scores[16][16];
+    float maximum = -CUDART_INF_F, sum = 0.0f, acc[4] = {};
+    // 一个 tile 可横跨多条请求。各行只使用本请求起点到当前 token 的列。
+    const int start = first - static_cast<int>(rows[first].position);
+    for (int base = start / 16 * 16; base <= first; base += 16) {
+        const auto* keys = k + static_cast<std::size_t>(base) * kv_channels;
+#if __CUDA_ARCH__ >= 800
+        // block 是 16 × 16，前两行恰好组成一个 warp，负责写入整块分数。
+        if (row < 2) {
+            using namespace nvcuda;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> dots;
+            wmma::fill_fragment(dots, 0.0f);
+#pragma unroll
+            for (int col = 0; col < 64; col += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, T, wmma::row_major> a;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, T, wmma::col_major> b;
+                wmma::load_matrix_sync(a, q + col, channels);
+                wmma::load_matrix_sync(b, keys + col, kv_channels);
+                wmma::mma_sync(dots, a, b, dots);
+            }
+            wmma::store_matrix_sync(&scores[0][0], dots, 16, wmma::mem_row_major);
+        }
+#else
+        scores[row][lane] = Dot(q + static_cast<std::size_t>(row) * channels,
+                                keys + static_cast<std::size_t>(lane) * kv_channels, 64);
+#endif
+        __syncthreads();
+        const bool visible = base + lane >= begin && base + lane <= token;
+        const float score = visible ? scores[row][lane] * 0.125f : -CUDART_INF_F;
+        __syncthreads();
+        float peak = fmaxf(maximum, score);
+        for (int d = 8; d; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+        const float scale = maximum == -CUDART_INF_F ? 0.0f : expf(maximum - peak);
+        const float weight = visible ? expf(score - peak) : 0.0f;
+        float tile_sum = weight;
+        for (int d = 8; d; d /= 2) tile_sum += __shfl_xor_sync(0xffffffff, tile_sum, d);
+        sum = sum * scale + tile_sum;
+        maximum = peak;
+#pragma unroll
+        for (float& x : acc) x *= scale;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const float p = __shfl_sync(0xffffffff, weight, j, 16);
+            if (base + j < begin || base + j > token) continue;
+            const auto* value = v + static_cast<std::size_t>(base + j) * kv_channels + lane;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[c] += p * static_cast<float>(value[16 * c]);
+        }
+    }
+    auto* out = output + static_cast<std::size_t>(token) * channels + blockIdx.y * 64 + lane;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) out[16 * c] = acc[c] / sum;
+}
+
+// 其他头宽的通用路径。
 template <typename T>
 __global__ void PagedCausalAttentionKernel(const T* q, float* const* block_addresses, const BlockQuery* block_queries,
                                            std::size_t block_size, std::size_t layer_offset, int channels, int kv_channels, int heads,
@@ -306,9 +423,37 @@ void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, 
         WriteBlockKV<<<Blocks(k.numel()), kThreads>>>(keys, values, block_table, block_query_table,
                                                       block_size, layer_offset, k.size(1), k.numel());
         CUDA_CHECK(cudaGetLastError());
+        auto* out = static_cast<float*>(output.data_ptr());
+        if (q.size(1) / heads == 64) {
+            int first = 0;
+            if constexpr (!std::is_same_v<T, float>) {
+                // WMMA 要求 32 字节对齐；带历史、非对齐视图和尾行都走分页 warp 路径。
+                if (q.size(0) >= 16 && heads <= 65535 &&
+                    reinterpret_cast<std::uintptr_t>(queries) % 32 == 0 &&
+                    reinterpret_cast<std::uintptr_t>(keys) % 32 == 0 &&
+                    std::all_of(input.batches().begin(), input.batches().end(),
+                                [](const auto& batch) { return batch.kv_len() == 0; })) {
+                    const dim3 grid(q.size(0) / 16, heads);
+                    PagedPrefill64<<<grid, dim3(16, 16)>>>(queries, keys, values, block_query_table,
+                                                           q.size(1), k.size(1), out);
+                    CUDA_CHECK(cudaGetLastError());
+                    first = q.size(0) / 16 * 16;
+                }
+            }
+            if (first < q.size(0)) {
+                const auto offset = static_cast<std::size_t>(first) * q.size(1);
+                const auto count = rows - static_cast<std::size_t>(first) * heads;
+                const dim3 block(32, count < 32 ? 1 : 4);
+                PagedAttentionWarp64<<<(count + block.y - 1) / block.y, block>>>(
+                    queries + offset, block_table, block_query_table + first, block_size, layer_offset,
+                    k.size(1), heads, count, out + offset);
+                CUDA_CHECK(cudaGetLastError());
+            }
+            return;
+        }
         PagedCausalAttentionKernel<<<Blocks(rows), kThreads>>>(
             queries, block_table, block_query_table, block_size, layer_offset, q.size(1), k.size(1),
-            heads, rows, static_cast<float*>(output.data_ptr()));
+            heads, rows, out);
         CUDA_CHECK(cudaGetLastError());
     });
 }

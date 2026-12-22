@@ -3,6 +3,9 @@
 #include <cstddef>
 #include <limits>
 #include <vector>
+#if defined(_OPENMP) && __has_include(<omp.h>)
+#include <omp.h>
+#endif
 
 #include "mini_infer/core/tensor/tensor.h"
 #include "backend/common/dtype_dispatch.h"
@@ -173,8 +176,8 @@ void CausalAttentionGradCPU(const Tensor& q, const Tensor& k, const Tensor& v, i
 void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                              const ModelInput& input, std::size_t block_size, std::size_t layer_offset,
                              Tensor& output) {
-    const auto& batches = input.batches();
-    const auto& cu_seqlens_q = input.cu_seqlens_q();
+    const auto& rows = input.block_queries();
+    const auto& blocks = input.block_addresses();
     const auto channels = static_cast<std::size_t>(q.size(1));
     const auto head_width = channels / heads;
     const auto kv_channels = static_cast<std::size_t>(k.size(1));
@@ -184,12 +187,22 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
     auto* result = static_cast<float*>(output.data_ptr());
 
     std::size_t max_kv_len = 0;
-    for (std::size_t i = 0; i < batches.size(); ++i) {
-        const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1] - cu_seqlens_q[i]);
-        max_kv_len = std::max(max_kv_len, batches[i].kv_len() + query_len);
+    for (const auto& batch : input.batches()) {
+        max_kv_len = std::max(max_kv_len, batch.kv_len() + batch.num_input_tokens());
     }
-    Tensor score_row({static_cast<int>(max_kv_len)}, Dtype::kFloat32, Device::kCPU);
-    auto* scores = static_cast<float*>(score_row.data_ptr()); // 只复用一行，不存整张注意力矩阵。
+    const auto jobs = static_cast<std::ptrdiff_t>(q.size(0)) * heads;
+    int threads = 1;
+#if defined(_OPENMP) && __has_include(<omp.h>)
+    // 按实际可见的 QK 点积估算工作量，短上下文的小批 decode 直接串行。
+    std::size_t pairs = 0;
+    for (const auto& row : rows) pairs += row.position + 1;
+    if (pairs * channels >= 32768) {
+        threads = static_cast<int>(std::min<std::ptrdiff_t>({jobs, 8, omp_get_max_threads()}));
+    }
+#endif
+    // 每个线程复用一行分数，试跑也按相同大小预留临时空间。
+    Tensor score_rows({threads, static_cast<int>(max_kv_len)}, Dtype::kFloat32, Device::kCPU);
+    auto* scratch = static_cast<float*>(score_rows.data_ptr());
     if (input.profile_block_size()) {
         std::fill_n(result, output.numel(), 0.0f);
         return;
@@ -201,54 +214,60 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
         const auto* keys = static_cast<const T*>(k.data_ptr());
         const auto* values = static_cast<const T*>(v.data_ptr());
 
-        for (std::size_t i = 0; i < batches.size(); ++i) {
-            const auto kv_len = batches[i].kv_len();
-            const auto& block_addresses = batches[i].block_addresses();
-            const auto start = static_cast<std::size_t>(cu_seqlens_q[i]);
-            const auto query_len = static_cast<std::size_t>(cu_seqlens_q[i + 1]) - start;
-            const auto key_at = [&](std::size_t pos) {
-                return block_addresses[pos / block_size] + layer_offset + (pos % block_size) * kv_channels;
-            };
+        const auto key_at = [&](const BlockQuery& row, std::size_t pos) {
+            return blocks[row.block_start + pos / block_size] + layer_offset + (pos % block_size) * kv_channels;
+        };
 
-            for (std::size_t row = 0; row < query_len; ++row) {
-                auto* key_row = key_at(kv_len + row);
-                const auto src = (start + row) * kv_channels;
-                for (std::size_t col = 0; col < kv_channels; ++col) {
-                    key_row[col] = static_cast<float>(keys[src + col]);
-                    key_row[value_offset + col] = static_cast<float>(values[src + col]);
-                }
-            }
-
-            for (std::size_t row = 0; row < query_len; ++row) {
-                const auto visible = kv_len + row + 1;
-                for (int head = 0; head < heads; ++head) {
-                    const auto offset = (start + row) * channels + head * head_width;
-                    const auto kv_offset = (head / group_size) * head_width;
-                    const auto* query = queries + offset;
-                    float maximum = -std::numeric_limits<float>::infinity();
-                    for (std::size_t pos = 0; pos < visible; ++pos) {
-                        const auto* key = key_at(pos) + kv_offset;
-                        float dot = 0.0f;
-                        for (std::size_t col = 0; col < head_width; ++col) dot += static_cast<float>(query[col]) * key[col];
-                        scores[pos] = dot * scale;
-                        maximum = std::max(maximum, scores[pos]);
-                    }
-
-                    float denominator = 0.0f;
-                    for (std::size_t pos = 0; pos < visible; ++pos) {
-                        scores[pos] = std::exp(scores[pos] - maximum);
-                        denominator += scores[pos];
-                    }
-                    auto* out = result + offset;
-                    std::fill_n(out, head_width, 0.0f);
-                    for (std::size_t pos = 0; pos < visible; ++pos) {
-                        const auto* value = key_at(pos) + value_offset + kv_offset;
-                        const float weight = scores[pos] / denominator;
-                        for (std::size_t col = 0; col < head_width; ++col) out[col] += weight * value[col];
-                    }
-                }
+        // 同批后续请求可能读取前序 prefill 刚写满的块，先写完全部 KV 再并行读。
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            auto* key = key_at(rows[i], rows[i].position);
+            const auto src = i * kv_channels;
+            for (std::size_t col = 0; col < kv_channels; ++col) {
+                key[col] = static_cast<float>(keys[src + col]);
+                key[value_offset + col] = static_cast<float>(values[src + col]);
             }
         }
+
+        const auto attend = [&](std::ptrdiff_t job, float* scores) {
+            const auto& row = rows[job / heads];
+            const auto visible = row.position + 1;
+            const auto offset = job * head_width;
+            const auto kv_offset = (job % heads / group_size) * head_width;
+            const auto* query = queries + offset;
+            float maximum = -std::numeric_limits<float>::infinity();
+            for (std::size_t pos = 0; pos < visible; ++pos) {
+                const auto* key = key_at(row, pos) + kv_offset;
+                float dot = 0.0f;
+                for (std::size_t col = 0; col < head_width; ++col) dot += static_cast<float>(query[col]) * key[col];
+                scores[pos] = dot * scale;
+                maximum = std::max(maximum, scores[pos]);
+            }
+
+            float denominator = 0.0f;
+            for (std::size_t pos = 0; pos < visible; ++pos) {
+                scores[pos] = std::exp(scores[pos] - maximum);
+                denominator += scores[pos];
+            }
+            auto* out = result + offset;
+            std::fill_n(out, head_width, 0.0f);
+            for (std::size_t pos = 0; pos < visible; ++pos) {
+                const auto* value = key_at(row, pos) + value_offset + kv_offset;
+                const float weight = scores[pos] / denominator;
+                for (std::size_t col = 0; col < head_width; ++col) out[col] += weight * value[col];
+            }
+        };
+#if defined(_OPENMP) && __has_include(<omp.h>)
+        if (threads > 1) {
+            // 长短请求混排时动态分配整行；行数较少时拆到单个 Q 头。
+            const int chunk = q.size(0) >= 2 * threads ? heads : 1;
+#pragma omp parallel for schedule(dynamic, chunk) num_threads(threads)
+            for (std::ptrdiff_t job = 0; job < jobs; ++job) {
+                attend(job, scratch + omp_get_thread_num() * max_kv_len);
+            }
+            return;
+        }
+#endif
+        for (std::ptrdiff_t job = 0; job < jobs; ++job) attend(job, scratch);
     });
 }
 

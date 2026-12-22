@@ -223,7 +223,7 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                 throw std::out_of_range("KV block table does not cover the input tokens");
             }
 
-            // CPU 按入批顺序执行，CUDA 先写全批 KV 再读。推理时前序 prefill 写满的块
+            // CPU 和 CUDA 都先写全批 KV 再读。推理时前序 prefill 写满的块
             // 可供后续请求只读；半块不能共享，也不能先读后写或有多个写入者。
             const auto first_writable_block = item.kv_len() / block_size;
             for (std::size_t block = 0; block < needed_blocks; ++block) {
