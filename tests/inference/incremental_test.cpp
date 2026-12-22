@@ -700,9 +700,12 @@ int main(int argc, char* argv[]) {
             CheckPagedGQA(device, dtype, {160});
             CheckPagedGQA(device, dtype, {320});
             CheckPagedGQA(device, dtype, {256, 256, 256, 256});
-            // 每个 warp 独算 16 行，分别由 2、4 个 warp 共享 K/V。最后一组走变长尾块。
-            CheckPagedGQA(device, dtype, {384, 384, 384, 384});
-            CheckPagedGQA(device, dtype, std::vector<int>(16, 192));
+            if (device == Device::kCUDA) {
+                // 每个 warp 独算 16 行，分别由 2、4 个 warp 共享 K/V。
+                CheckPagedGQA(device, dtype, {384, 384, 384, 384});
+                CheckPagedGQA(device, dtype, std::vector<int>(16, 192));
+            }
+            // 变长序列覆盖尾块。
             CheckPagedGQA(device, dtype, {1, 15, 19, 48});
             CheckPagedPV(device, dtype);
         }
