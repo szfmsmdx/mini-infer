@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -11,6 +12,7 @@
 #include "backend/dispatch.h"
 #include "mini_infer/core/tensor/tensor.h"
 #include "core/runtime/cuda_check.h"
+#include "core/runtime/memory.h"
 
 namespace mtensor {
 namespace {
@@ -41,13 +43,65 @@ __global__ void WriteBlockKV(const T* k, const T* v, PagedAttentionParams params
     dst[params.block_size * channels] = v[i];
 }
 
-// D=64：一个 warp 算一个 query head。四组各 8 个线程交错遍历 KV，
-// 每组同时读一行的 8 个相邻列，在线维护自己的 softmax 和加权输出。
+struct Partial64 {
+    float acc[64];
+    float maximum, sum;
+};
+
+// 每个中间结果保存一个头的未归一化分子、最大值和分母，工作区上限为 594 KiB。
+constexpr int kMaxPartials = 2304;
+constexpr int kBlockKVLimit = 256;
+constexpr int kMergeWarps = 8;
+
+Partial64* SplitWorkspace() {
+    // 同一线程的各层在默认流上顺序执行，复用试跑时计入峰值的工作区。
+    static thread_local const auto storage = GetAllocator(Device::kCUDA).allocate(kMaxPartials * sizeof(Partial64));
+    return static_cast<Partial64*>(storage.get());
+}
+
+// 合并同一个头的多个分段。先统一 softmax 的最大值，再按列并行累加各段的分子和分母。
+template <int Warps, typename T>
+__device__ void Merge64(const Partial64* row, int splits, T* output) {
+    const int lane = threadIdx.x, warp = threadIdx.y;
+    float peak = -CUDART_INF_F;
+    for (int s = lane; s < splits; s += 32) peak = fmaxf(peak, row[s].maximum);
+    for (int d = 16; d; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+
+    float x = 0.0f, y = 0.0f, sum = 0.0f;
+#pragma unroll 4
+    for (int s = warp; s < splits; s += Warps) {
+        const float weight = expf(row[s].maximum - peak);
+        x += row[s].acc[lane] * weight;
+        y += row[s].acc[lane + 32] * weight;
+        sum += row[s].sum * weight;
+    }
+    if constexpr (Warps > 1) {
+        __shared__ float acc[Warps][64], sums[Warps];
+        acc[warp][lane] = x;
+        acc[warp][lane + 32] = y;
+        if (lane == 0) sums[warp] = sum;
+        __syncthreads();
+        if (warp != 0) return;
+#pragma unroll
+        for (int w = 1; w < Warps; ++w) {
+            x += acc[w][lane];
+            y += acc[w][lane + 32];
+            sum += sums[w];
+        }
+    }
+    output[lane] = static_cast<T>(x / sum);
+    output[lane + 32] = static_cast<T>(y / sum);
+}
+
 template <typename T>
-__global__ void PagedAttentionWarp64(const T* q, PagedAttentionParams params,
-                                     int kv_channels, int heads, std::size_t count, T* output) {
-    const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.y + threadIdx.y;
-    if (i >= count) return;
+__global__ void MergeSplitKV64(const Partial64* partials, int splits, T* output) {
+    Merge64<kMergeWarps>(partials + blockIdx.x * splits, splits, output + blockIdx.x * 64);
+}
+
+// 每个 warp 的四组线程交错遍历 KV，每轮处理 4 行。多个 warp 按轮次分摊同一个头。
+template <typename T>
+__device__ __forceinline__ void AttentionWarp64(const T* q, const PagedAttentionParams& params, int kv_channels,
+                                               int heads, std::size_t i, int split, int splits, T* output, Partial64* partial) {
     const auto block_start = params.block_starts[i / heads];
     const std::size_t position = params.position_ids[i / heads];
     const int group = threadIdx.x / 8, lane = threadIdx.x % 8;
@@ -61,7 +115,7 @@ __global__ void PagedAttentionWarp64(const T* q, PagedAttentionParams params,
     float maximum = -CUDART_INF_F, sum = 0.0f;
     // 展开相邻迭代，让后续 KV 的寻址和读取与当前行的点积重叠。
 #pragma unroll 4
-    for (std::size_t pos = group; pos <= position; pos += 4) {
+    for (std::size_t pos = 4 * split + group; pos <= position; pos += 4 * splits) {
         const auto* key = BlockRow(params, kv_channels, block_start, pos) + kv_offset;
         const auto* value = key + params.block_size * kv_channels;
         float dot = 0.0f;
@@ -80,15 +134,46 @@ __global__ void PagedAttentionWarp64(const T* q, PagedAttentionParams params,
     // 各组先换到共同的最大值，再合并分子、分母。未读到 KV 的组贡献为零。
     float peak = maximum;
     for (int d = 16; d >= 8; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
-    const float scale = expf(maximum - peak);
+    // 变长批次中，整段都可能为空。避免 exp(-inf - -inf) 污染后续合并。
+    const float scale = partial && peak == -CUDART_INF_F ? 0.0f : expf(maximum - peak);
     sum *= scale;
     for (int d = 16; d >= 8; d /= 2) sum += __shfl_xor_sync(0xffffffff, sum, d);
+    if (partial && threadIdx.x == 0) {
+        partial->maximum = peak;
+        partial->sum = sum;
+    }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         float value = acc[j] * scale;
         for (int d = 16; d >= 8; d /= 2) value += __shfl_xor_sync(0xffffffff, value, d);
-        if (group == 0) output[i * 64 + lane + 8 * j] = static_cast<T>(value / sum);
+        if (group == 0) {
+            if (partial) partial->acc[lane + 8 * j] = value;
+            else output[i * 64 + lane + 8 * j] = static_cast<T>(value / sum);
+        }
     }
+}
+
+template <typename T>
+__global__ void PagedAttentionWarp64(const T* q, PagedAttentionParams params, int kv_channels,
+                                     int heads, std::size_t count, T* output) {
+    const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+    if (i < count) AttentionWarp64(q, params, kv_channels, heads, i, 0, 1, output, nullptr);
+}
+
+// 短序列在同一个 block 内合并，省去第二次内核启动和全局内存读写。
+template <int Warps, typename T>
+__global__ void PagedAttentionBlock64(const T* q, PagedAttentionParams params, int kv_channels, int heads, T* output) {
+    __shared__ Partial64 partials[Warps];
+    const std::size_t i = blockIdx.x;
+    AttentionWarp64(q, params, kv_channels, heads, i, threadIdx.y, Warps, output, &partials[threadIdx.y]);
+    __syncthreads();
+    if (threadIdx.y == 0) Merge64<1>(partials, Warps, output + i * 64);
+}
+
+template <typename T>
+__global__ void SplitKV64(const T* q, PagedAttentionParams params, int kv_channels, int heads, Partial64* partials) {
+    auto* partial = partials + blockIdx.x * gridDim.y + blockIdx.y;
+    AttentionWarp64<T>(q, params, kv_channels, heads, blockIdx.x, blockIdx.y, gridDim.y, nullptr, partial);
 }
 
 // 只在整批都能直接读取当前 K/V 时走 Flash，否则由分页 warp 读取历史。
@@ -171,12 +256,19 @@ __global__ void PagedCausalAttentionKernel(const T* q, PagedAttentionParams para
 
 void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                               const PagedAttentionParams& params, Tensor& output) {
+    const auto rows = static_cast<std::size_t>(q.size(0)) * heads;
+    const bool head64 = q.size(1) / heads == 64;
+    const bool decode = q.size(0) == params.batch_size && params.has_history;
+    // 在写入 KV 前申请工作区。试跑使用整批 prefill，按后续长序列 decode 的需求预留。
+    Partial64* partials = nullptr;
+    if (head64 && params.max_kv_len > kBlockKVLimit && (params.profile || (decode && rows <= kMaxPartials / 4))) {
+        partials = SplitWorkspace();
+    }
     if (params.profile) {
         CUDA_CHECK(cudaMemsetAsync(output.data_ptr(), 0, output.nbytes(), nullptr));
         return;
     }
 
-    const auto rows = static_cast<std::size_t>(q.size(0)) * heads;
     DispatchFloatingDtypes(q.dtype(), [&](auto tag) {
         using T = CUDAFloat<typename decltype(tag)::type>;
         const auto* queries = static_cast<const T*>(q.data_ptr());
@@ -184,14 +276,28 @@ void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, 
         const auto* values = static_cast<const T*>(v.data_ptr());
         WriteBlockKV<<<Blocks(k.numel()), kThreads>>>(keys, values, params, k.size(1), k.numel());
         CUDA_CHECK(cudaGetLastError());
-        if (q.size(1) / heads == 64) {
+        if (head64) {
             auto* out = static_cast<T*>(output.data_ptr());
             if constexpr (!std::is_same_v<T, float>) {
                 if (LaunchFlashPrefill64(queries, keys, values, params, q.size(0), heads, k.size(1), out)) return;
             }
-            const dim3 block(32, rows < 32 ? 1 : 4);
-            PagedAttentionWarp64<<<(rows + block.y - 1) / block.y, block>>>(
-                queries, params, k.size(1), heads, rows, out);
+            // 只拆分每条请求恰有一个 query 的 decode。4090 实测超过 1152 个头时原路径已足够并行。
+            const int length = params.max_kv_len;
+            if (!decode || length < 16 || rows > 1152) {
+                const dim3 block(32, rows < 32 ? 1 : 4);
+                PagedAttentionWarp64<<<(rows + block.y - 1) / block.y, block>>>(
+                    queries, params, k.size(1), heads, rows, out);
+            } else if (partials) {
+                // 长序列跨 block 分摊。每段至少 8 个 token，并给每个头预留至少 4 段。
+                const int splits = std::min({128, length / 8, static_cast<int>(kMaxPartials / rows)});
+                SplitKV64<<<dim3(rows, splits), 32>>>(queries, params, k.size(1), heads, partials);
+                CUDA_CHECK(cudaGetLastError());
+                MergeSplitKV64<<<rows, dim3(32, kMergeWarps)>>>(partials, splits, out);
+            } else if (rows <= 128) {
+                PagedAttentionBlock64<16><<<rows, dim3(32, 16)>>>(queries, params, k.size(1), heads, out);
+            } else {
+                PagedAttentionBlock64<4><<<rows, dim3(32, 4)>>>(queries, params, k.size(1), heads, out);
+            }
             CUDA_CHECK(cudaGetLastError());
             return;
         }

@@ -60,6 +60,9 @@ def attention_reference(case, dtype=torch.float64, device="cpu"):
     cache_dtype = torch.float64 if dtype == torch.float64 else torch.float32
     prefix_k = matrix(case["prefix_k"], kv_dim, cache_dtype, device)
     prefix_v = matrix(case["prefix_v"], kv_dim, cache_dtype, device)
+    if "prefix_repeats" in case:
+        prefix_k = prefix_k.repeat(case["prefix_repeats"], 1)
+        prefix_v = prefix_v.repeat(case["prefix_repeats"], 1)
     pieces = []
     offsets = case["offsets"]
     for i, (start, end) in enumerate(zip(offsets[:-1], offsets[1:], strict=True)):
@@ -82,6 +85,8 @@ def attention_reference(case, dtype=torch.float64, device="cpu"):
             result = F.scaled_dot_product_attention(queries.to(keys.dtype), keys, values, attn_mask=visible)
         pieces.append(result.transpose(0, 1).reshape(-1, channels).to(dtype))
     output = torch.cat(pieces)
+    if case.get("forward_only"):
+        return {"output": output.detach()}
     output.backward(matrix(case["upstream"], channels, dtype, device))
     return {"output": output.detach(), "dq": q.grad, "dk": k.grad, "dv": v.grad}
 
@@ -138,7 +143,12 @@ def main():
 
     rtol, atol = PAGED_TOLERANCE
     report = {"device": args.device, "torch": torch.__version__, "atol": atol, "rtol": rtol, "checks": {}}
-    for name, (op, dtype_name) in CASES.items():
+    cases = CASES.copy()
+    if args.device == "cuda":
+        cases["split_kv"] = ("paged_causal_attention", "float32")
+        cases["split_kv_fp16"] = ("paged_causal_attention", "float16")
+        cases["split_kv_bf16"] = ("paged_causal_attention", "bfloat16")
+    for name, (op, dtype_name) in cases.items():
         case = data[name]
         if case["dtype"] != dtype_name:
             raise ValueError(f"{name}: expected {dtype_name}, got {case['dtype']}")

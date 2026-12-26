@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
 #ifdef ENABLE_CUDA
@@ -100,6 +101,47 @@ json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dty
     return {{"dtype", dtype_name(dtype)}, {"heads", heads}, {"kv_heads", kv_heads}, {"head_dim", head_dim}, {"offsets", input.cu_seqlens_q()}, {"prefix_k", Values(prefix_k)}, {"prefix_v", Values(prefix_v)}, {"q", Values(q)}, {"k", Values(k)}, {"v", Values(v)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dq", Values(q.grad())}, {"dk", Values(k.grad())}, {"dv", Values(v.grad())}};
 }
 
+json SplitKVDecode(Device device, Dtype dtype, int rows, std::size_t history) {
+    NogradNode no_grad;
+    constexpr int heads = 9, kv_heads = 3, head_dim = 64;
+    constexpr int q_dim = heads * head_dim, kv_dim = kv_heads * head_dim;
+    BlockManagerConfig config;
+    config.block_size = kBlockSize;
+    config.budget_bytes = 3 * AlignBlockSize(device, 2 * kBlockSize * kv_dim * sizeof(float));
+    config.num_layers = 1;
+    config.kv_width = kv_dim;
+    config.device = device;
+    BlockManager blocks(config);
+    const auto pages = blocks.block_addresses(blocks.allocate_block(3).value(), 0);
+
+    // 复用一页只读历史，避免导出整个前缀。尾页和短请求各自独占一页。
+    const auto prefix_k = Matrix(kBlockSize, 3, device, kv_dim);
+    const auto prefix_v = Matrix(kBlockSize, 5, device, kv_dim);
+    const ModelInput prefix({{Tensor({kBlockSize}, Dtype::kInt32, device), 0, {pages[0]}, false}});
+    paged_causal_attention(Matrix(kBlockSize, 7, device, q_dim), prefix_k, prefix_v, heads, prefix, 0);
+    std::vector<float*> first(history / kBlockSize, pages[0]);
+    first.push_back(pages[1]);
+    const Tensor ids({1}, Dtype::kInt32, device);
+    std::vector<ModelInputItem> batch{{ids, history, std::move(first), true}};
+    if (rows == 2) batch.push_back({ids, 0, {pages[2]}, true});
+    const ModelInput input(std::move(batch));
+
+    auto q = Matrix(rows, 7, device, q_dim).to(dtype);
+    auto k = Matrix(rows, 11, device, kv_dim).to(dtype);
+    const auto v = Matrix(rows, 13, device, kv_dim).to(dtype);
+    // 首个头的尾 token 得分为 8，分段合并时必须按全局最大值重新缩放。
+    q[0].narrow(0, 0, head_dim).fill_(1.0f);
+    k[0].narrow(0, 0, head_dim).fill_(1.0f);
+    const auto output = paged_causal_attention(q, k, v, heads, input, 0);
+    if (output.dtype() != dtype || output.device() != device || output.shape() != q.shape()) {
+        throw std::runtime_error("split KV decode output metadata mismatch");
+    }
+    return {{"dtype", dtype_name(dtype)}, {"heads", heads}, {"kv_heads", kv_heads}, {"head_dim", head_dim},
+            {"offsets", input.cu_seqlens_q()}, {"prefix_repeats", history / kBlockSize}, {"forward_only", true},
+            {"prefix_k", Values(prefix_k)}, {"prefix_v", Values(prefix_v)}, {"q", Values(q)},
+            {"k", Values(k)}, {"v", Values(v)}, {"output", Values(output)}};
+}
+
 json PagedGPT(Device device) {
     NogradNode no_grad;
     const GPTConfig config{16, 8, kChannels, kHeads, 2};
@@ -181,6 +223,11 @@ int main(int argc, char* argv[]) {
         result["paged_gqa"] = PagedAttention(device, 9, 3, 1);
         result["paged_gqa_fp16"] = PagedAttention(device, 9, 3, 2, Dtype::kFloat16);
         result["paged_gqa_bf16"] = PagedAttention(device, 9, 3, 2, Dtype::kBFloat16);
+        if (device == Device::kCUDA) {
+            result["split_kv"] = SplitKVDecode(device, Dtype::kFloat32, 1, 2048);
+            result["split_kv_fp16"] = SplitKVDecode(device, Dtype::kFloat16, 2, 128);
+            result["split_kv_bf16"] = SplitKVDecode(device, Dtype::kBFloat16, 2, 2048);
+        }
         result["paged_gpt"] = PagedGPT(device);
         output << result << '\n';
         output.close();
