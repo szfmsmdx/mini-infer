@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "mini_infer/core/tensor/device.h"
+#include "mini_infer/core/tensor/dtype.h"
 
 namespace mtensor {
 
@@ -76,15 +77,16 @@ using AttentionBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Te
 
 // 指针借用当前设备的批次数据，后端只负责寻址和计算。
 struct PagedAttentionParams {
-    float* const* blocks;
+    void* const* blocks;
     const std::size_t* block_starts;
     const std::int32_t* position_ids;
     std::size_t block_size;
-    std::size_t layer_offset;
+    std::size_t layer_offset; // 单位为 KV 元素。
     int batch_size;
     int max_kv_len;
     bool has_history;
     bool profile;
+    Dtype kv_cache_dtype;
 };
 
 using PagedAttentionKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&, int,

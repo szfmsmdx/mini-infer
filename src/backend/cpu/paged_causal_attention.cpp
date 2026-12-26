@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #if defined(_OPENMP) && __has_include(<omp.h>)
 #include <omp.h>
 #endif
@@ -25,29 +26,53 @@ float ExpScores(float* scores, std::size_t visible, float maximum) {
 }
 
 #ifdef MINI_INFER_X86_AVX2
+#ifndef _MSC_VER
+__attribute__((target("avx2")))
+#endif
+inline __m256
+LoadKV8(const float* data) {
+    return _mm256_loadu_ps(data);
+}
+
+#ifndef _MSC_VER
+__attribute__((target("avx2")))
+#endif
+inline __m256
+LoadKV8(const BFloat16* data) {
+    return cpu::WidenBF16x8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data)));
+}
+
+#ifndef _MSC_VER
+__attribute__((target("avx2,f16c")))
+#endif
+inline __m256
+LoadKV8(const Float16* data) {
+    return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data)));
+}
+
 // D64 的一个 Q 头正好放进 8 个 AVX2 向量。按页扫描 KV，页内按固定行距前进。
-template <typename T>
+template <typename CacheT, typename T>
 #ifdef _MSC_VER
 __declspec(noinline)
 #else
 __attribute__((target("avx2")))
 #endif
 void
-PagedHead64AVX2(const T* query, float* const* pages, std::size_t page_offset,
+PagedHead64AVX2(const T* query, void* const* pages, std::size_t page_offset,
                 std::size_t block_size, std::size_t kv_channels, std::size_t visible,
                 float scale, float* scores, T* output) {
     float x[64];
     std::transform(query, query + 64, x, cpu::Load<T>);
     float maximum = -std::numeric_limits<float>::infinity();
     for (std::size_t first = 0, page = 0; first < visible; first += block_size, ++page) {
-        const auto* keys = pages[page] + page_offset;
+        const auto* keys = static_cast<const CacheT*>(pages[page]) + page_offset;
         const auto count = std::min(block_size, visible - first);
         for (std::size_t i = 0; i < count; ++i) {
             const auto* key = keys + i * kv_channels;
             __m256 sums[4];
             for (int col = 0; col < 32; col += 8) {
-                const auto lo = _mm256_mul_ps(_mm256_loadu_ps(x + col), _mm256_loadu_ps(key + col));
-                const auto hi = _mm256_mul_ps(_mm256_loadu_ps(x + col + 32), _mm256_loadu_ps(key + col + 32));
+                const auto lo = _mm256_mul_ps(_mm256_loadu_ps(x + col), LoadKV8(key + col));
+                const auto hi = _mm256_mul_ps(_mm256_loadu_ps(x + col + 32), LoadKV8(key + col + 32));
                 sums[col / 8] = _mm256_add_ps(lo, hi);
             }
             const auto sum = _mm256_add_ps(_mm256_add_ps(sums[0], sums[1]), _mm256_add_ps(sums[2], sums[3]));
@@ -57,7 +82,7 @@ PagedHead64AVX2(const T* query, float* const* pages, std::size_t page_offset,
             // 分组求和可能在正负项抵消前溢出，按原顺序重算。
             if (!std::isfinite(dot)) {
                 dot = 0.0f;
-                for (int col = 0; col < 64; ++col) dot += x[col] * key[col];
+                for (int col = 0; col < 64; ++col) dot += x[col] * cpu::Load(key[col]);
             }
             scores[first + i] = dot * scale;
             maximum = std::max(maximum, scores[first + i]);
@@ -68,13 +93,13 @@ PagedHead64AVX2(const T* query, float* const* pages, std::size_t page_offset,
     const float denominator = ExpScores(scores, visible, maximum);
     __m256 acc[8] = {};
     for (std::size_t first = 0, page = 0; first < visible; first += block_size, ++page) {
-        const auto* values = pages[page] + page_offset + block_size * kv_channels;
+        const auto* values = static_cast<const CacheT*>(pages[page]) + page_offset + block_size * kv_channels;
         const auto count = std::min(block_size, visible - first);
         for (std::size_t i = 0; i < count; ++i) {
             const auto weight = _mm256_set1_ps(scores[first + i] / denominator);
             const auto* value = values + i * kv_channels;
             for (int j = 0; j < 8; ++j) {
-                acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(weight, _mm256_loadu_ps(value + j * 8)));
+                acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(weight, LoadKV8(value + j * 8)));
             }
         }
     }
@@ -120,25 +145,33 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
         return;
     }
 
-    DispatchFloatingDtypes(q.dtype(), [&](auto tag) {
-        using T = typename decltype(tag)::type;
+    DispatchAttentionDtypes(q.dtype(), params.kv_cache_dtype, [&](auto input_tag, auto cache_tag) {
+        using T = typename decltype(input_tag)::type;
+        using CacheT = typename decltype(cache_tag)::type;
         const auto* queries = static_cast<const T*>(q.data_ptr());
         const auto* keys = static_cast<const T*>(k.data_ptr());
         const auto* values = static_cast<const T*>(v.data_ptr());
 
         const auto key_at = [&](std::size_t block_start, std::size_t pos) {
-            return params.blocks[block_start + pos / block_size] + layer_offset + (pos % block_size) * kv_channels;
+            auto* page = static_cast<CacheT*>(params.blocks[block_start + pos / block_size]);
+            return page + layer_offset + (pos % block_size) * kv_channels;
         };
 
         const auto write_kv = [&](std::size_t i) {
             auto* key = key_at(params.block_starts[i], positions[i]);
             const auto src = i * kv_channels;
-            std::transform(keys + src, keys + src + kv_channels, key, cpu::Load<T>);
-            std::transform(values + src, values + src + kv_channels, key + value_offset, cpu::Load<T>);
+            if constexpr (std::is_same_v<T, CacheT>) {
+                std::copy_n(keys + src, kv_channels, key);
+                std::copy_n(values + src, kv_channels, key + value_offset);
+            } else {
+                std::transform(keys + src, keys + src + kv_channels, key, cpu::Load<T>);
+                std::transform(values + src, values + src + kv_channels, key + value_offset, cpu::Load<T>);
+            }
         };
 
 #ifdef MINI_INFER_X86_AVX2
-        const bool avx2 = head_width == 64 && cpu::HasAVX2();
+        const bool avx2 = head_width == 64 && cpu::HasAVX2() &&
+                          (!std::is_same_v<CacheT, Float16> || cpu::HasF16C());
 #endif
         const auto attend = [&](std::ptrdiff_t job, float* scores) {
             const auto row = job / heads;
@@ -149,8 +182,8 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
             const auto* query = queries + offset;
 #ifdef MINI_INFER_X86_AVX2
             if (avx2) {
-                PagedHead64AVX2(query, params.blocks + block_start, layer_offset + kv_offset, block_size,
-                                kv_channels, visible, scale, scores, static_cast<T*>(result) + offset);
+                PagedHead64AVX2<CacheT>(query, params.blocks + block_start, layer_offset + kv_offset, block_size,
+                                        kv_channels, visible, scale, scores, static_cast<T*>(result) + offset);
                 return;
             }
 #endif
@@ -158,7 +191,7 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
             for (std::size_t pos = 0; pos < visible; ++pos) {
                 const auto* key = key_at(block_start, pos) + kv_offset;
                 float dot = 0.0f;
-                for (std::size_t col = 0; col < head_width; ++col) dot += static_cast<float>(query[col]) * key[col];
+                for (std::size_t col = 0; col < head_width; ++col) dot += cpu::Load(query[col]) * cpu::Load(key[col]);
                 scores[pos] = dot * scale;
                 maximum = std::max(maximum, scores[pos]);
             }
@@ -171,7 +204,7 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
             for (std::size_t pos = 0; pos < visible; ++pos) {
                 const auto* value = key_at(block_start, pos) + value_offset + kv_offset;
                 const float weight = scores[pos] / denominator;
-                for (std::size_t col = 0; col < head_width; ++col) out[col] += weight * value[col];
+                for (std::size_t col = 0; col < head_width; ++col) out[col] += weight * cpu::Load(value[col]);
             }
             if (head_width == 64) std::transform(local, local + 64, static_cast<T*>(result) + offset, cpu::Store<T>);
         };

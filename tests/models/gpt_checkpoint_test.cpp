@@ -191,13 +191,19 @@ void CheckConfigDispatch(const fs::path& path) {
     ExpectError("Unsupported model: unknown", [&] { (void)LoadModel(path, Device::kCPU); });
 }
 
-void CheckLlamaTrainingStep(const ModelConfig& config, const ModelInput& input, const Tensor& targets) {
+void CheckLlamaTrainingStep(const ModelConfig& config, const InferenceConfig& inference_config,
+                            const Tensor& input_ids, const Tensor& targets) {
     auto model = LoadCausalLM(config, kLoadDevice);
     model->to_(Dtype::kFloat32);
     const auto parameters = model->parameters();
     Adam optimizer(parameters);
     const auto before = parameters.front().detach().clone();
 
+    // 训练副本已转为 FP32，按转换后的类型建池，不能沿用 BF16 推理页。
+    BlockManagerConfig pool(inference_config, model->config(), 0);
+    pool.budget_bytes = pool.block_stride_bytes();
+    BlockManager blocks(pool);
+    const ModelInput input({{input_ids, 0, blocks.block_table(blocks.allocate_block(1).value(), 0), false}});
     auto loss = cross_entropy(model->forward(input, false), targets);
     const auto host_loss = loss.detach().to(Device::kCPU);
     Check(std::isfinite(*static_cast<const float*>(host_loss.data_ptr())), "Converted Llama training loss must be finite");
@@ -239,7 +245,7 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     auto& llama = dynamic_cast<Llama&>(*restored);
 
     constexpr int block_size = 4;
-    const auto page_bytes = 2 * config.layers * block_size * config.num_key_value_heads * config.head_dim * sizeof(float);
+    const auto page_bytes = 2 * config.layers * block_size * config.num_key_value_heads * config.head_dim * dtype_size(dtype);
     const auto page_allocation = AlignBlockSize(kLoadDevice, page_bytes);
     InferenceConfig inference_config;
     inference_config.device = kLoadDevice;
@@ -248,10 +254,10 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     const BlockManagerConfig block_manager_config(inference_config, config, 4 * page_allocation);
     Check(block_manager_config.kv_width == 8, "GQA KV width uses the model's KV heads and explicit head dimension");
     BlockManager blocks(block_manager_config);
-    const auto full_pages = blocks.block_addresses(blocks.allocate_block(2).value(), 0);
-    const auto split_pages = blocks.block_addresses(blocks.allocate_block(2).value(), 0);
+    const auto full_pages = blocks.block_table(blocks.allocate_block(2).value(), 0);
+    const auto split_pages = blocks.block_table(blocks.allocate_block(2).value(), 0);
     const std::int32_t ids[] = {1, 7, 2, 5, 3};
-    const auto input = [&](int start, int count, const std::vector<float*>& pages) {
+    const auto input = [&](int start, int count, const KVBlockTable& pages) {
         return ModelInput({{Tensor(ids + start, {count}, Dtype::kInt32, kLoadDevice),
                             static_cast<std::size_t>(start), pages, start != 0}});
     };
@@ -259,7 +265,7 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     if (dtype == Dtype::kBFloat16) {
         // 用同一段 token 错开一位做下一词预测，训练副本不影响后面的推理对照。
         const Tensor targets(ids + 1, {4}, Dtype::kInt32, kLoadDevice);
-        CheckLlamaTrainingStep(*model_config, input(0, 4, full_pages), targets);
+        CheckLlamaTrainingStep(*model_config, inference_config, Tensor(ids, {4}, Dtype::kInt32, kLoadDevice), targets);
     }
 
     Tensor direct({1, config.vocab_size}, Dtype::kFloat32, kLoadDevice);
@@ -396,12 +402,16 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
                     "Llama BF16 embedding converted to FP32");
 
         module.to_(kLoadDevice);
-        const auto converted = llama.forward(input(0, 5, full_pages), false);
+        BlockManagerConfig fp32_config(inference_config, owned_config, 0);
+        fp32_config.budget_bytes = 2 * fp32_config.block_stride_bytes();
+        BlockManager fp32_blocks(fp32_config);
+        const auto fp32_pages = fp32_blocks.block_table(fp32_blocks.allocate_block(2).value(), 0);
+        const auto converted = llama.forward(input(0, 5, fp32_pages), false);
         Check(converted.device() == kLoadDevice && converted.dtype() == Dtype::kFloat32, "Converted Llama forward");
         llama.save(directory / "fp32");
         const auto reloaded = LoadModel(directory / "fp32", kLoadDevice);
         Check(reloaded->config().dtype == Dtype::kFloat32, "Saved Llama dtype");
-        const auto replay = dynamic_cast<Llama&>(*reloaded).forward(input(0, 5, full_pages), false);
+        const auto replay = dynamic_cast<Llama&>(*reloaded).forward(input(0, 5, fp32_pages), false);
         CheckTensor(replay.to(Device::kCPU), converted.to(Device::kCPU), "Converted Llama checkpoint logits");
 
         module.to_(Dtype::kBFloat16);
@@ -648,15 +658,15 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const Tok
 
 void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConfig& inference_config) {
     const auto& config = reference.config();
-    const auto block_bytes = 2 * inference_config.cache_config.block_size * config.layers * config.channels * sizeof(float);
-    const BlockManagerConfig block_manager_config(inference_config, config, 3 * AlignBlockSize(kLoadDevice, block_bytes));
+    BlockManagerConfig block_manager_config(inference_config, config, 0);
+    block_manager_config.budget_bytes = 3 * block_manager_config.block_stride_bytes();
     BlockManager blocks(block_manager_config);
     const std::int32_t a_ids[] = {2, 3, 5};
     const std::int32_t b_ids[] = {7, 11, 13, 17, 19};
     const ModelInputItem a(Tensor(a_ids, {3}, Dtype::kInt32, kLoadDevice), 0,
-                           blocks.block_addresses(blocks.allocate_block(1).value(), 0), false, 42, false);
+                           blocks.block_table(blocks.allocate_block(1).value(), 0), false, 42, false);
     const ModelInputItem b(Tensor(b_ids, {5}, Dtype::kInt32, kLoadDevice), 0,
-                           blocks.block_addresses(blocks.allocate_block(2).value(), 0), false, 17, true);
+                           blocks.block_table(blocks.allocate_block(2).value(), 0), false, 17, true);
 
     const auto batch = worker.execute(ModelInput({a, b}));
     Check(batch.batches.size() == 2 && batch.batches[0].req_id == 42 && batch.batches[1].req_id == 17,
@@ -785,13 +795,12 @@ void TestModelRoundTrip(const fs::path& path) {
         prefill_config.device = device;
         const auto block_size = prefill_config.cache_config.block_size;
         const auto page_count = (prompt.numel() - 1) / block_size + 1;
-        const auto page_bytes = 2 * block_size * config.layers * config.channels * sizeof(float);
-        const BlockManagerConfig block_manager_config(prefill_config, lm.config(),
-                                                      page_count * AlignBlockSize(device, page_bytes));
+        BlockManagerConfig block_manager_config(prefill_config, lm.config(), 0);
+        block_manager_config.budget_bytes = page_count * block_manager_config.block_stride_bytes();
         BlockManager blocks(block_manager_config);
         const auto pages = blocks.allocate_block(page_count);
         Check(pages.has_value(), "allocate checkpoint prefill pages");
-        return lm.forward(ModelInput({{prompt.to(device), 0, blocks.block_addresses(*pages, 0), false}}), false);
+        return lm.forward(ModelInput({{prompt.to(device), 0, blocks.block_table(*pages, 0), false}}), false);
     };
     const Tensor logits = prefill(dynamic_cast<CausalLM&>(*restored), kLoadDevice);
     const Tensor reference = prefill(model, Device::kCPU);

@@ -55,7 +55,7 @@ Tensor BatchLoss(CausalLM& model, const TokenIds& tokens, const std::vector<std:
     for (const auto start : starts) {
         Tensor ids(tokens.data() + start, {length}, Dtype::kInt32, device);
         const auto pages = blocks.allocate_block(blocks_per_sequence).value();
-        batches.emplace_back(std::move(ids), 0, blocks.block_addresses(pages, 0), false);
+        batches.emplace_back(std::move(ids), 0, blocks.block_table(pages, 0), false);
         targets.insert(targets.end(), tokens.begin() + start + 1, tokens.begin() + start + length + 1);
     }
     const Tensor target(targets.data(), {static_cast<int>(targets.size())}, Dtype::kInt32, device);

@@ -27,18 +27,19 @@ template <typename T>
 using CUDAFloat = std::conditional_t<std::is_same_v<T, Float16>, __half,
                                      std::conditional_t<std::is_same_v<T, BFloat16>, __nv_bfloat16, float>>;
 
-__device__ float* BlockRow(const PagedAttentionParams& params, int channels,
-                           std::size_t block_start, std::size_t position) {
-    return params.blocks[block_start + position / params.block_size] + params.layer_offset +
-           (position % params.block_size) * channels;
+template <typename CacheT>
+__device__ CacheT* BlockRow(const PagedAttentionParams& params, int channels,
+                            std::size_t block_start, std::size_t position) {
+    auto* page = static_cast<CacheT*>(params.blocks[block_start + position / params.block_size]);
+    return page + params.layer_offset + (position % params.block_size) * channels;
 }
 
-template <typename T>
+template <typename CacheT, typename T>
 __global__ void WriteBlockKV(const T* k, const T* v, PagedAttentionParams params, int channels, std::size_t count) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const auto row = i / channels;
-    auto* dst = BlockRow(params, channels, params.block_starts[row], params.position_ids[row]) + i % channels;
+    auto* dst = BlockRow<CacheT>(params, channels, params.block_starts[row], params.position_ids[row]) + i % channels;
     dst[0] = k[i];
     dst[params.block_size * channels] = v[i];
 }
@@ -98,36 +99,61 @@ __global__ void MergeSplitKV64(const Partial64* partials, int splits, T* output)
     Merge64<kMergeWarps>(partials + blockIdx.x * splits, splits, output + blockIdx.x * 64);
 }
 
+// 8 个 lane 合作读取 16 列。FP32 保留原有的求和顺序，半精度每个 lane 一次读取相邻两列。
+template <typename CacheT>
+__device__ float2 LoadPair64(const CacheT* src) {
+    if constexpr (std::is_same_v<CacheT, float>) {
+        return make_float2(src[0], src[8]);
+    } else if constexpr (std::is_same_v<CacheT, __half>) {
+        return __half22float2(*reinterpret_cast<const __half2*>(src));
+    } else {
+        return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(src));
+    }
+}
+
 // 每个 warp 的四组线程交错遍历 KV，每轮处理 4 行。多个 warp 按轮次分摊同一个头。
-template <typename T>
+template <typename CacheT, typename T>
 __device__ __forceinline__ void AttentionWarp64(const T* q, const PagedAttentionParams& params, int kv_channels,
-                                               int heads, std::size_t i, int split, int splits, T* output, Partial64* partial) {
+                                                int heads, std::size_t i, int split, int splits, T* output, Partial64* partial) {
     const auto block_start = params.block_starts[i / heads];
     const std::size_t position = params.position_ids[i / heads];
     const int group = threadIdx.x / 8, lane = threadIdx.x % 8;
     const int group_size = heads / (kv_channels / 64);
-    const auto kv_offset = (i % heads / group_size) * 64 + lane;
+    // Q、分段结果和最终输出都沿用 LoadPair64 的列顺序。相邻半精度元素配对后，点积的求和顺序也会改变。
+    const auto col = [lane](int j) {
+        if constexpr (std::is_same_v<CacheT, float>) return lane + 8 * j;
+        return 2 * lane + 16 * (j / 2) + j % 2;
+    };
+    const auto kv_offset = (i % heads / group_size) * 64 + col(0);
     const unsigned mask = 0xffu << (8 * group);
     float query[8], acc[8] = {};
 #pragma unroll
-    for (int j = 0; j < 8; ++j) query[j] = static_cast<float>(q[i * 64 + lane + 8 * j]);
+    for (int j = 0; j < 8; ++j) query[j] = static_cast<float>(q[i * 64 + col(j)]);
 
     float maximum = -CUDART_INF_F, sum = 0.0f;
     // 展开相邻迭代，让后续 KV 的寻址和读取与当前行的点积重叠。
 #pragma unroll 4
     for (std::size_t pos = 4 * split + group; pos <= position; pos += 4 * splits) {
-        const auto* key = BlockRow(params, kv_channels, block_start, pos) + kv_offset;
+        const auto* key = BlockRow<CacheT>(params, kv_channels, block_start, pos) + kv_offset;
         const auto* value = key + params.block_size * kv_channels;
         float dot = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) dot += query[j] * key[8 * j];
+        for (int j = 0; j < 4; ++j) {
+            const float2 k = LoadPair64(key + 16 * j);
+            dot += query[2 * j] * k.x;
+            dot += query[2 * j + 1] * k.y;
+        }
         for (int d = 4; d; d /= 2) dot += __shfl_xor_sync(mask, dot, d);
         const float score = dot * 0.125f;
         const float next = fmaxf(maximum, score);
         const float scale = expf(maximum - next), weight = expf(score - next);
         sum = sum * scale + weight;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) acc[j] = acc[j] * scale + weight * value[8 * j];
+        for (int j = 0; j < 4; ++j) {
+            const float2 v = LoadPair64(value + 16 * j);
+            acc[2 * j] = acc[2 * j] * scale + weight * v.x;
+            acc[2 * j + 1] = acc[2 * j + 1] * scale + weight * v.y;
+        }
         maximum = next;
     }
 
@@ -147,33 +173,35 @@ __device__ __forceinline__ void AttentionWarp64(const T* q, const PagedAttention
         float value = acc[j] * scale;
         for (int d = 16; d >= 8; d /= 2) value += __shfl_xor_sync(0xffffffff, value, d);
         if (group == 0) {
-            if (partial) partial->acc[lane + 8 * j] = value;
-            else output[i * 64 + lane + 8 * j] = static_cast<T>(value / sum);
+            if (partial)
+                partial->acc[col(j)] = value;
+            else
+                output[i * 64 + col(j)] = static_cast<T>(value / sum);
         }
     }
 }
 
-template <typename T>
+template <typename CacheT, typename T>
 __global__ void PagedAttentionWarp64(const T* q, PagedAttentionParams params, int kv_channels,
                                      int heads, std::size_t count, T* output) {
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.y + threadIdx.y;
-    if (i < count) AttentionWarp64(q, params, kv_channels, heads, i, 0, 1, output, nullptr);
+    if (i < count) AttentionWarp64<CacheT>(q, params, kv_channels, heads, i, 0, 1, output, nullptr);
 }
 
 // 短序列在同一个 block 内合并，省去第二次内核启动和全局内存读写。
-template <int Warps, typename T>
+template <int Warps, typename CacheT, typename T>
 __global__ void PagedAttentionBlock64(const T* q, PagedAttentionParams params, int kv_channels, int heads, T* output) {
     __shared__ Partial64 partials[Warps];
     const std::size_t i = blockIdx.x;
-    AttentionWarp64(q, params, kv_channels, heads, i, threadIdx.y, Warps, output, &partials[threadIdx.y]);
+    AttentionWarp64<CacheT>(q, params, kv_channels, heads, i, threadIdx.y, Warps, output, &partials[threadIdx.y]);
     __syncthreads();
     if (threadIdx.y == 0) Merge64<1>(partials, Warps, output + i * 64);
 }
 
-template <typename T>
+template <typename CacheT, typename T>
 __global__ void SplitKV64(const T* q, PagedAttentionParams params, int kv_channels, int heads, Partial64* partials) {
     auto* partial = partials + blockIdx.x * gridDim.y + blockIdx.y;
-    AttentionWarp64<T>(q, params, kv_channels, heads, blockIdx.x, blockIdx.y, gridDim.y, nullptr, partial);
+    AttentionWarp64<CacheT, T>(q, params, kv_channels, heads, blockIdx.x, blockIdx.y, gridDim.y, nullptr, partial);
 }
 
 // 只在整批都能直接读取当前 K/V 时走 Flash，否则由分页 warp 读取历史。
@@ -221,7 +249,7 @@ bool LaunchFlashPrefill64(const T* q, const T* k, const T* v, const PagedAttenti
 }
 
 // 其他头宽的通用路径。
-template <typename T>
+template <typename CacheT, typename T>
 __global__ void PagedCausalAttentionKernel(const T* q, PagedAttentionParams params, int channels,
                                            int kv_channels, int heads, std::size_t rows, float* output) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -237,16 +265,16 @@ __global__ void PagedCausalAttentionKernel(const T* q, PagedAttentionParams para
     float denominator = 0.0f;
     for (int col = 0; col < head_width; ++col) out[col] = 0.0f;
     for (std::size_t pos = 0; pos <= position; ++pos) {
-        const auto* key = BlockRow(params, kv_channels, block_start, pos) + head_offset;
+        const auto* key = BlockRow<CacheT>(params, kv_channels, block_start, pos) + head_offset;
         const auto* value = key + params.block_size * kv_channels;
         float dot = 0.0f;
-        for (int col = 0; col < head_width; ++col) dot += static_cast<float>(q_row[col]) * key[col];
+        for (int col = 0; col < head_width; ++col) dot += static_cast<float>(q_row[col]) * static_cast<float>(key[col]);
         const float score = dot * scale;
         const float next_max = fmaxf(maximum, score);
         const float previous_scale = expf(maximum - next_max);
         const float weight = expf(score - next_max);
         denominator = denominator * previous_scale + weight;
-        for (int col = 0; col < head_width; ++col) out[col] = out[col] * previous_scale + weight * value[col];
+        for (int col = 0; col < head_width; ++col) out[col] = out[col] * previous_scale + weight * static_cast<float>(value[col]);
         maximum = next_max;
     }
     for (int col = 0; col < head_width; ++col) out[col] /= denominator;
@@ -269,12 +297,13 @@ void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, 
         return;
     }
 
-    DispatchFloatingDtypes(q.dtype(), [&](auto tag) {
-        using T = CUDAFloat<typename decltype(tag)::type>;
+    DispatchAttentionDtypes(q.dtype(), params.kv_cache_dtype, [&](auto input_tag, auto cache_tag) {
+        using T = CUDAFloat<typename decltype(input_tag)::type>;
+        using CacheT = CUDAFloat<typename decltype(cache_tag)::type>;
         const auto* queries = static_cast<const T*>(q.data_ptr());
         const auto* keys = static_cast<const T*>(k.data_ptr());
         const auto* values = static_cast<const T*>(v.data_ptr());
-        WriteBlockKV<<<Blocks(k.numel()), kThreads>>>(keys, values, params, k.size(1), k.numel());
+        WriteBlockKV<CacheT><<<Blocks(k.numel()), kThreads>>>(keys, values, params, k.size(1), k.numel());
         CUDA_CHECK(cudaGetLastError());
         if (head64) {
             auto* out = static_cast<T*>(output.data_ptr());
@@ -285,23 +314,23 @@ void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, 
             const int length = params.max_kv_len;
             if (!decode || length < 16 || rows > 1152) {
                 const dim3 block(32, rows < 32 ? 1 : 4);
-                PagedAttentionWarp64<<<(rows + block.y - 1) / block.y, block>>>(
+                PagedAttentionWarp64<CacheT><<<(rows + block.y - 1) / block.y, block>>>(
                     queries, params, k.size(1), heads, rows, out);
             } else if (partials) {
                 // 长序列跨 block 分摊。每段至少 8 个 token，并给每个头预留至少 4 段。
                 const int splits = std::min({128, length / 8, static_cast<int>(kMaxPartials / rows)});
-                SplitKV64<<<dim3(rows, splits), 32>>>(queries, params, k.size(1), heads, partials);
+                SplitKV64<CacheT><<<dim3(rows, splits), 32>>>(queries, params, k.size(1), heads, partials);
                 CUDA_CHECK(cudaGetLastError());
                 MergeSplitKV64<<<rows, dim3(32, kMergeWarps)>>>(partials, splits, out);
             } else if (rows <= 128) {
-                PagedAttentionBlock64<16><<<rows, dim3(32, 16)>>>(queries, params, k.size(1), heads, out);
+                PagedAttentionBlock64<16, CacheT><<<rows, dim3(32, 16)>>>(queries, params, k.size(1), heads, out);
             } else {
-                PagedAttentionBlock64<4><<<rows, dim3(32, 4)>>>(queries, params, k.size(1), heads, out);
+                PagedAttentionBlock64<4, CacheT><<<rows, dim3(32, 4)>>>(queries, params, k.size(1), heads, out);
             }
             CUDA_CHECK(cudaGetLastError());
             return;
         }
-        PagedCausalAttentionKernel<<<Blocks(rows), kThreads>>>(
+        PagedCausalAttentionKernel<CacheT><<<Blocks(rows), kThreads>>>(
             queries, params, q.size(1), k.size(1), heads, rows, static_cast<float*>(output.data_ptr()));
         CUDA_CHECK(cudaGetLastError());
     });

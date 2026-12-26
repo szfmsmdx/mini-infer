@@ -97,34 +97,53 @@ void CheckBlockPoolStorage(Device device) {
         const std::size_t stride = device == Device::kCPU ? 64 : 256;
         Check(blocks.num_blocks() == 512 / stride, "profile budget includes block alignment");
         const auto ids = blocks.allocate_block(blocks.num_blocks()).value();
-        const auto addresses = blocks.block_addresses(ids, 0);
+        const auto addresses = blocks.block_table(ids, 0).addresses;
         const auto base = reinterpret_cast<std::uintptr_t>(addresses.front());
         for (std::size_t i = 0; i < ids.size(); ++i) {
             Check(reinterpret_cast<std::uintptr_t>(addresses[i]) == base + ids[i] * stride, "KV page address by block ID");
         }
         Check(stats().allocations == before.allocations + 1, "KV pages share one allocator allocation");
     }
+    // 同一份预算在两种设备上都能放一页 FP32，或两页半精度 KV。
+    BlockManagerConfig pool;
+    pool.block_size = kBlockSize;
+    pool.num_layers = 1;
+    pool.kv_width = 16;
+    pool.device = device;
+    pool.budget_bytes = 512;
+    Check(BlockManager(pool).num_blocks() == 1, "one FP32 page");
+    for (const auto dtype : {Dtype::kFloat16, Dtype::kBFloat16}) {
+        pool.kv_cache_dtype = dtype;
+        BlockManager blocks(pool);
+        Check(blocks.num_blocks() == 2, "two half-precision pages");
+        const auto table = blocks.block_table(blocks.allocate_block(2).value(), 0);
+        Check(table.dtype == dtype && table.addresses[1] == static_cast<std::byte*>(table.addresses[0]) + 256,
+              "KV page table preserves dtype and stride");
+    }
+    pool.kv_cache_dtype = Dtype::kInt8;
+    CheckThrows<std::invalid_argument>([&] { BlockManager blocks(pool); }, "integer KV block dtype");
     Check(stats().allocated_bytes == before.allocated_bytes, "destroying the pool releases its storage");
 }
 
-BlockManagerConfig MakeBlockManagerConfig(const GPTConfig& config, std::size_t count, Device device) {
-    const auto page_bytes = 2 * kBlockSize * config.layers * config.channels * dtype_size(Dtype::kFloat32);
+BlockManagerConfig MakeBlockManagerConfig(const GPTConfig& config, std::size_t count, Device device,
+                                          Dtype cache_dtype = Dtype::kFloat32) {
     BlockManagerConfig blocks;
     blocks.block_size = kBlockSize;
-    blocks.budget_bytes = count * AlignBlockSize(device, page_bytes);
     blocks.num_layers = config.layers;
     blocks.kv_width = config.channels;
     blocks.device = device;
+    blocks.kv_cache_dtype = cache_dtype;
+    blocks.budget_bytes = count * blocks.block_stride_bytes();
     return blocks;
 }
 
-void CheckBlockNear(const BlockManagerConfig& config, const float* actual, const float* expected, std::size_t tokens,
+void CheckBlockNear(const BlockManagerConfig& config, const void* actual, const void* expected, std::size_t tokens,
                     const char* message) {
     const auto plane_size = config.block_size * config.kv_width;
     std::vector<float> a(tokens * config.kv_width), b(a.size());
     for (int layer = 0; layer < config.num_layers; ++layer) {
-        const auto* src_a = actual + layer * 2 * plane_size;
-        const auto* src_b = expected + layer * 2 * plane_size;
+        const auto* src_a = static_cast<const float*>(actual) + layer * 2 * plane_size;
+        const auto* src_b = static_cast<const float*>(expected) + layer * 2 * plane_size;
         for (std::size_t plane = 0; plane < 2; ++plane) {
             CopyBytes(a.data(), Device::kCPU, src_a + plane * plane_size, config.device, a.size() * sizeof(float));
             CopyBytes(b.data(), Device::kCPU, src_b + plane * plane_size, config.device, b.size() * sizeof(float));
@@ -173,6 +192,30 @@ void CheckConfig(const std::filesystem::path& path) {
         invalid.cache_config.kv_cache_ratio = invalid_ratio;
         CheckThrows<std::invalid_argument>([&] { invalid.validate(); }, "invalid KV cache ratio");
     }
+    auto invalid_cache = defaults.cache_config;
+    invalid_cache.kv_cache_dtype = Dtype::kInt32;
+    CheckThrows<std::invalid_argument>([&] { invalid_cache.validate(); }, "integer KV cache dtype");
+    auto dtype = custom["scheduler"]["block_manager"]["kv_cache_dtype"];
+    GPTConfig model{16, 32, 128, 2, 2};
+    model.dtype = Dtype::kBFloat16;
+    const BlockManagerConfig implicit(defaults, model, 0);
+    Check(implicit.kv_cache_dtype == model.dtype, "missing KV dtype follows model");
+    dtype = "auto";
+    const BlockManagerConfig automatic(LoadInferenceConfig(custom), model, 0);
+    Check(automatic.kv_cache_dtype == model.dtype, "auto KV dtype follows model");
+    dtype = "float32";
+    const BlockManagerConfig wide(LoadInferenceConfig(custom), model, 0);
+    Check(wide.kv_cache_dtype == Dtype::kFloat32 && wide.block_stride_bytes() == 2 * automatic.block_stride_bytes(),
+          "explicit FP32 overrides BF16 and doubles the aligned KV stride");
+    dtype = "bfloat16";
+    Check(LoadInferenceConfig(custom).cache_config.kv_cache_dtype == model.dtype, "explicit BF16 KV");
+    dtype = "float16";
+    const auto fp16 = LoadInferenceConfig(custom);
+    Check(fp16.cache_config.kv_cache_dtype == Dtype::kFloat16, "explicit FP16 KV");
+    CheckThrows<std::invalid_argument>([&] { BlockManagerConfig(fp16, model, 0); }, "incompatible KV dtype");
+    dtype = "nvfp4";
+    CheckThrows<std::invalid_argument>([&] { LoadInferenceConfig(custom); }, "unimplemented KV format");
+    dtype = "auto";
     custom["scheduler"]["block_manager"]["block_size"] = 0;
     CheckThrows<std::invalid_argument>([&] { LoadInferenceConfig(custom); }, "zero block size");
     CheckThrows<std::runtime_error>([&] { ReadYamlConfig(path.string() + ".missing"); }, "missing YAML file");
@@ -213,14 +256,14 @@ void CheckIncrementalForward(Device device) {
     const Tensor tokens = request.input_tokens(0, 4, device);
     Request reference(request.token_ids());
     Check(cache.allocate(reference, 4), "allocate full-forward reference page");
-    const auto full_addresses = blocks.block_addresses(reference.block_ids(), 0);
-    const Tensor full = model.forward(ModelInput({{tokens, 0, full_addresses, false}}), false);
+    const auto full_table = blocks.block_table(reference.block_ids(), 0);
+    const Tensor full = model.forward(ModelInput({{tokens, 0, full_table, false}}), false);
 
     const auto run_step = [&](std::size_t count, bool is_decode) {
         const auto kv_len = request.num_computed_tokens();
         Check(cache.allocate(request, count), "allocate incremental cache pages");
         const ModelInput input({{request.input_tokens(kv_len, count, device), kv_len,
-                                 blocks.block_addresses(request.block_ids(), kv_len), is_decode}});
+                                 blocks.block_table(request.block_ids(), kv_len), is_decode}});
         Check(input.cu_seqlens_q().back() == static_cast<int>(count) &&
                   input.batches().front().is_prefill() == !is_decode,
               "scheduled model input");
@@ -232,8 +275,8 @@ void CheckIncrementalForward(Device device) {
     run_step(2, false);
     run_step(1, true);
     run_step(1, true);
-    const auto addresses = blocks.block_addresses(request.block_ids(), request.num_computed_tokens());
-    CheckBlockNear(block_manager_config, addresses.front(), full_addresses.front(), 4,
+    const auto table = blocks.block_table(request.block_ids(), request.num_computed_tokens());
+    CheckBlockNear(block_manager_config, table.addresses.front(), full_table.addresses.front(), 4,
                    "incremental K/V cache differs from full forward");
     Check(request.input_tokens(4, 0).empty(), "zero scheduled tokens");
     CheckThrows<std::out_of_range>([&] { request.input_tokens(5, 0); }, "request start beyond the sequence");
@@ -243,11 +286,11 @@ void CheckIncrementalForward(Device device) {
     CheckThrows<std::invalid_argument>([&] { model.forward(ModelInput(std::vector<ModelInputItem>{}), false); },
                                        "empty model input");
     CheckThrows<std::invalid_argument>([&] {
-        model.forward(ModelInput({{tokens.narrow(0, 0, 1), 4, addresses, true}}), false);
+        model.forward(ModelInput({{tokens.narrow(0, 0, 1), 4, table, true}}), false);
     },
                                        "history plus input exceeds model context");
     CheckThrows<std::invalid_argument>([&] {
-        ModelInputItem(Tensor({1}, Dtype::kFloat32), 0, addresses, false);
+        ModelInputItem(Tensor({1}, Dtype::kFloat32), 0, table, false);
     },
                                        "model input must contain Int32 token IDs");
     cache.release(request);
@@ -262,18 +305,20 @@ void CheckBatchDecode(Device device) {
     BlockManager blocks(block_manager_config);
     const auto pages = blocks.allocate_block(4);
     Check(pages.has_value(), "allocate batch-decode test pages");
-    const auto addresses = blocks.block_addresses(*pages, 0);
+    const auto table = blocks.block_table(*pages, 0);
+    const auto& addresses = table.addresses;
+    const auto page = [&](std::size_t i) { return KVBlockTable{table.dtype, {addresses[i]}}; };
     const std::int32_t a[] = {2, 4, 5};
     const std::int32_t b[] = {3, 6};
     const Tensor tokens_a(a, {3}, Dtype::kInt32, device);
     const Tensor tokens_b(b, {2}, Dtype::kInt32, device);
-    const auto expected_a = model.forward(ModelInput({{tokens_a, 0, {addresses[0]}, false}}), false);
-    const auto expected_b = model.forward(ModelInput({{tokens_b, 0, {addresses[1]}, false}}), false);
-    model.forward(ModelInput({{tokens_a.narrow(0, 0, 2), 0, {addresses[2]}, false}}), false);
-    model.forward(ModelInput({{tokens_b.narrow(0, 0, 1), 0, {addresses[3]}, false}}), false);
+    const auto expected_a = model.forward(ModelInput({{tokens_a, 0, page(0), false}}), false);
+    const auto expected_b = model.forward(ModelInput({{tokens_b, 0, page(1), false}}), false);
+    model.forward(ModelInput({{tokens_a.narrow(0, 0, 2), 0, page(2), false}}), false);
+    model.forward(ModelInput({{tokens_b.narrow(0, 0, 1), 0, page(3), false}}), false);
 
-    const ModelInput batch({{tokens_a.narrow(0, 2, 1), 2, {addresses[2]}, true},
-                            {tokens_b.narrow(0, 1, 1), 1, {addresses[3]}, true}});
+    const ModelInput batch({{tokens_a.narrow(0, 2, 1), 2, page(2), true},
+                            {tokens_b.narrow(0, 1, 1), 1, page(3), true}});
     const Tensor logits = model.forward(batch, false);
     Check(logits.shape() == std::vector<int>{2, config.vocab_size}, "packed batch decode logits shape");
     CheckNear(logits[0], expected_a[2], "batch decode first sequence");
@@ -296,10 +341,10 @@ void CheckPagedBatchForward(Device device) {
     BlockManager reference_blocks(MakeBlockManagerConfig(config, 2, device));
     const auto reference_pages = reference_blocks.allocate_block(2);
     Check(reference_pages.has_value(), "allocate one-shot reference pages");
-    const auto reference_addresses = reference_blocks.block_addresses(*reference_pages, 0);
+    const auto reference_table = reference_blocks.block_table(*reference_pages, 0);
     const auto full_forward = [&](const std::vector<std::int32_t>& tokens) {
         const Tensor ids(tokens.data(), {static_cast<int>(tokens.size())}, Dtype::kInt32, device);
-        return model.forward(ModelInput({{ids, 0, reference_addresses, false}}), false);
+        return model.forward(ModelInput({{ids, 0, reference_table, false}}), false);
     };
     const auto expected_prefill = full_forward(prefill);
     const auto expected_decode = full_forward(decode).narrow(0, 4, 1);
@@ -432,24 +477,24 @@ void CheckPackedRoPE(Device device, Dtype dtype, bool interleaved) {
     }
 }
 
-void CheckPagedGQA(Device device, Dtype dtype, const std::vector<int>& lengths) {
+void CheckPagedGQA(Device device, Dtype dtype, const std::vector<int>& lengths, Dtype cache_dtype = Dtype::kFloat32) {
     NogradNode no_grad;
     constexpr int heads = 9, kv_heads = 3, width = 64;
     constexpr int channels = heads * width, kv_width = kv_heads * width;
     const int last_rows = lengths.back();
     std::size_t page_count = 0;
     for (int rows : lengths) page_count += rows / kBlockSize + 1;
-    BlockManager blocks(MakeBlockManagerConfig({16, 64, kv_width, kv_heads, 1}, page_count, device));
+    BlockManager blocks(MakeBlockManagerConfig({16, 64, kv_width, kv_heads, 1}, page_count, device, cache_dtype));
     std::vector<ModelInputItem> batch;
     for (int rows : lengths) {
         // 每条请求预留一个 decode 位置，物理页逆序排列。
         auto pages = blocks.allocate_block(rows / kBlockSize + 1).value();
         std::reverse(pages.begin(), pages.end());
-        batch.emplace_back(Tensor({rows}, Dtype::kInt32, device), 0, blocks.block_addresses(pages, 0), false);
+        batch.emplace_back(Tensor({rows}, Dtype::kInt32, device), 0, blocks.block_table(pages, 0), false);
     }
     const ModelInput prefill(batch);
     const auto& item = batch.back();
-    const ModelInput decode({{Tensor({1}, Dtype::kInt32, device), item.num_input_tokens(), item.block_addresses(), true}});
+    const ModelInput decode({{Tensor({1}, Dtype::kInt32, device), item.num_input_tokens(), item.block_table(), true}});
     const int prefill_rows = prefill.cu_seqlens_q().back();
     const auto matrix = [device, dtype, prefill_rows](int cols, int seed) {
         std::vector<float> values((prefill_rows + 1) * cols);
@@ -485,8 +530,9 @@ void CheckPagedGQA(Device device, Dtype dtype, const std::vector<int>& lengths) 
         CheckNear(actual.narrow(0, start, count), expected, "paged GQA causal prefill and request boundary", tolerance);
     }
 
-    // 再用 FP32 读取同一批历史，避免输出舍入掩盖 KV 精度损失。
+    // 对 FP32 缓存再用 FP32 读取同一批历史，避免输出舍入掩盖 KV 精度损失。
     for (const auto step_dtype : {dtype, Dtype::kFloat32}) {
+        if (step_dtype != cache_dtype && cache_dtype != Dtype::kFloat32) continue;
         const auto last = [&](const Tensor& x) { return x.narrow(0, prefill_rows, 1).to(step_dtype); };
         const auto step = paged_causal_attention(last(q), last(k), last(v), heads, decode, 0);
         Check(step.dtype() == step_dtype && step.device() == device, "paged GQA decode metadata");
@@ -501,7 +547,7 @@ void CheckPagedPV(Device device, Dtype dtype) {
     constexpr int channels = heads * width, kv = kv_heads * width;
     BlockManager blocks(MakeBlockManagerConfig({16, 64, kv, kv_heads, 1}, rows / kBlockSize, device));
     const auto pages = blocks.allocate_block(rows / kBlockSize).value();
-    const ModelInput input({{Tensor({rows}, Dtype::kInt32, device), 0, blocks.block_addresses(pages, 0), false}});
+    const ModelInput input({{Tensor({rows}, Dtype::kInt32, device), 0, blocks.block_table(pages, 0), false}});
     std::vector<float> q(rows * channels), k(rows * kv), v(rows * kv);
     constexpr int group = channels / kv_heads;
     for (int i = 0; i < rows; ++i) {
@@ -559,8 +605,8 @@ void CheckPagedBackward(Device device) {
     BlockManager blocks(MakeBlockManagerConfig(config, 3, device));
     const auto first_pages = blocks.allocate_block(2).value();
     const auto second_pages = blocks.allocate_block(1).value();
-    const auto first_addresses = blocks.block_addresses(first_pages, 0);
-    const auto second_addresses = blocks.block_addresses(second_pages, 0);
+    const auto first_table = blocks.block_table(first_pages, 0);
+    const auto second_table = blocks.block_table(second_pages, 0);
     const auto matrix = [device](int rows, int seed) {
         std::vector<float> values(rows * 4);
         for (int i = 0; i < rows * 4; ++i) values[i] = ((i * seed + 3) % 17 - 8) * 0.125f;
@@ -570,9 +616,9 @@ void CheckPagedBackward(Device device) {
     const Tensor prefix_k = matrix(5, 3);
     const Tensor prefix_v = matrix(5, 5);
     const Tensor ids({5}, Dtype::kInt32, device);
-    const ModelInput prefix({{ids, 0, first_addresses, false}});
-    const ModelInput input({{Tensor({2}, Dtype::kInt32, device), 5, first_addresses, true},
-                            {Tensor({3}, Dtype::kInt32, device), 0, second_addresses, false}});
+    const ModelInput prefix({{ids, 0, first_table, false}});
+    const ModelInput input({{Tensor({2}, Dtype::kInt32, device), 5, first_table, true},
+                            {Tensor({3}, Dtype::kInt32, device), 0, second_table, false}});
     Check(input.block_addresses().size() == 3 && input.block_starts() == std::vector<std::size_t>{0, 0, 2, 2, 2},
           "packed block starts");
     const auto& positions = input.position_ids(device);
@@ -594,10 +640,23 @@ void CheckPagedBackward(Device device) {
     // Q/K/V 各有 5 行，只改变同一物理页的读写顺序和写入长度。
     const auto four = ids.narrow(0, 0, 4);
     const auto one = ids.narrow(0, 4, 1);
-    const ModelInputItem writer(four, 0, {first_addresses[0]}, false);
-    const ModelInputItem reader(one, 4, first_addresses, false);
-    const ModelInputItem partial(one, 0, {first_addresses[0]}, false);
-    const ModelInputItem long_reader(four, 4, first_addresses, false);
+    const KVBlockTable first_page{first_table.dtype, {first_table.addresses[0]}};
+    const ModelInputItem writer(four, 0, first_page, false);
+    const ModelInputItem reader(one, 4, first_table, false);
+    const ModelInputItem partial(one, 0, first_page, false);
+    const ModelInputItem narrow(one, 0, {Dtype::kBFloat16, {second_table.addresses[0]}}, false);
+    CheckThrows<std::invalid_argument>([&] { ModelInput({writer, narrow}); }, "mixed KV cache dtypes");
+    CheckThrows<std::invalid_argument>([&] {
+        paged_causal_attention(q[0].unsqueeze(0), k[0].unsqueeze(0), v[0].unsqueeze(0), 2, ModelInput({narrow}), 0);
+    },
+                                       "FP32 activations cannot use BF16 pages");
+    // 页地址在整批上传前检查，不把非法指针交给 CPU 或 CUDA 内核。
+    auto* misaligned = static_cast<std::byte*>(first_page.addresses[0]) + 2;
+    for (void* address : {static_cast<void*>(nullptr), static_cast<void*>(misaligned)}) {
+        const ModelInput invalid({{one, 0, {Dtype::kBFloat16, {address}}, false}});
+        CheckThrows<std::invalid_argument>([&] { invalid.validate_blocks(false); }, "invalid KV block address");
+    }
+    const ModelInputItem long_reader(four, 4, first_table, false);
     CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, ModelInput({reader, writer}), 0); },
                                        "a reader cannot precede its KV writer");
     CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, ModelInput({writer, partial}), 0); },
@@ -656,8 +715,8 @@ void CheckPagedGPTBackward(Device device) {
     const auto b = blocks.allocate_block(1).value();
     const std::int32_t first[] = {2, 3};
     const std::int32_t second[] = {4, 5, 6};
-    const ModelInput input({{Tensor(first, {2}, Dtype::kInt32, device), 0, blocks.block_addresses(a, 0), false},
-                            {Tensor(second, {3}, Dtype::kInt32, device), 0, blocks.block_addresses(b, 0), false}});
+    const ModelInput input({{Tensor(first, {2}, Dtype::kInt32, device), 0, blocks.block_table(a, 0), false},
+                            {Tensor(second, {3}, Dtype::kInt32, device), 0, blocks.block_table(b, 0), false}});
     model.forward(input, false).sum().backward();
     int attention_weights = 0;
     for (const auto& [name, parameter] : model.named_parameters()) {
@@ -707,6 +766,10 @@ int main(int argc, char* argv[]) {
             }
             // 变长序列覆盖尾块。
             CheckPagedGQA(device, dtype, {1, 15, 19, 48});
+            // 同精度页分别覆盖单 warp、块内合并和跨块合并。
+            CheckPagedGQA(device, dtype, {14}, dtype);
+            CheckPagedGQA(device, dtype, {1, 17, 33}, dtype);
+            CheckPagedGQA(device, dtype, {259}, dtype);
             CheckPagedPV(device, dtype);
         }
         CheckPagedBackward(device);

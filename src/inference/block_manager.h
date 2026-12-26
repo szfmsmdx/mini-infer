@@ -9,6 +9,7 @@
 
 #include "mini_infer/core/tensor/allocator.h"
 #include "mini_infer/core/tensor/device.h"
+#include "mini_infer/inference/model_input.h"
 
 #define MINI_INFER_ROOT_HASH (-1)
 
@@ -27,6 +28,9 @@ struct BlockManagerConfig {
     int num_layers = 0;
     int kv_width = 0; // 一个 token 在本设备单层的 K 向量宽度，V 的宽度相同。
     Device device = Device::kCPU;
+    Dtype kv_cache_dtype = Dtype::kFloat32;
+
+    std::size_t block_stride_bytes() const;
 };
 
 using BlockId = std::size_t;
@@ -58,8 +62,8 @@ public:
 
     std::size_t block_size() const noexcept;
     Device device() const noexcept { return device_; }
-    // 按块表顺序返回请求持有的 FP32 KV 块地址。
-    std::vector<float*> block_addresses(const std::vector<BlockId>& block_ids, std::size_t kv_len) const;
+    // 按块表顺序返回请求持有的 KV 块地址及其元素类型。
+    KVBlockTable block_table(const std::vector<BlockId>& block_ids, std::size_t kv_len) const;
     std::size_t num_blocks() const noexcept;
     std::size_t num_free_blocks() const noexcept;
     // 只统计指定块号中没有引用的块；块号不得重复。
@@ -82,6 +86,7 @@ public:
 
 private:
     Device device_;
+    Dtype kv_cache_dtype_;
     std::size_t block_stride_bytes_;
     DataPtr storage_;           // 整个 KV 池只分配一次，页起点由块号和字节步长计算。
     std::vector<Block> blocks_; // BlockId 是块在池中的固定下标。

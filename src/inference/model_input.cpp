@@ -24,10 +24,10 @@ struct ModelInput::BlockCache {
     std::optional<DataPtr> tables;
 };
 
-ModelInputItem::ModelInputItem(Tensor input_ids, std::size_t kv_len, std::vector<float*> block_addresses,
+ModelInputItem::ModelInputItem(Tensor input_ids, std::size_t kv_len, KVBlockTable blocks,
                                bool is_decode, std::optional<std::size_t> req_id, bool need_sample)
     : input_ids_(std::move(input_ids)), kv_len_(kv_len), is_decode_(is_decode),
-      block_addresses_(std::move(block_addresses)), req_id_(req_id), need_sample_(need_sample) {
+      blocks_(std::move(blocks)), req_id_(req_id), need_sample_(need_sample) {
     if (input_ids_.empty() || input_ids_.dim() != 1 || input_ids_.dtype() != Dtype::kInt32) {
         throw std::invalid_argument("ModelInputItem requires a nonempty Int32 token vector");
     }
@@ -35,7 +35,12 @@ ModelInputItem::ModelInputItem(Tensor input_ids, std::size_t kv_len, std::vector
 
 ModelInput::ModelInput(std::vector<ModelInputItem> batches)
     : block_cache_(std::make_shared<BlockCache>()), batches_(std::move(batches)), cu_seqlens_q_{0} {
+    if (batches_.empty()) return;
+    blocks_.dtype = batches_.front().block_table().dtype;
     for (const auto& item : batches_) {
+        if (item.block_table().dtype != blocks_.dtype) {
+            throw std::invalid_argument("All requests in a batch must use the same KV cache dtype");
+        }
         const int tokens = item.input_ids().size(0);
         const auto start = cu_seqlens_q_.back();
         if (tokens > std::numeric_limits<int>::max() - start ||
@@ -46,11 +51,10 @@ ModelInput::ModelInput(std::vector<ModelInputItem> batches)
         max_kv_len_ = std::max(max_kv_len_, static_cast<int>(item.kv_len()) + tokens);
         has_history_ = has_history_ || item.kv_len() != 0;
 
-        block_starts_.insert(block_starts_.end(), tokens, block_addresses_.size());
+        block_starts_.insert(block_starts_.end(), tokens, blocks_.addresses.size());
         const auto& addresses = item.block_addresses();
-        block_addresses_.insert(block_addresses_.end(), addresses.begin(), addresses.end());
+        blocks_.addresses.insert(blocks_.addresses.end(), addresses.begin(), addresses.end());
     }
-    if (batches_.empty()) return;
     position_ids_ = Tensor({cu_seqlens_q_.back()}, Dtype::kInt32);
     auto* positions = static_cast<std::int32_t*>(position_ids_.data_ptr());
     for (std::size_t i = 0; i < batches_.size(); ++i) {
@@ -75,7 +79,7 @@ std::size_t ModelInput::validate_blocks(bool record_grad) const {
     const auto block_size = Block::block_size();
     if (!block_size) throw std::logic_error("Initialize the KV block pool before paged attention");
     std::call_once(block_cache_->validated[record_grad], [&] {
-        std::unordered_map<float*, bool> readable;
+        std::unordered_map<void*, bool> readable;
         for (const auto& item : batches_) {
             const auto& block_addresses = item.block_addresses();
             const auto total_len = item.kv_len() + item.num_input_tokens();
@@ -89,6 +93,10 @@ std::size_t ModelInput::validate_blocks(bool record_grad) const {
             const auto first_writable_block = item.kv_len() / block_size;
             for (std::size_t block = 0; block < needed_blocks; ++block) {
                 auto* block_address = block_addresses[block];
+                // D64 内核以 32 位为单位读一对半精度元素。
+                if (!block_address || reinterpret_cast<std::uintptr_t>(block_address) % alignof(float) != 0) {
+                    throw std::invalid_argument("KV block addresses must be non-null and 4-byte aligned");
+                }
                 const bool writable = block >= first_writable_block;
                 const bool shareable = !writable || (!record_grad && item.is_prefill() && block < total_len / block_size);
                 const auto [previous, inserted] = readable.emplace(block_address, shareable);
@@ -101,10 +109,10 @@ std::size_t ModelInput::validate_blocks(bool record_grad) const {
     return block_size;
 }
 
-std::pair<float* const*, const std::size_t*> ModelInput::block_tables(Device device) const {
-    if (device == Device::kCPU) return {block_addresses_.data(), block_starts_.data()};
+std::pair<void* const*, const std::size_t*> ModelInput::block_tables(Device device) const {
+    if (device == Device::kCPU) return {blocks_.addresses.data(), block_starts_.data()};
     std::call_once(block_cache_->tables_uploaded, [&] {
-        auto count = block_addresses_.size();
+        auto count = blocks_.addresses.size();
         if (profile_block_size_) {
             // 无 KV 试跑也要把整步常驻的页表计入峰值显存。
             for (const auto& item : batches_) {
@@ -112,17 +120,17 @@ std::pair<float* const*, const std::size_t*> ModelInput::block_tables(Device dev
             }
         }
         const auto start_bytes = block_starts_.size() * sizeof(std::size_t);
-        const auto address_bytes = count * sizeof(float*);
+        const auto address_bytes = count * sizeof(void*);
         auto tables = GetAllocator(Device::kCUDA).allocate(start_bytes + address_bytes);
         if (!profile_block_size_) {
             auto* data = static_cast<std::byte*>(tables.get());
             CopyBytes(data, Device::kCUDA, block_starts_.data(), Device::kCPU, start_bytes);
-            CopyBytes(data + start_bytes, Device::kCUDA, block_addresses_.data(), Device::kCPU, address_bytes);
+            CopyBytes(data + start_bytes, Device::kCUDA, blocks_.addresses.data(), Device::kCPU, address_bytes);
         }
         block_cache_->tables.emplace(std::move(tables));
     });
     const auto* starts = static_cast<const std::size_t*>(block_cache_->tables->get());
-    return {reinterpret_cast<float* const*>(starts + block_starts_.size()), starts};
+    return {reinterpret_cast<void* const*>(starts + block_starts_.size()), starts};
 }
 
 Tensor ModelInput::pack_ids(Device device, std::size_t context_length) const {

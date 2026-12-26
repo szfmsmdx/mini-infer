@@ -40,7 +40,7 @@ const char* SkipReason(const ModelCase& test, const InferenceConfig& config, std
 }
 
 ModelResult Measure(const Config& config, const ModelCase& test, bool fixed, Worker& worker,
-                    int vocab_size, const std::vector<float*>& pages, std::size_t pages_per_seq) {
+                    int vocab_size, const KVBlockTable& pages, std::size_t pages_per_seq) {
     const auto device = config.inference_config.device;
     const auto block_size = config.inference_config.cache_config.block_size;
     std::mt19937 rng(config.seed);
@@ -56,9 +56,9 @@ ModelResult Measure(const Config& config, const ModelCase& test, bool fixed, Wor
         std::vector<ModelInputItem> items;
         items.reserve(test.batch_size);
         for (std::size_t i = 0; i < test.batch_size; ++i) {
-            const auto first = pages.begin() + i * pages_per_seq;
+            const auto first = pages.addresses.begin() + i * pages_per_seq;
             Tensor input(ids.data() + i * count, {static_cast<int>(count)}, Dtype::kInt32, device);
-            items.emplace_back(std::move(input), kv_len, std::vector<float*>(first, first + visible),
+            items.emplace_back(std::move(input), kv_len, KVBlockTable{pages.dtype, {first, first + visible}},
                                decode, i, /*need_sample=*/false);
         }
         worker.execute(ModelInput(std::move(items)));
@@ -121,7 +121,7 @@ std::vector<ModelResult> RunModelBench(const Config& config, const std::vector<M
             continue;
         }
         results.push_back(Measure(config, test, fixed, worker, model_config.vocab_size,
-                                  blocks.block_addresses(*ids, 0), pages_per_seq));
+                                  blocks.block_table(*ids, 0), pages_per_seq));
         for (const auto id : *ids) blocks.release_block(id);
     }
     return results;

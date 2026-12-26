@@ -8,30 +8,11 @@
 
 #include "inference/block_manager.h"
 #include "core/runtime/memory.h"
+#include "core/tensor/check.h"
 #include "mini_infer/config/inference_config/inference_config.h"
 #include "mini_infer/config/model_config/model_config.h"
 
 namespace mtensor {
-namespace {
-
-std::size_t BlockBytes(const BlockManagerConfig& config) {
-    // 计算单个物理块存放所有层 KV 所需的字节数。
-    if (config.block_size == 0 || config.num_layers <= 0 || config.kv_width <= 0) {
-        throw std::invalid_argument("Invalid KV block dimensions");
-    }
-
-    std::size_t bytes = 2 * sizeof(float); // 每个位置同时存 FP32 的 K 和 V。
-    for (std::size_t extent : {config.block_size, static_cast<std::size_t>(config.num_layers),
-                               static_cast<std::size_t>(config.kv_width)}) {
-        if (bytes > std::numeric_limits<std::size_t>::max() / extent) {
-            throw std::overflow_error("KV block byte size exceeds size_t");
-        }
-        bytes *= extent;
-    }
-    return bytes;
-}
-
-} // namespace
 
 // ----------------------------- Block -----------------------------
 BlockHash Block::hash(BlockHash prefix_hash, const std::int32_t* tokens) {
@@ -66,10 +47,27 @@ bool Block::is_pinned() const noexcept {
 BlockManagerConfig::BlockManagerConfig(const InferenceConfig& inference_config, const ModelConfig& model_config,
                                        std::size_t budget_bytes)
     : block_size(inference_config.cache_config.block_size), budget_bytes(budget_bytes), num_layers(model_config.layers),
-      kv_width(model_config.kv_width()), device(inference_config.device) {}
+      kv_width(model_config.kv_width()), device(inference_config.device),
+      kv_cache_dtype(inference_config.cache_config.resolve_kv_cache_dtype(model_config.dtype)) {}
+
+std::size_t BlockManagerConfig::block_stride_bytes() const {
+    if (block_size == 0 || num_layers <= 0 || kv_width <= 0) {
+        throw std::invalid_argument("Invalid KV block dimensions");
+    }
+    CheckFloatingDtype(kv_cache_dtype, "Unsupported KV block dtype");
+    // 单块按 [层数, K/V, 每块 token 数, KV 宽度] 排列，整块按设备要求对齐。
+    std::size_t bytes = 2 * dtype_size(kv_cache_dtype);
+    for (std::size_t extent : {block_size, static_cast<std::size_t>(num_layers), static_cast<std::size_t>(kv_width)}) {
+        if (bytes > std::numeric_limits<std::size_t>::max() / extent) {
+            throw std::overflow_error("KV block byte size exceeds size_t");
+        }
+        bytes *= extent;
+    }
+    return AlignBlockSize(device, bytes);
+}
 
 BlockManager::BlockManager(const BlockManagerConfig& config)
-    : device_(config.device), block_stride_bytes_(AlignBlockSize(device_, BlockBytes(config))),
+    : device_(config.device), kv_cache_dtype_(config.kv_cache_dtype), block_stride_bytes_(config.block_stride_bytes()),
       storage_(nullptr, device_, nullptr) {
     if (Block::block_size() != 0 && Block::block_size() != config.block_size) {
         throw std::invalid_argument("All block pools must use the same token capacity");
@@ -86,11 +84,10 @@ std::size_t BlockManager::block_size() const noexcept {
     return Block::block_size();
 }
 
-std::vector<float*> BlockManager::block_addresses(const std::vector<BlockId>& block_ids,
-                                                  std::size_t kv_len) const {
-    // 按 block_ids 的顺序返回各物理块的 KV 地址。
+KVBlockTable BlockManager::block_table(const std::vector<BlockId>& block_ids, std::size_t kv_len) const {
     const auto history_blocks = kv_len / block_size();
-    std::vector<float*> addresses;
+    KVBlockTable table{kv_cache_dtype_, {}};
+    auto& addresses = table.addresses;
     addresses.reserve(block_ids.size());
     for (const auto id : block_ids) {
         const auto& block = blocks_.at(id);
@@ -100,9 +97,9 @@ std::vector<float*> BlockManager::block_addresses(const std::vector<BlockId>& bl
             throw std::invalid_argument("Cannot write to a published or shared KV cache block");
         }
         auto* page = static_cast<std::byte*>(storage_.get()) + id * block_stride_bytes_;
-        addresses.push_back(reinterpret_cast<float*>(page));
+        addresses.push_back(page);
     }
-    return addresses;
+    return table;
 }
 
 std::size_t BlockManager::num_blocks() const noexcept {

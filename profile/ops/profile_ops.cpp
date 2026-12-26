@@ -119,8 +119,8 @@ void PagedAttention(const Config& config) {
     pool.block_size = CacheConfig{}.block_size;
     pool.num_layers = 1;
     pool.kv_width = Product(shape[4], shape[5]);
-    const auto page_elements = 2 * pool.block_size * pool.kv_width;
-    const auto stride = AlignBlockSize(kDevice, page_elements * sizeof(float));
+    pool.kv_cache_dtype = config.dtype;
+    const auto stride = pool.block_stride_bytes();
     const auto pages_per_seq = (history + tokens - 1) / pool.block_size + 1;
     const auto count = batch * pages_per_seq;
     if (count > std::numeric_limits<std::size_t>::max() / stride) {
@@ -136,11 +136,11 @@ void PagedAttention(const Config& config) {
     std::vector<ModelInputItem> items;
     const Tensor ids({tokens}, Dtype::kInt32, kDevice);
     for (int i = 0; i < batch; ++i) {
-        auto pages = blocks.block_addresses(blocks.allocate_block(pages_per_seq).value(), history);
+        auto pages = blocks.block_table(blocks.allocate_block(pages_per_seq).value(), history);
         // 直接填充历史页，避免为长上下文额外跑一次 prefill。每轮只覆盖本轮的新 K/V。
         for (std::size_t j = 0; j * pool.block_size < static_cast<std::size_t>(history); ++j) {
-            const auto data = benchmark::Values(rng, page_elements);
-            CopyBytes(pages[j], kDevice, data.data(), Device::kCPU, data.size() * sizeof(float));
+            const auto data = Matrix(2 * static_cast<int>(pool.block_size), pool.kv_width, pool.kv_cache_dtype, rng);
+            CopyBytes(pages.addresses[j], kDevice, data.data_ptr(), kDevice, data.nbytes());
         }
         items.emplace_back(ids, history, std::move(pages), tokens == 1 && history > 0);
     }

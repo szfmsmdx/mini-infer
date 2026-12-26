@@ -20,6 +20,8 @@ CASES = {
     "paged_gqa": ("paged_causal_attention", "float32"),
     "paged_gqa_fp16": ("paged_causal_attention", "float16"),
     "paged_gqa_bf16": ("paged_causal_attention", "bfloat16"),
+    "paged_gqa_native_fp16": ("paged_causal_attention", "float16"),
+    "paged_gqa_native_bf16": ("paged_causal_attention", "bfloat16"),
     "paged_gpt": ("paged_gpt", "float32"),
 }
 
@@ -56,8 +58,8 @@ def attention_reference(case, dtype=torch.float64, device="cpu"):
     channels, kv_dim = heads * head_width, kv_heads * head_width
     q = matrix(case["q"], channels, dtype, device).requires_grad_(True)
     k, v = (matrix(case[name], kv_dim, dtype, device).requires_grad_(True) for name in ("k", "v"))
-    # The history comes from FP32 pages, not from the current low-precision batch.
-    cache_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+    # Match the physical page dtype in SDPA and use double for the dense reference.
+    cache_dtype = torch.float64 if dtype == torch.float64 else getattr(torch, case["kv_cache_dtype"])
     prefix_k = matrix(case["prefix_k"], kv_dim, cache_dtype, device)
     prefix_v = matrix(case["prefix_v"], kv_dim, cache_dtype, device)
     if "prefix_repeats" in case:
@@ -81,7 +83,7 @@ def attention_reference(case, dtype=torch.float64, device="cpu"):
             weights = scores.masked_fill(~visible, -torch.inf).softmax(-1)
             result = weights @ values
         else:
-            # SDPA needs matching dtypes. Only the sequence with history was promoted by cat.
+            # Concatenating FP32 history can promote the current K/V. SDPA requires matching Q.
             result = F.scaled_dot_product_attention(queries.to(keys.dtype), keys, values, attn_mask=visible)
         pieces.append(result.transpose(0, 1).reshape(-1, channels).to(dtype))
     output = torch.cat(pieces)
@@ -148,6 +150,8 @@ def main():
         cases["split_kv"] = ("paged_causal_attention", "float32")
         cases["split_kv_fp16"] = ("paged_causal_attention", "float16")
         cases["split_kv_bf16"] = ("paged_causal_attention", "bfloat16")
+        cases["split_kv_native_fp16"] = ("paged_causal_attention", "float16")
+        cases["split_kv_native_bf16"] = ("paged_causal_attention", "bfloat16")
     for name, (op, dtype_name) in cases.items():
         case = data[name]
         if case["dtype"] != dtype_name:

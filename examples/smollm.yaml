@@ -11,6 +11,7 @@ setting:
     # chunk_size: 512  # 每条请求每轮最多计算的 prefill token 数，默认关闭分块。
     block_manager:
       block_size: 16
+      kv_cache_dtype: auto  # 默认跟随模型的 K/V 激活类型，也可指定 float32。
       kv_cache_ratio: 0.5
   generation:
     max_new_token: 32

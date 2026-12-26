@@ -228,7 +228,7 @@ void CheckPagedDecoderForward() {
     const auto pages = blocks.allocate_block(1);
     Expect(pages.has_value(), "allocate decoder KV page");
     const Tensor token_ids(ids, {2}, Dtype::kInt32, kDevice);
-    const ModelInput batch({{token_ids, 0, blocks.block_addresses(*pages, 0), false}});
+    const ModelInput batch({{token_ids, 0, blocks.block_table(*pages, 0), false}});
     const Tensor input(inputs, {2, 2}, kFloat, kDevice);
     const Tensor output = layer.forward(input, batch);
     Expect(output.shape() == input.shape() && output.dtype() == kFloat && output.device() == kDevice,
