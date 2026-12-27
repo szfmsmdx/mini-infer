@@ -75,17 +75,21 @@ AttentionCache SnapshotHistory(const ModelInputItem& item, const Tensor& key,
     if (kv_len == 0) return {{}, {}, 0};
 
     const auto channels = key.size(1);
-    const auto block_elements = block_size * channels;
+    const auto dtype = item.block_table().dtype;
+    // 块池可能在反向前复用。按原类型保存历史，V 从整页 K 之后开始，尾页也一样。
+    const auto layer_offset_bytes = layer_offset * dtype_size(dtype);
+    const auto row_bytes = channels * dtype_size(dtype);
     const auto cache_len = static_cast<int>(kv_len);
-    AttentionCache cache{Tensor({cache_len, channels}, Dtype::kFloat32, key.device()),
-                         Tensor({cache_len, channels}, Dtype::kFloat32, key.device()), cache_len};
-    auto* k = static_cast<float*>(cache.k.data_ptr());
-    auto* v = static_cast<float*>(cache.v.data_ptr());
+    AttentionCache cache{Tensor({cache_len, channels}, dtype, key.device()),
+                         Tensor({cache_len, channels}, dtype, key.device()), cache_len};
+    auto* k = static_cast<std::byte*>(cache.k.data_ptr());
+    auto* v = static_cast<std::byte*>(cache.v.data_ptr());
     for (std::size_t start = 0; start < kv_len; start += block_size) {
-        const auto* block = item.block_addresses()[start / block_size] + layer_offset;
-        const auto bytes = std::min(block_size, kv_len - start) * channels * sizeof(float);
-        CopyBytes(k + start * channels, key.device(), block, key.device(), bytes);
-        CopyBytes(v + start * channels, key.device(), block + block_elements, key.device(), bytes);
+        const auto* page = static_cast<const std::byte*>(item.block_addresses()[start / block_size]);
+        const auto* block = page + layer_offset_bytes;
+        const auto bytes = std::min(block_size, kv_len - start) * row_bytes;
+        CopyBytes(k + start * row_bytes, key.device(), block, key.device(), bytes);
+        CopyBytes(v + start * row_bytes, key.device(), block + block_size * row_bytes, key.device(), bytes);
     }
     return cache;
 }
@@ -111,6 +115,9 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         throw std::invalid_argument("paged_causal_attention input must match the Q rows");
     }
     if (layer < 0) throw std::out_of_range("KV cache layer is out of range");
+    if (input.kv_cache_dtype() != q.dtype() && input.kv_cache_dtype() != Dtype::kFloat32) {
+        throw std::invalid_argument("paged_causal_attention cache must use the input dtype or FP32");
+    }
     const bool record_grad = ShouldRecordGrad({&q, &k, &v}, q.dtype());
     const auto block_size = input.validate_blocks(record_grad);
     const auto layer_offset = static_cast<std::size_t>(layer) * 2 * block_size * k.size(1);
@@ -118,7 +125,8 @@ Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     const auto [blocks, block_starts] = input.block_tables(q.device());
     const PagedAttentionParams params{
         blocks, block_starts, static_cast<const std::int32_t*>(position_ids.data_ptr()), block_size, layer_offset,
-        static_cast<int>(input.batches().size()), input.max_kv_len(), input.has_history(), input.profile_block_size() != 0};
+        static_cast<int>(input.batches().size()), input.max_kv_len(), input.has_history(),
+        input.profile_block_size() != 0, input.kv_cache_dtype()};
 
     // D64 在寄存器中完成 FP32 累加，直接写回 Q 的类型；通用路径用输出作 FP32 暂存。
     Tensor output(q.shape(), head_dim == 64 ? q.dtype() : Dtype::kFloat32, q.device());

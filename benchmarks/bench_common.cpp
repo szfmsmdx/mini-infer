@@ -91,6 +91,11 @@ Json Metadata(const Config& config) {
     const auto now = std::time(nullptr);
     char timestamp[32]{};
     std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&now));
+    const auto kv_dtype = config.inference_config.cache_config.resolve_kv_cache_dtype(model_config.dtype);
+    // 与 llama.cpp 的 type_k 和 type_v 使用相同的精度名。
+    const char* kv_type = "f32";
+    if (kv_dtype == Dtype::kBFloat16) kv_type = "bf16";
+    if (kv_dtype == Dtype::kFloat16) kv_type = "f16";
     Json row = {
         {"build_commit", BENCH_MINI_REVISION},
         {"backends", cuda ? "CUDA" : "CPU"},
@@ -100,8 +105,8 @@ Json Metadata(const Config& config) {
         {"model_size", size},
         {"model_n_params", size / dtype_size(model_config.dtype)},
         {"dtype", dtype_name(model_config.dtype)},
-        {"type_k", "f32"},
-        {"type_v", "f32"},
+        {"type_k", kv_type},
+        {"type_v", kv_type},
         {"n_batch", config.inference_config.scheduler_config.max_batched_tokens},
         {"max_batch_size", config.inference_config.scheduler_config.max_batch_size},
         {"block_size", config.inference_config.cache_config.block_size},

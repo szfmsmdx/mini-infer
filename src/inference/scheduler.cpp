@@ -23,7 +23,7 @@ void AddToBatch(std::vector<ModelInputItem>& batches, const Request& request, co
                              request.num_generated_tokens() < request.max_new_token();
     // 跳过前 kv_len 个 token，但仍要传完整块表，供 attention 读取前缀 KV。
     batches.emplace_back(request.input_tokens(kv_len, scheduled_tokens, block_manager.device()), kv_len,
-                         block_manager.block_addresses(request.block_ids(), kv_len), !request.is_prefill(),
+                         block_manager.block_table(request.block_ids(), kv_len), !request.is_prefill(),
                          request.req_id(), need_sample);
 }
 
@@ -43,7 +43,8 @@ Scheduler::Scheduler(const SchedulerConfig& scheduler_config, const BlockManager
         const auto& blocks = cache_manager_->block_manager();
         logger.progress("KV cache | " + std::to_string(blocks.num_blocks()) + " blocks x " +
                         std::to_string(blocks.block_size()) + " tokens = " +
-                        std::to_string(blocks.num_blocks() * blocks.block_size()) + " tokens");
+                        std::to_string(blocks.num_blocks() * blocks.block_size()) + " tokens  dtype=" +
+                        dtype_name(block_manager_config.kv_cache_dtype));
     }
 }
 

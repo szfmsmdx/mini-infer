@@ -4,6 +4,7 @@
 
 #include "mini_infer/config/inference_config/inference_config.h"
 #include "mini_infer/config/config_parser.h"
+#include "core/tensor/check.h"
 
 namespace mtensor {
 
@@ -38,6 +39,17 @@ InferenceConfig LoadInferenceConfig(const YAML::Node& setting) {
         if (const auto ratio = block_manager["kv_cache_ratio"]) {
             config.cache_config.kv_cache_ratio = ratio.as<double>();
         }
+        if (const auto dtype = block_manager["kv_cache_dtype"]) {
+            const auto name = dtype.as<std::string>();
+            if (name == "float32" || name == "fp32")
+                config.cache_config.kv_cache_dtype = Dtype::kFloat32;
+            else if (name == "float16" || name == "fp16")
+                config.cache_config.kv_cache_dtype = Dtype::kFloat16;
+            else if (name == "bfloat16" || name == "bf16")
+                config.cache_config.kv_cache_dtype = Dtype::kBFloat16;
+            else if (name != "auto")
+                throw std::invalid_argument("kv_cache_dtype must be auto, float32, float16 or bfloat16");
+        }
     }
     if (const auto device = setting["device"]) {
         const auto name = device.as<std::string>();
@@ -62,6 +74,15 @@ void CacheConfig::validate() const {
     if (!(kv_cache_ratio > 0 && kv_cache_ratio <= 1)) {
         throw std::invalid_argument("kv_cache_ratio must be in (0, 1]");
     }
+    if (kv_cache_dtype) CheckFloatingDtype(*kv_cache_dtype, "Unsupported kv_cache_dtype");
+}
+
+Dtype CacheConfig::resolve_kv_cache_dtype(Dtype model_dtype) const {
+    const auto dtype = kv_cache_dtype.value_or(model_dtype);
+    if (dtype != Dtype::kFloat32 && dtype != model_dtype) {
+        throw std::invalid_argument("kv_cache_dtype must match the model dtype or be float32");
+    }
+    return dtype;
 }
 
 void InferenceConfig::validate() const {

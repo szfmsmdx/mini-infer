@@ -11,7 +11,6 @@
 #include <string>
 #include <vector>
 
-#include "core/runtime/memory.h"
 #include "inference/block_manager.h"
 #include "inference/scheduler.h"
 #include "mini_infer/core/autograd/autograd.h"
@@ -24,10 +23,9 @@ inline mtensor::BlockManagerConfig MakeGPTBlockManagerConfig(const mtensor::Infe
                                                              const mtensor::ModelConfig& model_config,
                                                              std::size_t num_blocks) {
     using namespace mtensor;
-    const int kv_dim = model_config.kv_width();
-    const auto block_bytes = 2 * inference_config.cache_config.block_size * model_config.layers * kv_dim * sizeof(float);
-    const auto budget_bytes = num_blocks * AlignBlockSize(inference_config.device, block_bytes);
-    return BlockManagerConfig(inference_config, model_config, budget_bytes);
+    BlockManagerConfig config(inference_config, model_config, 0);
+    config.budget_bytes = num_blocks * config.block_stride_bytes();
+    return config;
 }
 
 inline std::optional<std::string> GenerateGPT(mtensor::CausalLM& model, const mtensor::Tokenizer& tokenizer,

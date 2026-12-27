@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
 #ifdef ENABLE_CUDA
@@ -60,23 +61,27 @@ json PackedRoPE(Device device, bool interleaved, Dtype dtype = Dtype::kFloat32) 
     return {{"dtype", dtype_name(dtype)}, {"interleaved", interleaved}, {"offsets", {0, 2, 5}}, {"positions", {5, 0}}, {"input", Values(x)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dx", Values(dx)}};
 }
 
-json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dtype dtype = Dtype::kFloat32) {
+json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dtype dtype = Dtype::kFloat32,
+                    Dtype cache_dtype = Dtype::kFloat32) {
     constexpr int head_dim = kChannels / kHeads;
     const int q_dim = heads * head_dim, kv_dim = kv_heads * head_dim;
-    const auto page_bytes = 2 * kBlockSize * kv_dim * sizeof(float);
+    // 半精度页放在第二层，检查历史快照是否按元素大小换算层偏移。
+    const int layer = cache_dtype == Dtype::kFloat32 ? 0 : 1;
     BlockManagerConfig block_manager_config;
     block_manager_config.block_size = kBlockSize;
-    block_manager_config.budget_bytes = 3 * AlignBlockSize(device, page_bytes);
-    block_manager_config.num_layers = 1;
+    block_manager_config.kv_cache_dtype = cache_dtype;
+    block_manager_config.num_layers = layer + 1;
     block_manager_config.kv_width = kv_dim;
     block_manager_config.device = device;
+    block_manager_config.budget_bytes = 3 * block_manager_config.block_stride_bytes();
     BlockManager blocks(block_manager_config);
-    const auto first = blocks.block_addresses(blocks.allocate_block(2).value(), 0);
-    const auto second = blocks.block_addresses(blocks.allocate_block(1).value(), 0);
-    const Tensor prefix_k = Matrix(5, 3, device, kv_dim);
-    const Tensor prefix_v = Matrix(5, 5, device, kv_dim);
+    const auto first = blocks.block_table(blocks.allocate_block(2).value(), 0);
+    const auto second = blocks.block_table(blocks.allocate_block(1).value(), 0);
+    const Tensor prefix_k = Matrix(5, 3, device, kv_dim).to(cache_dtype);
+    const Tensor prefix_v = Matrix(5, 5, device, kv_dim).to(cache_dtype);
     const ModelInput prefix({{Tensor({5}, Dtype::kInt32, device), 0, first, false}});
-    paged_causal_attention(Matrix(5, 3, device, q_dim), prefix_k, prefix_v, heads, prefix, 0);
+    const auto prefix_q = Matrix(5, 3, device, q_dim).to(cache_dtype);
+    paged_causal_attention(prefix_q, prefix_k, prefix_v, heads, prefix, layer);
 
     const ModelInput input({{Tensor({decode_rows}, Dtype::kInt32, device), 5, first, true},
                             {Tensor({3}, Dtype::kInt32, device), 0, second, false}});
@@ -86,7 +91,9 @@ json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dty
     auto v = Matrix(rows, 13, device, kv_dim).to(dtype);
     for (auto* tensor : {&q, &k, &v}) tensor->requires_grad_(true);
     const Tensor upstream = Matrix(rows, 9, device, q_dim).to(dtype);
-    const Tensor output = paged_causal_attention(q, k, v, heads, input, 0);
+    const Tensor output = paged_causal_attention(q, k, v, heads, input, layer);
+    // 覆盖原页，反向必须读取前向保存的历史快照。
+    paged_causal_attention(prefix_q, prefix_v, prefix_k, heads, prefix, layer);
     RunBackward(output, upstream);
     if (output.dtype() != dtype || output.device() != device || output.shape() != q.shape()) {
         throw std::runtime_error("paged attention output metadata mismatch");
@@ -97,7 +104,82 @@ json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dty
             throw std::runtime_error("paged attention gradient metadata mismatch");
         }
     }
-    return {{"dtype", dtype_name(dtype)}, {"heads", heads}, {"kv_heads", kv_heads}, {"head_dim", head_dim}, {"offsets", input.cu_seqlens_q()}, {"prefix_k", Values(prefix_k)}, {"prefix_v", Values(prefix_v)}, {"q", Values(q)}, {"k", Values(k)}, {"v", Values(v)}, {"upstream", Values(upstream)}, {"output", Values(output)}, {"dq", Values(q.grad())}, {"dk", Values(k.grad())}, {"dv", Values(v.grad())}};
+    return {
+        {"dtype", dtype_name(dtype)},
+        {"kv_cache_dtype", dtype_name(input.kv_cache_dtype())},
+        {"heads", heads},
+        {"kv_heads", kv_heads},
+        {"head_dim", head_dim},
+        {"offsets", input.cu_seqlens_q()},
+        {"prefix_k", Values(prefix_k)},
+        {"prefix_v", Values(prefix_v)},
+        {"q", Values(q)},
+        {"k", Values(k)},
+        {"v", Values(v)},
+        {"upstream", Values(upstream)},
+        {"output", Values(output)},
+        {"dq", Values(q.grad())},
+        {"dk", Values(k.grad())},
+        {"dv", Values(v.grad())},
+    };
+}
+
+json SplitKVDecode(Device device, Dtype dtype, int rows, std::size_t history, Dtype cache_dtype = Dtype::kFloat32) {
+    NogradNode no_grad;
+    constexpr int heads = 9, kv_heads = 3, head_dim = 64;
+    constexpr int q_dim = heads * head_dim, kv_dim = kv_heads * head_dim;
+    BlockManagerConfig config;
+    config.block_size = kBlockSize;
+    config.kv_cache_dtype = cache_dtype;
+    config.num_layers = 1;
+    config.kv_width = kv_dim;
+    config.device = device;
+    config.budget_bytes = (rows + 1) * config.block_stride_bytes();
+    BlockManager blocks(config);
+    const auto pages = blocks.block_table(blocks.allocate_block(rows + 1).value(), 0);
+
+    // 首条请求复用一页只读历史。每条请求独占一页写入本轮 K/V。
+    const auto prefix_k = Matrix(kBlockSize, 3, device, kv_dim).to(cache_dtype);
+    const auto prefix_v = Matrix(kBlockSize, 5, device, kv_dim).to(cache_dtype);
+    const KVBlockTable prefix_page{pages.dtype, {pages.addresses[0]}};
+    const ModelInput prefix({{Tensor({kBlockSize}, Dtype::kInt32, device), 0, prefix_page, false}});
+    paged_causal_attention(Matrix(kBlockSize, 7, device, q_dim).to(cache_dtype), prefix_k, prefix_v, heads, prefix, 0);
+    const Tensor ids({1}, Dtype::kInt32, device);
+    std::vector<ModelInputItem> batch;
+    for (int i = 0; i < rows; ++i) {
+        const auto kv_len = i == 0 ? history : 0;
+        KVBlockTable table{pages.dtype, std::vector<void*>(kv_len / kBlockSize, pages.addresses[0])};
+        table.addresses.push_back(pages.addresses[i + 1]);
+        batch.emplace_back(ids, kv_len, std::move(table), true);
+    }
+    const ModelInput input(std::move(batch));
+
+    auto q = Matrix(rows, 7, device, q_dim).to(dtype);
+    auto k = Matrix(rows, 11, device, kv_dim).to(dtype);
+    const auto v = Matrix(rows, 13, device, kv_dim).to(dtype);
+    // 首个头的尾 token 得分为 8，分段合并时必须按全局最大值重新缩放。
+    q[0].narrow(0, 0, head_dim).fill_(1.0f);
+    k[0].narrow(0, 0, head_dim).fill_(1.0f);
+    const auto output = paged_causal_attention(q, k, v, heads, input, 0);
+    if (output.dtype() != dtype || output.device() != device || output.shape() != q.shape()) {
+        throw std::runtime_error("split KV decode output metadata mismatch");
+    }
+    return {
+        {"dtype", dtype_name(dtype)},
+        {"kv_cache_dtype", dtype_name(input.kv_cache_dtype())},
+        {"heads", heads},
+        {"kv_heads", kv_heads},
+        {"head_dim", head_dim},
+        {"offsets", input.cu_seqlens_q()},
+        {"prefix_repeats", history / kBlockSize},
+        {"forward_only", true},
+        {"prefix_k", Values(prefix_k)},
+        {"prefix_v", Values(prefix_v)},
+        {"q", Values(q)},
+        {"k", Values(k)},
+        {"v", Values(v)},
+        {"output", Values(output)},
+    };
 }
 
 json PagedGPT(Device device) {
@@ -116,7 +198,7 @@ json PagedGPT(Device device) {
     BlockManager blocks(block_manager_config);
     const auto allocated = blocks.allocate_block(3).value();
     // 逻辑页 0、1 分别写到物理块 2、0，块 1 不参与前向。
-    const auto pages = blocks.block_addresses({allocated[2], allocated[0]}, 0);
+    const auto pages = blocks.block_table({allocated[2], allocated[0]}, 0);
     std::vector<float> logits;
     int start = 0;
     for (int count : {4, 1, 1}) {
@@ -139,8 +221,8 @@ json PagedGPT(Device device) {
         for (int kv = 0; kv < 2; ++kv) {
             std::vector<float> values(ids.size() * kChannels);
             const auto offset = (2 * layer + kv) * plane;
-            CopyBytes(values.data(), Device::kCPU, pages[0] + offset, device, plane * sizeof(float));
-            CopyBytes(values.data() + plane, Device::kCPU, pages[1] + offset, device,
+            CopyBytes(values.data(), Device::kCPU, static_cast<const float*>(pages.addresses[0]) + offset, device, plane * sizeof(float));
+            CopyBytes(values.data() + plane, Device::kCPU, static_cast<const float*>(pages.addresses[1]) + offset, device,
                       (values.size() - plane) * sizeof(float));
             result[(kv == 0 ? "k_" : "v_") + std::to_string(layer)] = values;
         }
@@ -181,6 +263,16 @@ int main(int argc, char* argv[]) {
         result["paged_gqa"] = PagedAttention(device, 9, 3, 1);
         result["paged_gqa_fp16"] = PagedAttention(device, 9, 3, 2, Dtype::kFloat16);
         result["paged_gqa_bf16"] = PagedAttention(device, 9, 3, 2, Dtype::kBFloat16);
+        result["paged_gqa_native_fp16"] = PagedAttention(device, 9, 3, 2, Dtype::kFloat16, Dtype::kFloat16);
+        result["paged_gqa_native_bf16"] = PagedAttention(device, 9, 3, 2, Dtype::kBFloat16, Dtype::kBFloat16);
+        if (device == Device::kCUDA) {
+            result["split_kv"] = SplitKVDecode(device, Dtype::kFloat32, 1, 2048);
+            result["split_kv_fp16"] = SplitKVDecode(device, Dtype::kFloat16, 2, 128);
+            result["split_kv_bf16"] = SplitKVDecode(device, Dtype::kBFloat16, 2, 2048);
+            // 15 × 9 个查询头超过 128，短历史改用 4 个 warp 在块内合并。
+            result["split_kv_native_fp16"] = SplitKVDecode(device, Dtype::kFloat16, 15, 16, Dtype::kFloat16);
+            result["split_kv_native_bf16"] = SplitKVDecode(device, Dtype::kBFloat16, 2, 2048, Dtype::kBFloat16);
+        }
         result["paged_gpt"] = PagedGPT(device);
         output << result << '\n';
         output.close();

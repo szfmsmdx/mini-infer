@@ -30,6 +30,7 @@ std::size_t Worker::profile_run() {
     profile::Scope probe(profile::Tag::KVProbe);
     // 先按满批估算：每条序列取有效上下文长度，试跑的总 token 数不能超过 ModelInput 的 int 范围。
     const auto context_length = model_->config().context_length;
+    const auto kv_dtype = inference_config_.cache_config.resolve_kv_cache_dtype(model_->config().dtype);
     const auto prefill_len = std::min<std::size_t>(inference_config_.max_seq_len, context_length);
     const auto max_batch_size = logits_buffer_.size(0);
     const auto max_batched_tokens = inference_config_.scheduler_config.max_batched_tokens;
@@ -53,10 +54,10 @@ std::size_t Worker::profile_run() {
             Tensor ids({len}, Dtype::kInt32, inference_config_.device);
             ids.zero_();
             // 未输入的前缀只计长度，让注意力仍按最大上下文估算页表和临时空间。
-            batches.emplace_back(std::move(ids), prefill_len - len, std::vector<float*>{}, false);
+            batches.emplace_back(std::move(ids), prefill_len - len, KVBlockTable{kv_dtype, {}}, false);
         }
 
-        // 试跑时还没有 KV 块池，只传块大小，供注意力后端估算页表空间。
+        // 试跑时还没有 KV 块池，按配置的块大小估算页表空间。
         ModelInput input(std::move(batches));
         input.profile_block_size_ = inference_config_.cache_config.block_size;
         compute_logits(input);
