@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -92,6 +94,21 @@ void InferenceConfig::validate() const {
 #ifndef ENABLE_CUDA
     if (device == Device::kCUDA) throw std::invalid_argument("device cuda requires a CUDA build");
 #endif
+}
+
+int InferenceConfig::resolve_max_input_tokens(int context_length) const {
+    if (context_length <= 0) throw std::invalid_argument("context_length must be positive");
+    scheduler_config.validate();
+    auto per_request = std::min<std::size_t>(max_seq_len, context_length);
+    if (scheduler_config.chunk_size) per_request = std::min(per_request, scheduler_config.chunk_size);
+
+    // 先按整批预算截断，再检查 token 数能否用 ModelInput 的 int 偏移表示。
+    const auto full_batch = static_cast<std::uint64_t>(per_request) * scheduler_config.max_batch_size;
+    const auto tokens = std::min<std::uint64_t>(full_batch, scheduler_config.max_batched_tokens);
+    if (tokens == 0 || tokens > std::numeric_limits<int>::max()) {
+        throw std::length_error("Worker input exceeds the ModelInput token range");
+    }
+    return static_cast<int>(tokens);
 }
 
 } // namespace mtensor

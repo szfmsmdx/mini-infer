@@ -207,6 +207,15 @@ void CheckGateUpSwiGLU(Device device) {
         const auto actual = y.to(Device::kCPU);
         if (std::memcmp(actual.data_ptr(), expected.data_ptr(), expected.nbytes()) != 0)
             throw std::runtime_error("gate_up_swiglu changed projection or activation rounding");
+
+        Tensor out(g.shape(), g.dtype(), device);
+        const bool needs_up = gate_up_swiglu_needs_up_buffer(x, gate, up);
+        Tensor up_buffer = needs_up ? Tensor(g.shape(), g.dtype(), device) : Tensor{};
+        auto& result = gate_up_swiglu_out(x, gate, up, out, needs_up ? &up_buffer : nullptr);
+        if (&result != &out || out.version() != 1 || (needs_up && up_buffer.version() != 1))
+            throw std::runtime_error("gate_up_swiglu_out must write each supplied buffer once");
+        if (std::memcmp(out.to(Device::kCPU).data_ptr(), expected.data_ptr(), expected.nbytes()) != 0)
+            throw std::runtime_error("gate_up_swiglu_out differs from separate projections");
     };
 
     // 覆盖单行归约、各投影分块的边界和尾行。权重保留 Linear 的 [N, K] 布局。
@@ -227,19 +236,26 @@ void CheckGateUpSwiGLU(Device device) {
           Tensor(terms.data(), {16, 64}, dtype, device));
     check(matrix(3, 63), matrix(17, 63), matrix(17, 63));
     check(x.narrow(0, 0, 8), matrix(576, 32).transpose(0, 1), up);
-    check(x.reshape({257 * 576}).narrow(0, 1, 8 * 576).reshape({8, 576}), gate, up);
+    const auto misaligned = x.reshape({257 * 576}).narrow(0, 1, 8 * 576).reshape({8, 576});
+    if (!gate_up_swiglu_needs_up_buffer(misaligned, gate, up))
+        throw std::runtime_error("unaligned BF16 input needs a separate up projection");
+    check(misaligned, gate, up);
     for (auto type : {Dtype::kFloat16, Dtype::kFloat32}) {
         const auto cast = [type](const Tensor& t) { return t.to(Dtype::kFloat32).to(type); };
         check(cast(x.narrow(0, 0, 2)), cast(gate), cast(up));
     }
 
-    const auto reject = [&](const Tensor& a, const Tensor& b, const Tensor& c) {
-        try {
-            gate_up_swiglu(a, b, c);
-        } catch (const std::invalid_argument&) {
-            return;
-        }
-        throw std::runtime_error("gate_up_swiglu accepted invalid inputs");
+    const auto reject = [](const Tensor& a, const Tensor& b, const Tensor& c) {
+        const auto expect_invalid = [&](auto op, const char* message) {
+            try {
+                op(a, b, c);
+            } catch (const std::invalid_argument&) {
+                return;
+            }
+            throw std::runtime_error(message);
+        };
+        expect_invalid(gate_up_swiglu_needs_up_buffer, "gate_up_swiglu buffer query accepted invalid inputs");
+        expect_invalid(gate_up_swiglu, "gate_up_swiglu accepted invalid inputs");
     };
     reject(x[0], gate, up);
     reject(x.narrow(1, 0, 575), gate, up);
@@ -248,6 +264,28 @@ void CheckGateUpSwiGLU(Device device) {
     const auto integers = full({2, 2}, 1, Dtype::kInt32, device);
     reject(integers, integers, integers);
     if (device == Device::kCUDA) reject(x, gate, up.to(Device::kCPU));
+}
+
+void CheckGateUpSwiGLUOutInputs(Device device) {
+    const auto x = full({2, 2}, 1, Dtype::kFloat32, device);
+    auto gate = x.clone(), up = x.clone();
+    Tensor out(x.shape(), x.dtype(), device), up_buffer(x.shape(), x.dtype(), device);
+    const auto reject = [&](Tensor& dst, Tensor* up_output) {
+        try {
+            gate_up_swiglu_out(x, gate, up, dst, up_output);
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        throw std::runtime_error("gate_up_swiglu_out accepted invalid buffers or grad mode");
+    };
+    reject(out, &up_buffer);
+    NoGradGuard no_grad;
+    reject(out, nullptr);
+    reject(out, &out);
+    reject(up, &up_buffer);
+    reject(out, &gate);
+    if (out.version() || up_buffer.version() || gate.version() || up.version())
+        throw std::runtime_error("gate_up_swiglu_out wrote before checking both buffers");
 }
 
 void CheckGateUpSwiGLUBackward(Device device) {
@@ -259,6 +297,8 @@ void CheckGateUpSwiGLUBackward(Device device) {
     x.requires_grad_(true);
     gate.requires_grad_(true);
     up.requires_grad_(true);
+    if (gate_up_swiglu_needs_up_buffer(x, gate, up) != (device == Device::kCPU))
+        throw std::runtime_error("inference buffer requirements must not depend on grad mode");
     gate_up_swiglu(x, gate, up).backward(full({8, 16}, 1, dtype, device));
     if (!x.has_grad() || !gate.has_grad() || !up.has_grad())
         throw std::runtime_error("missing gate_up_swiglu gradient");
@@ -512,6 +552,7 @@ int main() {
     CheckSwiGLU<BFloat16>(device, Dtype::kBFloat16);
     CheckSwiGLUInputs(device);
     CheckGateUpSwiGLU(device);
+    CheckGateUpSwiGLUOutInputs(device);
     CheckGateUpSwiGLUBackward(device);
     CheckSiluBackwardLargeGradient(device);
     CheckHalfActivationEdges<Float16>(device, Dtype::kFloat16, 65504.0f, 1e-3f);

@@ -36,6 +36,7 @@ private:
     SamplingConfig sampling_config_;
     BufferManager buffer_manager_;
     std::unique_ptr<CausalLM> model_;
+    int max_input_tokens_;
     Tensor logits_buffer_; // [max_batch_size, vocab_size]，每行存一条请求末位置的 logits。
 };
 

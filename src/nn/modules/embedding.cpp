@@ -40,4 +40,9 @@ Tensor Embedding::forward(const Tensor& indices) {
     return embedding(weight_, indices);
 }
 
+Tensor& Embedding::forward_out(const Tensor& indices, Tensor& out) {
+    profile::Scope trace(profile::Tag::Embedding);
+    return embedding_out(weight_, indices, out);
+}
+
 }  // namespace mtensor

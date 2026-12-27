@@ -17,4 +17,8 @@ Tensor packed_rope(const Tensor& x, int heads, const Tensor& position_ids,
 std::pair<Tensor, Tensor> packed_rope(const Tensor& q, const Tensor& k, int heads, const Tensor& position_ids,
                                       float base = 10000.0f, bool interleaved = true);
 
+// 仅用于 NoGradGuard 下的推理。原地旋转连续、互不共享存储的 Q 和 K。
+void packed_rope_(Tensor& q, Tensor& k, int heads, const Tensor& position_ids,
+                  float base = 10000.0f, bool interleaved = true);
+
 }  // namespace mtensor

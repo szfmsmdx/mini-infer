@@ -5,7 +5,9 @@
 
 #include "mini_infer/nn/modules/linear.h"
 #include "core/profiler/profiler.h"
+#include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/nn/modules/weight_init.h"
+#include "mini_infer/ops/matmul.h"
 
 namespace mtensor {
 
@@ -66,6 +68,15 @@ Tensor Linear::forward(const Tensor& x) {
     Tensor y = x.matmul(weight_.transpose(0, 1));
     if (bias_) return y + *bias_;
     return y;
+}
+
+Tensor& Linear::forward_out(const Tensor& x, Tensor& out) {
+    profile::Scope trace(profile::Tag::Linear);
+    if (bias_) throw std::invalid_argument("Linear::forward_out requires a bias-free projection");
+    if (EnableGrad() || out.requires_grad() || out.grad_node()) {
+        throw std::invalid_argument("Linear::forward_out requires NoGradGuard and a detached output");
+    }
+    return matmul_out(x, weight_.transpose(0, 1), out);
 }
 
 }  // namespace mtensor

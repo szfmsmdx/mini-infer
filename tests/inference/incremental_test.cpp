@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include "mini_infer/config/config_parser.h"
 #include "mini_infer/config/inference_config/inference_config.h"
 #include "mini_infer/nn/models/gpt.h"
+#include "mini_infer/nn/models/llama.h"
 #include "mini_infer/ops/attention.h"
 #include "mini_infer/ops/position_embedding.h"
 #include "core/runtime/memory.h"
@@ -115,6 +117,178 @@ void CheckBufferManager(Device device) {
     Check(manager.get_buffer_memory_used() == shared.nbytes() + other.nbytes(), "buffer byte count after reuse");
 }
 
+void CheckLastTokenRows(Device device) {
+    struct TestModel : CausalLM {
+        using CausalLM::last_token_rows;
+    };
+    const auto ids = full({3}, 1, Dtype::kInt32, device);
+    const ModelInput batch({{ids.narrow(0, 0, 2), 0, {}, false}, {ids, 0, {}, false}});
+    const float values[] = {1, 2, 3, 4, 5};
+    Tensor packed(values, {5, 1}, Dtype::kFloat32, device);
+    packed.requires_grad_(true);
+    auto buffer = full({3, 1}, -1.0f, Dtype::kFloat32, device);
+    const auto version = buffer.version();
+    CheckThrows<std::invalid_argument>([&] { TestModel::last_token_rows(packed, batch, &buffer); },
+                                       "training must reject a last-row buffer");
+    TestModel::last_token_rows(packed, batch).sum().backward();
+    const float gradient[] = {0, 1, 0, 0, 1};
+    CheckNear(packed.grad(), Tensor(gradient, {5, 1}, Dtype::kFloat32), "only last rows receive gradients", 0);
+
+    NoGradGuard guard;
+    auto alias = packed.detach();
+    auto undersized = buffer.narrow(0, 0, 1);
+    CheckThrows<std::invalid_argument>([&] { TestModel::last_token_rows(packed, batch, &alias); },
+                                       "last rows must not overwrite packed input");
+    CheckThrows<std::invalid_argument>([&] { TestModel::last_token_rows(packed, batch, &undersized); },
+                                       "last rows require space for the entire batch");
+    Check(buffer.version() == version, "rejected calls must not write to the buffer");
+
+    const auto rows = TestModel::last_token_rows(packed, batch, &buffer);
+    Check(rows.shares_storage(buffer) && rows.size(0) == 2, "only return the active rows");
+    const float expected[] = {2, 5, -1};
+    CheckNear(buffer, Tensor(expected, {3, 1}, Dtype::kFloat32), "preserve unused last-row capacity", 0);
+
+    const auto after_gather = buffer.version();
+    const ModelInput single({{ids, 0, {}, false}});
+    const auto last = TestModel::last_token_rows(packed.narrow(0, 0, 3), single, &buffer);
+    Check(last.shares_storage(packed) && last.data_ptr() == packed[2].data_ptr(), "borrow a single last row");
+    const auto token = ids.narrow(0, 0, 1);
+    const ModelInput decode({{token, 2, {}, true}, {token, 3, {}, true}});
+    const auto all = TestModel::last_token_rows(packed.narrow(0, 0, 2), decode, &buffer);
+    Check(all.shares_storage(packed) && all.size(0) == 2 && buffer.version() == after_gather,
+          "single-request and decode paths must leave the buffer untouched");
+}
+
+void CheckLlamaBuffers(Device device, Dtype dtype, int head_dim) {
+    LlamaConfig config;
+    config.dtype = dtype;
+    config.vocab_size = 32;
+    config.context_length = 8;
+    config.channels = head_dim == 64 ? 128 : 64;
+    config.heads = 2;
+    config.num_key_value_heads = 1;
+    config.head_dim = head_dim; // 同时覆盖 attention 与 residual 可以复用和宽度不同的情况。
+    config.intermediate_size = 96;
+    config.layers = 3;
+    config.tie_word_embeddings = dtype == Dtype::kBFloat16;
+    Llama model(config, device);
+    BlockManagerConfig pool;
+    pool.block_size = kBlockSize;
+    pool.device = device;
+    pool.num_layers = config.layers;
+    pool.kv_width = config.kv_width();
+    pool.kv_cache_dtype = head_dim == 64 ? dtype : Dtype::kFloat32;
+    pool.budget_bytes = 6 * pool.block_stride_bytes();
+    BlockManager blocks(pool);
+    const auto row_bytes = pool.kv_width * dtype_size(pool.kv_cache_dtype);
+    const auto plane_bytes = kBlockSize * row_bytes;
+    const auto page_bytes = 2 * pool.num_layers * plane_bytes;
+    const std::int32_t tokens[] = {2, 7, 3, 4, 9, 6};
+    const auto ids = [&](int start, int count) { return Tensor(tokens + start, {count}, Dtype::kInt32, device); };
+    // 两条路径各用三页，填入不同的哨兵，避免旧 KV 掩盖漏写。
+    const auto make_inputs = [&](std::byte sentinel) {
+        const std::vector<std::byte> initial(page_bytes, sentinel);
+        const auto page = [&] {
+            auto table = blocks.block_table(blocks.allocate_block(1).value(), 0);
+            CopyBytes(table.addresses.front(), device, initial.data(), Device::kCPU, page_bytes);
+            return table;
+        };
+        const auto a = page(), b = page(), c = page();
+        return std::array<ModelInput, 3>{
+            ModelInput({{ids(0, 2), 0, a, false}, {ids(2, 3), 0, b, false}}),
+            ModelInput({{ids(2, 1), 2, a, true}, {ids(3, 2), 0, c, false}}),
+            ModelInput({{ids(3, 1), 3, a, true}})};
+    };
+    constexpr std::byte ordinary_marker{0x5a}, buffered_marker{0xa5};
+    const auto [ordinary_prefill, ordinary_mixed, ordinary_decode] = make_inputs(ordinary_marker);
+    const auto [prefill, mixed, decode] = make_inputs(buffered_marker);
+    const auto snapshot_kv = [&](const ModelInput& input, std::byte sentinel) {
+        std::vector<std::byte> valid, page(page_bytes);
+        for (const auto& item : input.batches()) {
+            CopyBytes(page.data(), Device::kCPU, item.block_addresses().front(), device, page_bytes);
+            const auto used = (item.kv_len() + item.num_input_tokens()) * row_bytes;
+            Check(used <= plane_bytes, "KV snapshot expects one page per sequence");
+            // 每层的 K 和 V 各有 kBlockSize 行。保存有效行，检查页尾仍为初始值。
+            for (auto start = page.begin(); start != page.end(); start += plane_bytes) {
+                valid.insert(valid.end(), start, start + used);
+                Check(std::all_of(start + used, start + plane_bytes, [sentinel](std::byte b) { return b == sentinel; }),
+                      "Llama wrote beyond the active KV rows");
+            }
+        }
+        return valid;
+    };
+    const auto allocations = [device] {
+        return (device == Device::kCPU ? GetCPUMemoryStats() : GetCUDAMemoryStats()).allocations;
+    };
+    BufferManager buffers(device);
+    {
+        NoGradGuard guard;
+        Tensor logits({2, config.vocab_size}, Dtype::kFloat32, device);
+        const auto run = [&](const ModelInput& input) {
+            auto out = logits.narrow(0, 0, static_cast<int>(input.batches().size()));
+            return model.forward(input, true, &out);
+        };
+        struct ForwardResult {
+            Tensor logits;
+            std::size_t allocations;
+            std::vector<std::byte> kv;
+        };
+        const auto measure = [&](const ModelInput& input, std::byte sentinel) {
+            // 在计数前上传位置和页表，不提前写入复用路径的 KV。
+            input.position_ids(device);
+            input.block_tables(device);
+            const auto before = allocations();
+            const auto output = run(input);
+            const auto count = allocations() - before;
+            return ForwardResult{output.clone(), count, snapshot_kv(input, sentinel)};
+        };
+        const auto full = model.forward(ordinary_prefill, false);
+        const auto prefill_ref = measure(ordinary_prefill, ordinary_marker);
+        const auto mixed_ref = measure(ordinary_mixed, ordinary_marker);
+        const auto decode_ref = measure(ordinary_decode, ordinary_marker);
+
+        model.prepare_buffers(buffers, 5);
+        const auto bytes = buffers.get_buffer_memory_used();
+        const auto key = buffers.create_buffer("attn.k", {5, config.kv_width()}, dtype);
+        const auto version = key.version();
+        const auto compare = [&](const ModelInput& input, const ForwardResult& reference, const char* phase) {
+            const auto actual = measure(input, buffered_marker);
+            CheckNear(actual.logits, reference.logits, "buffered Llama logits differ from ordinary forward", 0);
+            Check(actual.kv == reference.kv, "buffered Llama KV differs from ordinary forward");
+            // 每层至少省下 Q/K/V、两次归一化、两个残差和 attention 输出的分配。
+            Check(actual.allocations + 8u * config.layers <= reference.allocations,
+                  "Llama must remove per-layer activation allocations");
+            std::cout << dtype_name(dtype) << " head_dim=" << head_dim << ' ' << phase
+                      << " pool allocations " << reference.allocations << " -> " << actual.allocations << '\n';
+        };
+        compare(prefill, prefill_ref, "prefill");
+        Check(key.version() == version + 2u * config.layers, "each layer projects and rotates the same K storage");
+        compare(mixed, mixed_ref, "mixed");
+        compare(decode, decode_ref, "decode");
+        const auto retained = model.forward(prefill, false);
+        run(mixed);
+        CheckNear(retained.to(Dtype::kFloat32), full.to(Dtype::kFloat32), "owned logits survive reuse", 0);
+        const ModelInput oversized({{ids(0, 3), 0, prefill.batches()[0].block_table(), false},
+                                    {ids(3, 3), 0, prefill.batches()[1].block_table(), false}});
+        const auto before_rejection = key.version();
+        CheckThrows<std::length_error>([&] { run(oversized); }, "buffer overflow must fail before writing");
+        Check(key.version() == before_rejection && buffers.get_buffer_memory_used() == bytes,
+              "oversized input must not write or resize buffers");
+    }
+    // 已绑定缓冲区的模型仍须用普通路径保存反向所需的激活。
+    const auto key = buffers.create_buffer("attn.k", {5, config.kv_width()}, dtype);
+    const auto version = key.version();
+    model.forward(prefill, false).sum().backward();
+    Check(key.version() == version && model.parameters().front().has_grad(), "Llama training must bypass buffers");
+    if (dtype == Dtype::kBFloat16 && pool.kv_cache_dtype == Dtype::kFloat32) {
+        NoGradGuard guard;
+        model.to_(Dtype::kFloat32);
+        const auto converted = model.forward(prefill, true);
+        Check(converted.dtype() == Dtype::kFloat32 && key.version() == version,
+              "model conversion must bypass buffers of the old dtype");
+    }
+}
+
 void CheckBlockPoolStorage(Device device) {
     const auto stats = [device] { return device == Device::kCPU ? GetCPUMemoryStats() : GetCUDAMemoryStats(); };
     const auto before = stats();
@@ -193,6 +367,7 @@ void CheckConfig(const std::filesystem::path& path) {
               inference_config.scheduler_config.chunk_size == 13 && inference_config.cache_config.block_size == 8 &&
               inference_config.cache_config.kv_cache_ratio == 0.25,
           "YAML inference options");
+    Check(inference_config.resolve_max_input_tokens(128) == 4 * 13, "prefill chunks cap each request");
 
     const auto setting = YAML::Load("{scheduler: {max_batch_size: 1}}");
     const auto defaults = LoadInferenceConfig(setting);
@@ -201,6 +376,8 @@ void CheckConfig(const std::filesystem::path& path) {
     Check(defaults.max_seq_len == std::numeric_limits<std::size_t>::max() && defaults.max_new_token == 0 &&
               defaults.cache_config.block_size == 16 && defaults.cache_config.kv_cache_ratio == 0.9,
           "inference defaults");
+    Check(defaults.resolve_max_input_tokens(128) == 128, "unlimited budget uses model context length");
+    CheckThrows<std::invalid_argument>([&] { defaults.resolve_max_input_tokens(-1); }, "negative context length");
     auto custom = YAML::Clone(setting);
     custom["scheduler"]["chunk_size"] = 0;
     Check(LoadInferenceConfig(custom).scheduler_config.chunk_size == 0, "zero disables prefill chunking");
@@ -218,6 +395,7 @@ void CheckConfig(const std::filesystem::path& path) {
     custom["scheduler"]["block_manager"]["block_size"] = 8;
     custom["scheduler"]["block_manager"]["kv_cache_ratio"] = 0.75;
     const auto custom_config = LoadInferenceConfig(custom);
+    Check(custom_config.resolve_max_input_tokens(128) == 32, "sequence length caps input tokens");
     Check(custom_config.cache_config.block_size == 8 && custom_config.cache_config.kv_cache_ratio == 0.75,
           "cache options");
     for (const double invalid_ratio : {0.0, -0.25, 1.01, std::numeric_limits<double>::quiet_NaN()}) {
@@ -263,6 +441,9 @@ void CheckConfig(const std::filesystem::path& path) {
     auto batch_limit = defaults;
     batch_limit.scheduler_config.max_batch_size = std::numeric_limits<int>::max();
     batch_limit.validate();
+    CheckThrows<std::length_error>([&] { batch_limit.resolve_max_input_tokens(2); }, "input tokens above INT_MAX");
+    batch_limit.scheduler_config.max_batched_tokens = 64;
+    Check(batch_limit.resolve_max_input_tokens(2) == 64, "apply step budget before checking the token range");
     ++batch_limit.scheduler_config.max_batch_size;
     CheckThrows<std::invalid_argument>([&] { batch_limit.validate(); }, "batch size above INT_MAX");
     CheckThrows<std::invalid_argument>([&] {
@@ -780,7 +961,11 @@ int main(int argc, char* argv[]) {
         CheckConfig(argv[1]);
         CheckProfileMemoryPeak(device);
         CheckBufferManager(device);
+        CheckLastTokenRows(device);
         CheckBlockPoolStorage(device);
+        CheckLlamaBuffers(device, Dtype::kFloat32, 4);
+        CheckLlamaBuffers(device, Dtype::kBFloat16, 4);
+        CheckLlamaBuffers(device, Dtype::kBFloat16, 64);
         CheckIncrementalForward(device);
         CheckBatchDecode(device);
         CheckPagedBatchForward(device);

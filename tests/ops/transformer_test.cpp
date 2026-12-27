@@ -71,6 +71,16 @@ void CheckEmbedding() {
     result.sum().backward();
     ExpectNear(source.grad(), {1, 0, 2, 1, 0, 2}, "embedding scatter-add for repeated tokens");
 
+    {
+        NoGradGuard guard;
+        Tensor out(result.shape(), kFloat, kDevice);
+        Expect(&embedding_out(weight, indices, out) == &out && out.version() == 1, "embedding reuses output");
+        ExpectNear(out, Values(result), "embedding_out with strides");
+        const auto invalid = full({3}, -1, Dtype::kInt32, kDevice);
+        ExpectError<std::out_of_range>([&] { embedding_out(weight, invalid, out); }, "embedding_out bounds");
+        Expect(out.version() == 1, "invalid indices must leave the output untouched");
+    }
+
     for (Dtype dtype : {Dtype::kFloat16, Dtype::kBFloat16}) {
         Tensor table = Tensor(weight_data, {2, 3}, kFloat, kDevice).to(dtype);
         table.requires_grad_(true);
@@ -158,6 +168,60 @@ void CheckRoPECache() {
     ExpectNear(packed_rope(x, 1, position_ids, 256.0f), expected(0.0625f, 1.0f), "RoPE cache base change");
     RunBackward(output, x.detach());
     ExpectNear(x.grad(), expected(0.25f, -1.0f), "RoPE backward after cache replacement");
+}
+
+void CheckAttentionBuffers(int width, Dtype dtype, bool interleaved) {
+    BlockManagerConfig config;
+    config.block_size = 2;
+    config.num_layers = 1;
+    config.kv_width = width;
+    config.device = kDevice;
+    config.budget_bytes = config.block_stride_bytes();
+    BlockManager blocks(config);
+    const auto pages = blocks.block_table(blocks.allocate_block(1).value(), 0);
+    const ModelInput batch({{full({2}, 1, Dtype::kInt32, kDevice), 0, pages, false}});
+    const auto& positions = batch.position_ids(kDevice);
+    auto q = full({2, 2 * width}, 0.5f, dtype, kDevice);
+    auto k = full({2, width}, -0.25f, dtype, kDevice);
+    auto v = full({2, width}, 1.0f, dtype, kDevice);
+    v[1].zero_();
+    Tensor out(q.shape(), dtype, kDevice);
+    ExpectError<std::invalid_argument>([&] { packed_rope_(q, k, 2, positions); }, "in-place RoPE requires no-grad");
+    ExpectError<std::invalid_argument>([&] { paged_causal_attention_out(q, k, v, 2, batch, 0, out); },
+                                       "attention output requires no-grad");
+
+    NoGradGuard guard;
+    const auto q_version = q.version(), k_version = k.version();
+    ExpectError<std::invalid_argument>([&] { packed_rope_(q, q, 2, positions); }, "in-place RoPE must reject aliases");
+    auto strided_k = full({width, 2}, 1.0f, dtype, kDevice).transpose(0, 1);
+    ExpectError<std::invalid_argument>([&] { packed_rope_(q, strided_k, 2, positions); },
+                                       "in-place RoPE requires contiguous K");
+    auto trainable_k = k.clone();
+    trainable_k.requires_grad_(true);
+    ExpectError<std::invalid_argument>([&] { packed_rope_(q, trainable_k, 2, positions); },
+                                       "in-place RoPE must reject trainable K before writing Q");
+    const auto rotated = packed_rope(q, k, 2, positions, 10000.0f, interleaved);
+    packed_rope_(q, k, 2, positions, 10000.0f, interleaved);
+    Expect(q.version() == q_version + 1 && k.version() == k_version + 1, "in-place RoPE versions");
+    ExpectNear(q.to(kFloat), Values(rotated.first.to(kFloat)), "in-place RoPE Q", 0);
+    ExpectNear(k.to(kFloat), Values(rotated.second.to(kFloat)), "in-place RoPE K", 0);
+
+    const auto expected = paged_causal_attention(q, k, v, 2, batch, 0);
+    ExpectError<std::invalid_argument>([&] { paged_causal_attention_out(q, k, v, 2, batch, 0, q); },
+                                       "attention output must not alias Q");
+    Tensor fp32_buffer(q.shape(), kFloat, kDevice);
+    const bool needs_fp32_buffer = paged_causal_attention_needs_fp32_buffer(width, dtype);
+    Expect(needs_fp32_buffer == (width != 64 && dtype != kFloat), "paged attention FP32 buffer requirement");
+    if (needs_fp32_buffer) {
+        ExpectError<std::invalid_argument>([&] { paged_causal_attention_out(q, k, v, 2, batch, 0, out); },
+                                           "missing FP32 attention buffer");
+        ExpectError<std::invalid_argument>([&] { paged_causal_attention_out(q, k, v, 2, batch, 0, out, &out); },
+                                           "invalid FP32 attention buffer");
+    }
+    auto& actual = paged_causal_attention_out(q, k, v, 2, batch, 0, out, needs_fp32_buffer ? &fp32_buffer : nullptr);
+    Expect(&actual == &out && out.version() == 1 && fp32_buffer.version() == (needs_fp32_buffer ? 1u : 0u),
+           "attention must write each supplied buffer once");
+    ExpectNear(actual.to(kFloat), Values(expected.to(kFloat)), "paged attention reusable output", 0);
 }
 
 void CheckEmbeddingLayer() {
@@ -307,6 +371,13 @@ int main() {
         CheckPagedDecoderForward();
         CheckRoPE();
         CheckRoPECache();
+        CheckAttentionBuffers(4, kFloat, true);
+        CheckAttentionBuffers(4, Dtype::kBFloat16, false);
+        CheckAttentionBuffers(64, Dtype::kBFloat16, false);
+        ExpectError<std::invalid_argument>([] { paged_causal_attention_needs_fp32_buffer(0, kFloat); },
+                                           "invalid attention head width");
+        ExpectError<std::invalid_argument>([] { paged_causal_attention_needs_fp32_buffer(64, Dtype::kInt32); },
+                                           "invalid attention input dtype");
         CheckCrossEntropy();
         CheckCrossEntropyStrided();
     } catch (const std::exception& error) {

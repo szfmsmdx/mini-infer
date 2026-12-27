@@ -62,6 +62,18 @@ void CheckPositions(const Tensor& x, const Tensor& position_ids) {
     CheckSameDevice(x, position_ids, "packed_rope: positions and input must be on the same device");
 }
 
+RoPEParams CheckPackedRoPE(const Tensor& q, const Tensor& k, int heads, const Tensor& position_ids,
+                           float base, bool interleaved) {
+    const int head_width = CheckRoPE(q, heads, base);
+    CheckPositions(q, position_ids);
+    CheckSameDevice(q, k, "packed_rope: Q and K must be on the same device");
+    CheckSameDtype(q, k, "packed_rope: Q and K must have the same dtype");
+    if (k.dim() != 2 || k.size(0) != q.size(0) || k.size(1) % head_width != 0) {
+        throw std::invalid_argument("packed_rope: K must have the same token count and head width as Q");
+    }
+    return {head_width, base, interleaved};
+}
+
 } // namespace
 
 Tensor rope(const Tensor& x, int heads, float base, int pos_offset) {
@@ -83,15 +95,7 @@ Tensor packed_rope(const Tensor& x, int heads, const Tensor& position_ids, float
 std::pair<Tensor, Tensor> packed_rope(const Tensor& q, const Tensor& k, int heads, const Tensor& position_ids,
                                       float base, bool interleaved) {
     profile::Scope trace(profile::Tag::PackedRope);
-    const int head_width = CheckRoPE(q, heads, base);
-    CheckPositions(q, position_ids);
-    CheckSameDevice(q, k, "packed_rope: Q and K must be on the same device");
-    CheckSameDtype(q, k, "packed_rope: Q and K must have the same dtype");
-    if (k.dim() != 2 || k.size(0) != q.size(0) || k.size(1) % head_width != 0) {
-        throw std::invalid_argument("packed_rope: K must have the same token count and head width as Q");
-    }
-
-    const RoPEParams params{head_width, base, interleaved};
+    const auto params = CheckPackedRoPE(q, k, heads, position_ids, base, interleaved);
     const auto query = Packed(q);
     const auto key = Packed(k);
     Tensor q_out(q.shape(), q.dtype(), q.device());
@@ -102,6 +106,17 @@ std::pair<Tensor, Tensor> packed_rope(const Tensor& q, const Tensor& k, int head
     RecordRoPE(q, params, position_ids, q_out);
     RecordRoPE(k, params, position_ids, k_out);
     return {std::move(q_out), std::move(k_out)};
+}
+
+void packed_rope_(Tensor& q, Tensor& k, int heads, const Tensor& position_ids, float base, bool interleaved) {
+    profile::Scope trace(profile::Tag::PackedRope);
+    const auto params = CheckPackedRoPE(q, k, heads, position_ids, base, interleaved);
+    CheckInferenceStorage(q, {&k, &position_ids}, "packed_rope_: invalid Q buffer");
+    CheckInferenceStorage(k, {&position_ids}, "packed_rope_: invalid K buffer");
+    // 每对通道均由同一线程先读完两个值，再写回原位置。
+    q.update_version();
+    k.update_version();
+    GetKernelTable().rope.call(q.device(), "packed_rope_", q, &k, Packed(position_ids), params, q, &k);
 }
 
 }  // namespace mtensor

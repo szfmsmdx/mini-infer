@@ -41,4 +41,9 @@ Tensor RMSNorm::forward(const Tensor& x) {
     return rms_norm(x, weight_, eps_);
 }
 
+Tensor& RMSNorm::forward_out(const Tensor& x, Tensor& out) {
+    profile::Scope trace(profile::Tag::RMSNorm);
+    return rms_norm_out(x, weight_, eps_, out);
+}
+
 }  // namespace mtensor

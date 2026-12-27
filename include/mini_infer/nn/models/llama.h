@@ -12,10 +12,13 @@
 namespace mtensor {
 
 class LlamaDecoderLayer;
+struct LlamaBuffers;
 
 class Llama : public CausalLM {
 public:
     Llama(LlamaConfig config, Device device);
+    // 绑定后，同一实例的推理串行复用激活。训练和迁移后规格不匹配时仍走普通前向。
+    void prepare_buffers(BufferManager& manager, int max_tokens) override;
     Tensor forward(const ModelInput& input, bool last_only, Tensor* logits_out = nullptr) override;
 
 private:
@@ -23,6 +26,7 @@ private:
     std::vector<std::shared_ptr<LlamaDecoderLayer>> layers_;
     std::shared_ptr<RMSNorm> norm_;
     std::shared_ptr<Linear> lm_head_;
+    std::shared_ptr<const LlamaBuffers> buffers_;
 };
 
 } // namespace mtensor

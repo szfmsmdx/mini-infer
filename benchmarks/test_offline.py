@@ -44,6 +44,7 @@ setting:
   scheduler:
     max_batch_size: 2
     max_batched_tokens: 32
+    chunk_size: 3  # continuous 分块，latency 和 fixed 仍须容纳整批 8-token prefill。
     block_manager: {block_size: 4, kv_cache_ratio: 0.0001}
 benchmark: cases/workload.yaml
 """, encoding="utf-8")

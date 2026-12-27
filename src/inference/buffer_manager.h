@@ -13,7 +13,8 @@ namespace mtensor {
 // 每个 Worker 在初始化时登记缓冲区。同名表示共享存储，调用方负责安排读写顺序。
 class BufferManager {
 public:
-    explicit BufferManager(Device device) : device_(device) {}
+    explicit BufferManager(Device device)
+        : device_(device) {}
 
     // 首次按最大形状分配，重复登记要求形状和精度一致。执行时用 narrow 取有效行。
     Tensor create_buffer(std::string_view name, std::initializer_list<int> shape, Dtype dtype);

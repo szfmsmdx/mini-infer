@@ -19,6 +19,7 @@ public:
         : Module("Embedding", init_name, dtype), vocab_size_(vocab_size), channels_(channels), device_(device) { init(); }
 
     Tensor forward(const Tensor& indices) override;
+    Tensor& forward_out(const Tensor& indices, Tensor& out);
     const Tensor& weight() const { return weight_; }
 
 private:

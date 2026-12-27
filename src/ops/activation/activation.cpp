@@ -1,6 +1,3 @@
-#include <algorithm>
-#include <cstdint>
-#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -11,6 +8,9 @@
 #include "backend/dispatch.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "core/tensor/check.h"
+#include "mini_infer/ops/matmul.h"
+#include "ops/common/fused_kernel_checks.h"
+#include "ops/common/input_checks.h"
 
 namespace mtensor {
 namespace {
@@ -43,6 +43,20 @@ std::vector<Tensor> SiluNode::backward(const Tensor& output_grad) {
     GetKernelTable().silu_backward.call(
         x.device(), "silu backward", x, output_grad, dx);
     return {dx};
+}
+
+void CheckGateUpSwiGLUInputs(const Tensor& x, const Tensor& gate_weight, const Tensor& up_weight) {
+    CheckNotEmpty(x, "gate_up_swiglu: empty input");
+    CheckFloatingDtype(x.dtype(), "gate_up_swiglu: inputs must have floating dtype");
+    for (const auto* weight : {&gate_weight, &up_weight}) {
+        CheckNotEmpty(*weight, "gate_up_swiglu: empty weight");
+        CheckSameDevice(x, *weight, "gate_up_swiglu: inputs must be on the same device");
+        CheckSameDtype(x, *weight, "gate_up_swiglu: input dtypes must match");
+    }
+    CheckSameShape(gate_weight, up_weight, "gate_up_swiglu: weight shapes must match");
+    if (x.dim() != 2 || gate_weight.dim() != 2 || x.size(1) != gate_weight.size(1)) {
+        throw std::invalid_argument("gate_up_swiglu: expected input [M,K] and weights [N,K]");
+    }
 }
 
 }  // namespace
@@ -99,41 +113,49 @@ Tensor swiglu(const Tensor& gate, const Tensor& up) {
     return out;
 }
 
-Tensor gate_up_swiglu(const Tensor& x, const Tensor& gate_weight, const Tensor& up_weight) {
-    CheckNotEmpty(x, "gate_up_swiglu: empty input");
-    CheckFloatingDtype(x.dtype(), "gate_up_swiglu: inputs must have floating dtype");
-    for (const auto* weight : {&gate_weight, &up_weight}) {
-        CheckNotEmpty(*weight, "gate_up_swiglu: empty weight");
-        CheckSameDevice(x, *weight, "gate_up_swiglu: inputs must be on the same device");
-        CheckSameDtype(x, *weight, "gate_up_swiglu: input dtypes must match");
-    }
-    CheckSameShape(gate_weight, up_weight, "gate_up_swiglu: weight shapes must match");
-    if (x.dim() != 2 || gate_weight.dim() != 2 || x.size(1) != gate_weight.size(1)) {
-        throw std::invalid_argument("gate_up_swiglu: expected input [M,K] and weights [N,K]");
-    }
+bool gate_up_swiglu_needs_up_buffer(const Tensor& x, const Tensor& gate_weight, const Tensor& up_weight) {
+    CheckGateUpSwiGLUInputs(x, gate_weight, up_weight);
+    return !CanFuseGateUpSwiGLU(x, gate_weight, up_weight);
+}
 
-    // CUDA 沿 K 每次读 8 个 BF16，向量偏移还要能覆盖相隔 8 行的两次读取。
-    const int m = x.size(0), k = x.size(1), n = gate_weight.size(0);
-    const auto aligned = [k](const Tensor& t) {
-        // 单行视图的 is_contiguous() 会忽略行步幅，可能和 matmul 选用不同的归约路径。
-        const auto stride = t.stride();
-        return stride[0] == static_cast<std::size_t>(k) && stride[1] == 1 &&
-               reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 16 == 0;
-    };
-    const bool fuse = x.device() == Device::kCUDA && x.dtype() == Dtype::kBFloat16 &&
-                      m > 0 && m <= 48 * 65535 && n > 0 && n % 16 == 0 && k >= 64 && k % 32 == 0 &&
-                      static_cast<std::size_t>(std::max(m, 9)) * (k / 8) <= std::numeric_limits<int>::max() &&
-                      aligned(x) && aligned(gate_weight) && aligned(up_weight) &&
-                      !ShouldRecordGrad({&x, &gate_weight, &up_weight}, x.dtype());
-    if (!fuse) {
+Tensor gate_up_swiglu(const Tensor& x, const Tensor& gate_weight, const Tensor& up_weight) {
+    CheckGateUpSwiGLUInputs(x, gate_weight, up_weight);
+    if (!CanFuseGateUpSwiGLU(x, gate_weight, up_weight) ||
+        ShouldRecordGrad({&x, &gate_weight, &up_weight}, x.dtype())) {
         const auto gate = x.matmul(gate_weight.transpose(0, 1));
         const auto up = x.matmul(up_weight.transpose(0, 1));
         return swiglu(gate, up);
     }
 
     profile::Scope trace(profile::Tag::GateUpSwiGLU);
-    Tensor out({m, n}, x.dtype(), x.device());
+    Tensor out({x.size(0), gate_weight.size(0)}, x.dtype(), x.device());
     GetKernelTable().gate_up_swiglu.call(x.device(), "gate_up_swiglu", x, gate_weight, up_weight, out);
+    return out;
+}
+
+Tensor& gate_up_swiglu_out(const Tensor& x, const Tensor& gate_weight, const Tensor& up_weight,
+                           Tensor& out, Tensor* up_buffer) {
+    CheckGateUpSwiGLUInputs(x, gate_weight, up_weight);
+    const int shape[] = {x.size(0), gate_weight.size(0)};
+    CheckInferenceOutput(out, {shape, 2}, x.dtype(), x.device(), {&x, &gate_weight, &up_weight},
+                         "gate_up_swiglu_out: invalid output");
+    if (up_buffer) {
+        CheckInferenceOutput(*up_buffer, out.shape(), x.dtype(), x.device(), {&x, &gate_weight, &up_weight, &out},
+                             "gate_up_swiglu_out: invalid up_buffer");
+    }
+    if (CanFuseGateUpSwiGLU(x, gate_weight, up_weight)) {
+        profile::Scope trace(profile::Tag::GateUpSwiGLU);
+        out.update_version();
+        GetKernelTable().gate_up_swiglu.call(x.device(), "gate_up_swiglu", x, gate_weight, up_weight, out);
+        return out;
+    }
+
+    if (!up_buffer) throw std::invalid_argument("gate_up_swiglu_out: unfused projections require up_buffer");
+    matmul_out(x, gate_weight.transpose(0, 1), out);
+    matmul_out(x, up_weight.transpose(0, 1), *up_buffer);
+    // matmul_out 已递增版本。两端的 SwiGLU 内核逐组读完再写，可原地覆盖 gate。
+    profile::Scope trace(profile::Tag::SwiGLU);
+    GetKernelTable().swiglu.call(x.device(), "swiglu", out, *up_buffer, out);
     return out;
 }
 

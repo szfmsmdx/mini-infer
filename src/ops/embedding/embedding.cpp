@@ -30,17 +30,20 @@ public:
     }
 };
 
-}  // namespace
+Tensor CheckAndPackEmbeddingIndices(const Tensor& weight, const Tensor& indices) {
+    CheckFloatMatrix(weight, "embedding weight must be a nonempty floating-point matrix",
+                     {Dtype::kFloat32, Dtype::kFloat16, Dtype::kBFloat16});
+    return CheckAndPackIndices(indices, weight, weight.size(0));
+}
+
+} // namespace
 
 Tensor embedding(const Tensor& weight, const Tensor& indices) {
     profile::Scope trace(profile::Tag::EmbeddingOp);
-    CheckFloatMatrix(weight, "embedding weight must be a nonempty floating-point matrix",
-                     {Dtype::kFloat32, Dtype::kFloat16, Dtype::kBFloat16});
-    const Tensor ids = CheckAndPackIndices(indices, weight, weight.size(0));
-    Tensor output({ids.size(0), weight.size(1)}, weight.dtype(), weight.device());
+    const Tensor ids = CheckAndPackEmbeddingIndices(weight, indices);
     const Tensor packed_weight = Packed(weight);
-    GetKernelTable().embedding.call(
-        weight.device(), "embedding", packed_weight, ids, output);
+    Tensor output({ids.size(0), weight.size(1)}, weight.dtype(), weight.device());
+    GetKernelTable().embedding.call(weight.device(), "embedding", packed_weight, ids, output);
     if (ShouldRecordGrad({&weight}, output.dtype())) {
         auto node = std::make_shared<EmbeddingNode>();
         node->record_inputs({weight});
@@ -48,6 +51,18 @@ Tensor embedding(const Tensor& weight, const Tensor& indices) {
         output.set_grad_node(std::move(node));
     }
     return output;
+}
+
+Tensor& embedding_out(const Tensor& weight, const Tensor& indices, Tensor& out) {
+    profile::Scope trace(profile::Tag::EmbeddingOp);
+    const Tensor ids = CheckAndPackEmbeddingIndices(weight, indices);
+    const int shape[] = {ids.size(0), weight.size(1)};
+    CheckInferenceOutput(out, {shape, 2}, weight.dtype(), weight.device(), {&weight, &indices},
+                         "embedding_out: expected NoGradGuard and an independent contiguous [tokens, channels] output");
+    const Tensor packed_weight = Packed(weight);
+    out.update_version();
+    GetKernelTable().embedding.call(weight.device(), "embedding", packed_weight, ids, out);
+    return out;
 }
 
 }  // namespace mtensor
