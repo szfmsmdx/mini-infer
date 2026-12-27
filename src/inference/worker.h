@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <memory>
 
+#include "inference/buffer_manager.h"
 #include "mini_infer/config/inference_config/inference_config.h"
 #include "mini_infer/config/inference_config/sampling_config.h"
 #include "mini_infer/config/model_config/model_config.h"
@@ -33,6 +34,7 @@ private:
 
     InferenceConfig inference_config_;
     SamplingConfig sampling_config_;
+    BufferManager buffer_manager_;
     std::unique_ptr<CausalLM> model_;
     Tensor logits_buffer_; // [max_batch_size, vocab_size]，每行存一条请求末位置的 logits。
 };

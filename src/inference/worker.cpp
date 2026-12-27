@@ -18,11 +18,11 @@
 namespace mtensor {
 
 Worker::Worker(const InferenceConfig& inference_config, const ModelConfig& model_config)
-    : inference_config_(inference_config) {
+    : inference_config_(inference_config), buffer_manager_(inference_config.device) {
     sampling_config_ = SamplingConfig::load_from_model(model_config);
     model_ = LoadCausalLM(model_config, inference_config.device);
-    logits_buffer_ = Tensor({static_cast<int>(inference_config.scheduler_config.max_batch_size), model_config.vocab_size},
-                            Dtype::kFloat32, inference_config.device);
+    const int max_batch_size = static_cast<int>(inference_config.scheduler_config.max_batch_size);
+    logits_buffer_ = buffer_manager_.create_buffer("logits", {max_batch_size, model_config.vocab_size}, Dtype::kFloat32);
     profile::RegisterLayers(model_config.layers);
 }
 
@@ -78,7 +78,8 @@ std::size_t Worker::compute_kv_cache_budget() {
     if (logger.has_server_output()) {
         constexpr double mib = 1024.0 * 1024.0;
         std::ostringstream message;
-        message << "Memory | available=" << available / mib << " MiB  prefill_peak=" << peak / mib
+        message << "Memory | available=" << available / mib << " MiB  buffers="
+                << buffer_manager_.get_buffer_memory_used() / mib << " MiB  prefill_peak=" << peak / mib
                 << " MiB  kv_cache_ratio=" << ratio << "  kv_budget=" << budget / mib << " MiB";
         logger.progress(message.str());
     }

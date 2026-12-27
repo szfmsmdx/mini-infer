@@ -21,6 +21,7 @@
 #include "mini_infer/ops/attention.h"
 #include "mini_infer/ops/position_embedding.h"
 #include "core/runtime/memory.h"
+#include "inference/buffer_manager.h"
 #include "inference/cache_manager.h"
 #include "inference/request.h"
 #include "inference/scheduler.h"
@@ -80,6 +81,38 @@ void CheckProfileMemoryPeak(Device device) {
                                     "profile must propagate a failed forward");
     Check(stats().allocated_bytes == baseline && stats().cached_bytes == 0, "failed profile cleans up its blocks");
     Check(MeasureDeviceMemoryPeak(device, [] {}) == 0, "profiling can restart after a failed forward");
+}
+
+void CheckBufferManager(Device device) {
+    const auto stats = [device] { return device == Device::kCPU ? GetCPUMemoryStats() : GetCUDAMemoryStats(); };
+    BufferManager manager(device);
+    Check(manager.get_buffer_memory_used() == 0, "new buffer manager must be empty");
+
+    auto first = manager.create_buffer("attn.k", {8, 4}, Dtype::kFloat32);
+    Check(first.device() == device && first.size(0) == 8 && first.size(1) == 4, "registered buffer layout");
+    const auto allocations = stats().allocations;
+    const auto shared = manager.create_buffer("attn.k", {8, 4}, Dtype::kFloat32);
+    Check(stats().allocations == allocations, "reusing a buffer must not request another allocation");
+    Check(first.shares_storage(shared) && first.data_ptr() == shared.data_ptr(), "same name must reuse storage");
+    const auto version = shared.version();
+    first.zero_();
+    Check(shared.version() == version + 1, "buffer views share the write version");
+    Check(manager.get_buffer_memory_used() == first.nbytes(), "count a shared buffer once");
+
+    CheckThrows<std::invalid_argument>([&] { manager.create_buffer("attn.v", {0, 4}, Dtype::kFloat32); },
+                                       "invalid dimensions must not register a buffer");
+    const auto other = manager.create_buffer("attn.v", {8, 4}, Dtype::kFloat32);
+    Check(!shared.shares_storage(other), "equal shapes with different names need independent storage");
+    CheckThrows<std::invalid_argument>([&] { manager.create_buffer("attn.k", {4, 8}, Dtype::kFloat32); },
+                                       "same byte count does not allow changing the registered shape");
+    CheckThrows<std::invalid_argument>([&] { manager.create_buffer("attn.k", {8, 4}, Dtype::kBFloat16); },
+                                       "same name cannot change dtype");
+
+    first.to_(Dtype::kBFloat16);
+    const auto original = manager.create_buffer("attn.k", {8, 4}, Dtype::kFloat32);
+    Check(original.shares_storage(shared) && original.dtype() == Dtype::kFloat32,
+          "converting a returned tensor must preserve the registered buffer");
+    Check(manager.get_buffer_memory_used() == shared.nbytes() + other.nbytes(), "buffer byte count after reuse");
 }
 
 void CheckBlockPoolStorage(Device device) {
@@ -746,6 +779,7 @@ int main(int argc, char* argv[]) {
 #endif
         CheckConfig(argv[1]);
         CheckProfileMemoryPeak(device);
+        CheckBufferManager(device);
         CheckBlockPoolStorage(device);
         CheckIncrementalForward(device);
         CheckBatchDecode(device);
