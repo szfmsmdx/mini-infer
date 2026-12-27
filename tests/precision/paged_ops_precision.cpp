@@ -141,16 +141,16 @@ json SplitKVDecode(Device device, Dtype dtype, int rows, std::size_t history, Dt
     // 首条请求复用一页只读历史。每条请求独占一页写入本轮 K/V。
     const auto prefix_k = Matrix(kBlockSize, 3, device, kv_dim).to(cache_dtype);
     const auto prefix_v = Matrix(kBlockSize, 5, device, kv_dim).to(cache_dtype);
-    const KVBlockTable prefix_page{pages.dtype, {pages.addresses[0]}};
+    const KVBlockTable prefix_page{pages.dtype, {pages.addresses[0]}, pages.device};
     const ModelInput prefix({{Tensor({kBlockSize}, Dtype::kInt32, device), 0, prefix_page, false}});
     paged_causal_attention(Matrix(kBlockSize, 7, device, q_dim).to(cache_dtype), prefix_k, prefix_v, heads, prefix, 0);
     const Tensor ids({1}, Dtype::kInt32, device);
-    std::vector<ModelInputItem> batch;
+    std::vector<ModelInput::Sequence> batch;
     for (int i = 0; i < rows; ++i) {
         const auto kv_len = i == 0 ? history : 0;
-        KVBlockTable table{pages.dtype, std::vector<void*>(kv_len / kBlockSize, pages.addresses[0])};
+        KVBlockTable table{pages.dtype, std::vector<void*>(kv_len / kBlockSize, pages.addresses[0]), pages.device};
         table.addresses.push_back(pages.addresses[i + 1]);
-        batch.emplace_back(ids, kv_len, std::move(table), true);
+        batch.push_back({ids, kv_len, std::move(table), true});
     }
     const ModelInput input(std::move(batch));
 

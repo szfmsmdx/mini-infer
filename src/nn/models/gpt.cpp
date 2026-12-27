@@ -46,7 +46,7 @@ Tensor GPT::forward(const ModelInput& input, bool last_only, Tensor* logits_out)
     if (logits_out && EnableGrad()) throw std::invalid_argument("forward: logits_out requires NoGradGuard");
     profile::Scope trace(profile::Tag::Forward);
     const auto device = token_embedding_->weight().device();
-    Tensor x = token_embedding_->forward(input.pack_ids(device, config().context_length));
+    Tensor x = token_embedding_->forward(input.input_ids_for_forward(device, config().context_length));
     for (const auto& layer : decoder_layers_) x = layer->forward(x, input);
     if (last_only) x = last_token_rows(x, input);
     const auto normalized = final_norm_->forward(x);

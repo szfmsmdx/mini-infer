@@ -497,14 +497,14 @@ void CheckIncrementalForward(Device device) {
     CheckThrows<std::out_of_range>([&] { request.input_tokens(4, 1); }, "request read beyond pending tokens");
     CheckThrows<std::out_of_range>([&] { cache.commit(request, 4, 1); }, "request progress beyond pending tokens");
 
-    CheckThrows<std::invalid_argument>([&] { model.forward(ModelInput(std::vector<ModelInputItem>{}), false); },
+    CheckThrows<std::invalid_argument>([&] { model.forward(ModelInput({}), false); },
                                        "empty model input");
     CheckThrows<std::invalid_argument>([&] {
         model.forward(ModelInput({{tokens.narrow(0, 0, 1), 4, table, true}}), false);
     },
                                        "history plus input exceeds model context");
     CheckThrows<std::invalid_argument>([&] {
-        ModelInputItem(Tensor({1}, Dtype::kFloat32), 0, table, false);
+        ModelInput({{Tensor({1}, Dtype::kFloat32), 0, table, false}});
     },
                                        "model input must contain Int32 token IDs");
     cache.release(request);
@@ -521,7 +521,7 @@ void CheckBatchDecode(Device device) {
     Check(pages.has_value(), "allocate batch-decode test pages");
     const auto table = blocks.block_table(*pages, 0);
     const auto& addresses = table.addresses;
-    const auto page = [&](std::size_t i) { return KVBlockTable{table.dtype, {addresses[i]}}; };
+    const auto page = [&](std::size_t i) { return KVBlockTable{table.dtype, {addresses[i]}, table.device}; };
     const std::int32_t a[] = {2, 4, 5};
     const std::int32_t b[] = {3, 6};
     const Tensor tokens_a(a, {3}, Dtype::kInt32, device);
@@ -540,6 +540,36 @@ void CheckBatchDecode(Device device) {
     CheckBlockNear(block_manager_config, addresses[2], addresses[0], 3, "batch decode first K/V cache");
     CheckBlockNear(block_manager_config, addresses[3], addresses[1], 2, "batch decode second K/V cache");
     for (BlockId page : *pages) blocks.release_block(page);
+}
+
+void CheckPackedIds(Device device) {
+    const std::int32_t tokens[] = {2, 3, 5, 7, 9, 11};
+    const Tensor ids(tokens, {3, 2}, Dtype::kInt32);
+    const auto columns = ids.transpose(0, 1);
+    const ModelInput input({{columns[1], 0, {}, false}, {columns[0], 2, {}, false}});
+    const auto packed = input.pack_ids(device, 5).to(Device::kCPU);
+    const std::int32_t expected[] = {3, 7, 11, 2, 5, 9};
+    Check(std::equal(expected, expected + 6, static_cast<const std::int32_t*>(packed.data_ptr())),
+          "strided ID views must be gathered in batch order");
+    const ModelInput mixed({{columns[1], 0, {}, false}, {columns[0].to(device), 2, {}, false}});
+    Check(std::equal(expected, expected + 6, static_cast<const std::int32_t*>(mixed.input_ids().data_ptr())),
+          "manual batches can combine CPU and CUDA IDs");
+    const ModelInput direct(input.batches(), packed);
+    Check(direct.input_ids().shares_storage(packed), "packed batches reuse the supplied ID storage");
+    Check(!direct.input_ids_for_forward(Device::kCPU, 5).shares_storage(packed), "training needs a snapshot");
+    {
+        NoGradGuard guard;
+        Check(direct.input_ids_for_forward(Device::kCPU, 5).shares_storage(packed), "inference reads the batch directly");
+    }
+    CheckThrows<std::invalid_argument>([&] { ModelInput(input.batches(), packed.narrow(0, 0, 5)); }, "reject a short ID batch");
+    CheckThrows<std::invalid_argument>([&] {
+        ModelInput({{std::numeric_limits<int>::max(), 0, {}, false}}, packed);
+    },
+                                       "reject oversized metadata before allocating per-token storage");
+    CheckThrows<std::invalid_argument>([&] { ModelInput({{3, 0, {}, false}}, columns[0]); }, "reject strided packed IDs");
+    CheckThrows<std::invalid_argument>([&] { ModelInput({{0, 0, {}, false}}, Tensor()); }, "reject zero-length items");
+    CheckThrows<std::invalid_argument>([&] { input.pack_ids(device, 4); }, "check context length for every request");
+    CheckThrows<std::invalid_argument>([&] { ModelInput({}).pack_ids(device, 5); }, "reject an empty ID batch");
 }
 
 void CheckPagedBatchForward(Device device) {
@@ -585,6 +615,13 @@ void CheckPagedBatchForward(Device device) {
     shared.add_request(decode, 0);
     const auto batch = shared.schedule(results);
     Check(batch.cu_seqlens_q() == std::vector<int>{0, 8, 9}, "compute the shared page only once");
+    const auto& ids = batch.input_ids();
+    Check(ids.device() == Device::kCPU && ids.is_contiguous() && ids.size(0) == 9, "one packed CPU batch");
+    const auto* tokens = static_cast<const std::int32_t*>(ids.data_ptr());
+    Check(std::equal(prefill.begin(), prefill.end(), tokens) && tokens[8] == 9, "skip the shared prefix when packing");
+    auto snapshot = batch.pack_ids(Device::kCPU, config.context_length);
+    Check(!snapshot.shares_storage(ids), "pack_ids must return an independent snapshot");
+    snapshot.zero_();
     const auto shared_logits = model.forward(batch, false);
     CheckNear(shared_logits.narrow(0, 0, 8), expected_prefill, "shared prefix writer logits");
     CheckNear(shared_logits.narrow(0, 8, 1), expected_decode, "shared prefix reader logits");
@@ -595,6 +632,9 @@ void CheckPagedBatchForward(Device device) {
     scheduler.update_from_output(prefix, ModelOutput{{{decode_id, {}, 9}}}, results);
     scheduler.add_request(prefill, 1);
     const auto mixed = scheduler.schedule(results);
+    const auto previous = prefix.pack_ids(Device::kCPU, config.context_length);
+    Check(std::equal(prefill.begin(), prefill.begin() + 4, static_cast<const std::int32_t*>(previous.data_ptr())),
+          "the next schedule must not replace the previous input");
     Check(mixed.batches().size() == 2 && mixed.batches()[0].is_decode() && mixed.batches()[1].is_prefill(),
           "scheduler batches decode with prefix-cached prefill");
     const auto& item = mixed.batches()[1];
@@ -603,7 +643,10 @@ void CheckPagedBatchForward(Device device) {
     Check(item.block_addresses()[0] == decode_addresses[0] && item.block_addresses()[1] != decode_addresses[1],
           "requests share their read page but not their write pages");
 
-    const ModelInput input({item, mixed.batches()[0]});
+    // 手动交换顺序时，ID 片段也要跟着各自的页表移动。
+    const auto& first = mixed.batches()[0];
+    const ModelInput input({{mixed.input_ids().narrow(0, 1, 4), item.kv_len(), item.block_table(), false},
+                            {mixed.input_ids().narrow(0, 0, 1), first.kv_len(), first.block_table(), true}});
     Check(input.cu_seqlens_q() == std::vector<int>{0, 4, 5}, "ragged query boundaries");
     const auto logits = model.forward(input, false);
     CheckNear(logits.narrow(0, 0, 4), expected_prefill.narrow(0, 4, 4), "paged prefill differs from one-shot forward");
@@ -619,10 +662,7 @@ void CheckPackedRoPE(Device device, Dtype dtype, bool interleaved) {
     constexpr int heads = q_heads + kv_heads, channels = heads * width;
     constexpr float base = 100000.0f;
     // 首次 prefill、decode 和续算 prefill 混排；RoPE 只需要位置，不需要 KV 页。
-    const std::vector<ModelInputItem> batch{
-        {Tensor({3}, Dtype::kInt32, device), 0, {}, false},
-        {Tensor({1}, Dtype::kInt32, device), 127, {}, true},
-        {Tensor({2}, Dtype::kInt32, device), 5, {}, false}};
+    const std::vector<ModelInputItem> batch{{3, 0, {}, false}, {1, 127, {}, true}, {2, 5, {}, false}};
     const auto matrix = [device, dtype](int seed) {
         std::vector<float> values(6 * channels);
         for (int i = 0; i < 6 * channels; ++i) values[i] = ((i * seed + 3) % 17 - 8) * 0.125f;
@@ -630,7 +670,8 @@ void CheckPackedRoPE(Device device, Dtype dtype, bool interleaved) {
     };
     Tensor x = matrix(7);
     x.requires_grad_(true);
-    const auto output = packed_rope(x, heads, ModelInput(batch).position_ids(device), base, interleaved);
+    const auto output = packed_rope(x, heads, ModelInput(batch, Tensor({6}, Dtype::kInt32)).position_ids(device),
+                                    base, interleaved);
     // 此时临时 ModelInput 已销毁，反向仍需使用前向的各段位置。
     const auto upstream = matrix(9);
     RunBackward(output, upstream);
@@ -640,7 +681,7 @@ void CheckPackedRoPE(Device device, Dtype dtype, bool interleaved) {
     const auto ids = storage.transpose(0, 1)[0];
     int start = 0;
     for (const auto& item : batch) {
-        const int count = item.input_ids().size(0), position = static_cast<int>(item.kv_len());
+        const int count = static_cast<int>(item.num_input_tokens()), position = static_cast<int>(item.kv_len());
         auto segment = x.detach().narrow(0, start, count);
         segment.requires_grad_(true);
         const auto expected = interleaved ? rope(segment, heads, base, position)
@@ -700,13 +741,15 @@ void CheckPagedGQA(Device device, Dtype dtype, const std::vector<int>& lengths, 
     for (int rows : lengths) page_count += rows / kBlockSize + 1;
     BlockManager blocks(MakeBlockManagerConfig({16, 64, kv_width, kv_heads, 1}, page_count, device, cache_dtype));
     std::vector<ModelInputItem> batch;
+    int total_rows = 0;
     for (int rows : lengths) {
+        total_rows += rows;
         // 每条请求预留一个 decode 位置，物理页逆序排列。
         auto pages = blocks.allocate_block(rows / kBlockSize + 1).value();
         std::reverse(pages.begin(), pages.end());
-        batch.emplace_back(Tensor({rows}, Dtype::kInt32, device), 0, blocks.block_table(pages, 0), false);
+        batch.emplace_back(rows, 0, blocks.block_table(pages, 0), false);
     }
-    const ModelInput prefill(batch);
+    const ModelInput prefill(batch, Tensor({total_rows}, Dtype::kInt32));
     const auto& item = batch.back();
     const ModelInput decode({{Tensor({1}, Dtype::kInt32, device), item.num_input_tokens(), item.block_table(), true}});
     const int prefill_rows = prefill.cu_seqlens_q().back();
@@ -854,11 +897,11 @@ void CheckPagedBackward(Device device) {
     // Q/K/V 各有 5 行，只改变同一物理页的读写顺序和写入长度。
     const auto four = ids.narrow(0, 0, 4);
     const auto one = ids.narrow(0, 4, 1);
-    const KVBlockTable first_page{first_table.dtype, {first_table.addresses[0]}};
-    const ModelInputItem writer(four, 0, first_page, false);
-    const ModelInputItem reader(one, 4, first_table, false);
-    const ModelInputItem partial(one, 0, first_page, false);
-    const ModelInputItem narrow(one, 0, {Dtype::kBFloat16, {second_table.addresses[0]}}, false);
+    const KVBlockTable first_page{first_table.dtype, {first_table.addresses[0]}, first_table.device};
+    const ModelInput::Sequence writer{four, 0, first_page, false};
+    const ModelInput::Sequence reader{one, 4, first_table, false};
+    const ModelInput::Sequence partial{one, 0, first_page, false};
+    const ModelInput::Sequence narrow{one, 0, {Dtype::kBFloat16, {second_table.addresses[0]}, second_table.device}, false};
     CheckThrows<std::invalid_argument>([&] { ModelInput({writer, narrow}); }, "mixed KV cache dtypes");
     CheckThrows<std::invalid_argument>([&] {
         paged_causal_attention(q[0].unsqueeze(0), k[0].unsqueeze(0), v[0].unsqueeze(0), 2, ModelInput({narrow}), 0);
@@ -867,10 +910,10 @@ void CheckPagedBackward(Device device) {
     // 页地址在整批上传前检查，不把非法指针交给 CPU 或 CUDA 内核。
     auto* misaligned = static_cast<std::byte*>(first_page.addresses[0]) + 2;
     for (void* address : {static_cast<void*>(nullptr), static_cast<void*>(misaligned)}) {
-        const ModelInput invalid({{one, 0, {Dtype::kBFloat16, {address}}, false}});
+        const ModelInput invalid({{one, 0, {Dtype::kBFloat16, {address}, device}, false}});
         CheckThrows<std::invalid_argument>([&] { invalid.validate_blocks(false); }, "invalid KV block address");
     }
-    const ModelInputItem long_reader(four, 4, first_table, false);
+    const ModelInput::Sequence long_reader{four, 4, first_table, false};
     CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, ModelInput({reader, writer}), 0); },
                                        "a reader cannot precede its KV writer");
     CheckThrows<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, ModelInput({writer, partial}), 0); },
@@ -968,6 +1011,7 @@ int main(int argc, char* argv[]) {
         CheckLlamaBuffers(device, Dtype::kBFloat16, 64);
         CheckIncrementalForward(device);
         CheckBatchDecode(device);
+        CheckPackedIds(device);
         CheckPagedBatchForward(device);
         CheckPackedRoPE(device, Dtype::kFloat32, true);
         CheckPackedRoPE(device, Dtype::kBFloat16, false);

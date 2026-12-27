@@ -49,17 +49,19 @@ Tensor BatchLoss(CausalLM& model, const TokenIds& tokens, const std::vector<std:
     const auto& model_config = model.config();
     BlockManager blocks(MakeGPTBlockManagerConfig(inference_config, model_config, blocks_per_sequence * starts.size()));
     std::vector<ModelInputItem> batches;
+    Tensor ids({static_cast<int>(starts.size()) * length}, Dtype::kInt32);
+    auto* dst = static_cast<std::int32_t*>(ids.data_ptr());
     TokenIds targets;
     batches.reserve(starts.size());
     targets.reserve(starts.size() * length);
     for (const auto start : starts) {
-        Tensor ids(tokens.data() + start, {length}, Dtype::kInt32, device);
+        dst = std::copy_n(tokens.data() + start, length, dst);
         const auto pages = blocks.allocate_block(blocks_per_sequence).value();
-        batches.emplace_back(std::move(ids), 0, blocks.block_table(pages, 0), false);
+        batches.emplace_back(length, 0, blocks.block_table(pages, 0), false);
         targets.insert(targets.end(), tokens.begin() + start + 1, tokens.begin() + start + length + 1);
     }
     const Tensor target(targets.data(), {static_cast<int>(targets.size())}, Dtype::kInt32, device);
-    const Tensor logits = model.forward(ModelInput(std::move(batches)), /*last_only=*/false);
+    const Tensor logits = model.forward(ModelInput(std::move(batches), std::move(ids)), /*last_only=*/false);
     return cross_entropy(logits, target);
 }
 

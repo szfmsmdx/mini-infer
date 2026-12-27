@@ -121,6 +121,9 @@ std::pair<PagedAttentionParams, Dtype> PreparePagedAttention(const Tensor& q, co
     if (input.kv_cache_dtype() != q.dtype() && input.kv_cache_dtype() != Dtype::kFloat32) {
         throw std::invalid_argument("paged_causal_attention cache must use the input dtype or FP32");
     }
+    if (!input.block_addresses().empty() && input.kv_cache_device() != q.device()) {
+        throw std::invalid_argument("paged_causal_attention KV cache and Q must be on the same device");
+    }
     const auto block_size = input.validate_blocks(record_grad);
     const auto layer_offset = static_cast<std::size_t>(layer) * 2 * block_size * k.size(1);
     const auto& position_ids = input.position_ids(q.device());

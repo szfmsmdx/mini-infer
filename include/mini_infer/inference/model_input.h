@@ -10,21 +10,21 @@
 
 namespace mtensor {
 
-// 每批共用一种 KV 类型。页地址借用块池存储，须非空且按 4 字节对齐。
+// 页地址借用块池存储，须非空且按 4 字节对齐。复制地址表不会迁移 KV 页。
 struct KVBlockTable {
     Dtype dtype = Dtype::kFloat32;
     std::vector<void*> addresses;
+    Device device = Device::kCPU;
 };
 
+// 每条请求只记录本轮长度和调度信息，token ID 由 ModelInput 整批持有。
 class ModelInputItem {
 public:
-    // 按 token 顺序借用当前模型的 KV 块，直到 forward 完成。
-    ModelInputItem(Tensor input_ids, std::size_t kv_len, KVBlockTable blocks,
+    ModelInputItem(std::size_t num_input_tokens, std::size_t kv_len, KVBlockTable blocks,
                    bool is_decode, std::optional<std::size_t> req_id = std::nullopt,
                    bool need_sample = false);
 
-    const Tensor& input_ids() const noexcept { return input_ids_; }
-    std::size_t num_input_tokens() const noexcept { return input_ids_.numel(); }
+    std::size_t num_input_tokens() const noexcept { return num_input_tokens_; }
     std::size_t kv_len() const noexcept { return kv_len_; }
     const KVBlockTable& block_table() const noexcept { return blocks_; }
     const std::vector<void*>& block_addresses() const noexcept { return blocks_.addresses; }
@@ -34,7 +34,7 @@ public:
     bool need_sample() const noexcept { return need_sample_; }
 
 private:
-    Tensor input_ids_;
+    std::size_t num_input_tokens_;
     std::size_t kv_len_;
     bool is_decode_;
     KVBlockTable blocks_;
@@ -44,19 +44,36 @@ private:
 
 class ModelInput {
 public:
-    explicit ModelInput(std::vector<ModelInputItem> batches);
+    // 手动组批时允许各段来自不同设备或非连续视图。构造完成后不保留这些句柄。
+    struct Sequence {
+        Tensor input_ids;
+        std::size_t kv_len;
+        KVBlockTable blocks;
+        bool is_decode;
+        std::optional<std::size_t> req_id = std::nullopt;
+        bool need_sample = false;
+    };
 
+    explicit ModelInput(std::vector<Sequence> sequences);
+    // ID 已按请求顺序连续排列。接管整批 Tensor，避免拆成视图后再拼接。
+    ModelInput(std::vector<ModelInputItem> batches, Tensor input_ids);
+
+    // 第 i 条请求的 ID 在 [cu_seqlens_q()[i], cu_seqlens_q()[i + 1])。
+    const Tensor& input_ids() const noexcept { return input_ids_; }
+    const std::vector<ModelInputItem>& batches() const noexcept;
+    const std::vector<int>& cu_seqlens_q() const noexcept;
+
+    // 公开接口返回独立快照。前向可直接读同设备的整批 ID。
     Tensor pack_ids(Device device, std::size_t context_length) const;
-    const std::vector<ModelInputItem>& batches() const noexcept { return batches_; }
-    // 分页批次的输入 token 累积偏移：[0, len_0, len_0+len_1, ...]。
-    const std::vector<int>& cu_seqlens_q() const noexcept { return cu_seqlens_q_; }
+    Tensor input_ids_for_forward(Device device, std::size_t context_length) const;
     // 每个 token 的绝对位置。只读 Int32 向量，同一步的各层共用。
     const Tensor& position_ids(Device device) const;
-    int max_kv_len() const noexcept { return max_kv_len_; }
-    bool has_history() const noexcept { return has_history_; }
-    Dtype kv_cache_dtype() const noexcept { return blocks_.dtype; }
-    const std::vector<void*>& block_addresses() const noexcept { return blocks_.addresses; }
-    const std::vector<std::size_t>& block_starts() const noexcept { return block_starts_; }
+    int max_kv_len() const noexcept;
+    bool has_history() const noexcept;
+    Dtype kv_cache_dtype() const noexcept;
+    Device kv_cache_device() const noexcept;
+    const std::vector<void*>& block_addresses() const noexcept;
+    const std::vector<std::size_t>& block_starts() const noexcept;
     // 同一步的各层共用页表。校验后返回每块容量；设备指针只在本批次内有效。
     std::size_t validate_blocks(bool record_grad) const;
     std::pair<void* const*, const std::size_t*> block_tables(Device device) const;
@@ -65,16 +82,13 @@ public:
 
 private:
     friend class Worker;
-    struct BlockCache;
-    std::shared_ptr<BlockCache> block_cache_;
+    const Tensor& checked_ids(std::size_t context_length) const;
+
+    // Worker 给模型传递一个设备端 ID 视图，原批次保留 CPU ID。二者共享只读元数据及设备缓存。
+    struct Batch;
+    std::shared_ptr<Batch> batch_;
+    Tensor input_ids_;
     std::size_t profile_block_size_ = 0;
-    std::vector<ModelInputItem> batches_;
-    std::vector<int> cu_seqlens_q_;
-    Tensor position_ids_;
-    int max_kv_len_ = 0; // 包含本轮输入。
-    bool has_history_ = false;
-    KVBlockTable blocks_;                   // 按批次顺序借用各请求的 KV 块基地址。
-    std::vector<std::size_t> block_starts_; // 各 token 所属请求在块地址表中的起点。
 };
 
 } // namespace mtensor

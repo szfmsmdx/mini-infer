@@ -661,22 +661,31 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
     BlockManagerConfig block_manager_config(inference_config, config, 0);
     block_manager_config.budget_bytes = 3 * block_manager_config.block_stride_bytes();
     BlockManager blocks(block_manager_config);
-    const std::int32_t a_ids[] = {2, 3, 5};
-    const std::int32_t b_ids[] = {7, 11, 13, 17, 19};
-    const ModelInputItem a(Tensor(a_ids, {3}, Dtype::kInt32, kLoadDevice), 0,
-                           blocks.block_table(blocks.allocate_block(1).value(), 0), false, 42, false);
-    const ModelInputItem b(Tensor(b_ids, {5}, Dtype::kInt32, kLoadDevice), 0,
-                           blocks.block_table(blocks.allocate_block(2).value(), 0), false, 17, true);
-
-    const auto batch = worker.execute(ModelInput({a, b}));
+    // 与 Scheduler 一样在 CPU 组批，CUDA 上由 Worker 上传整批 ID。
+    const std::int32_t ids[] = {2, 3, 5, 7, 11, 13, 17, 19};
+    const ModelInput::Sequence a{Tensor(ids, {3}, Dtype::kInt32), 0,
+                                 blocks.block_table(blocks.allocate_block(1).value(), 0), false, 42, false};
+    const ModelInput::Sequence b{Tensor(ids + 3, {5}, Dtype::kInt32), 0,
+                                 blocks.block_table(blocks.allocate_block(2).value(), 0), false, 17, true};
+    const ModelInput input({a, b});
+    const auto original_ids = input.input_ids();
+    const auto original_version = original_ids.version();
+    Check(original_ids.device() == Device::kCPU, "Worker must receive CPU input IDs");
+    const auto batch = worker.execute(input);
+    const auto& packed = input.input_ids();
+    Check(packed.device() == Device::kCPU && packed.data_ptr() == original_ids.data_ptr() &&
+              packed.version() == original_version && packed.nbytes() == sizeof(ids) &&
+              std::memcmp(packed.data_ptr(), ids, sizeof(ids)) == 0,
+          "Worker must preserve the original CPU input IDs");
     Check(batch.batches.size() == 2 && batch.batches[0].req_id == 42 && batch.batches[1].req_id == 17,
           "Worker must preserve request IDs and input order");
     Check(batch.batches[0].logits.size(0) == config.vocab_size, "Worker uses the checkpoint vocabulary");
     Check(!batch.batches[0].sample_token && batch.batches[1].sample_token.has_value(),
           "only the second request asked for a token");
 
-    const auto check_last_row = [&](const ModelInputItem& input, const ModelOutputItem& output) {
-        const ModelInput request({input});
+    const auto check_last_row = [&](ModelInput::Sequence sequence, const ModelOutputItem& output) {
+        sequence.input_ids = sequence.input_ids.to(kLoadDevice);
+        const ModelInput request({sequence});
         Tensor direct({1, config.vocab_size}, Dtype::kFloat32, kLoadDevice);
         const auto projected = reference.forward(request, true, &direct);
         Check(projected.data_ptr() == direct.data_ptr(), "GPT must return the supplied logits buffer");
@@ -699,7 +708,7 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
             Check(std::abs(values[i] - scores[i]) <= 1e-5f + 1e-4f * std::abs(scores[i]),
                   "batched Worker logits differ from the last row of the single-request forward");
         }
-        if (input.need_sample()) {
+        if (sequence.need_sample) {
             const auto* best = std::max_element(scores, scores + expected.numel());
             Check(output.sample_token.value() == best - scores, "Worker returned the wrong greedy token");
         }
@@ -716,6 +725,11 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
     Check(batch.batches[0].logits.version() == version + 1,
           "writing the next batch must invalidate previous logits views exactly once");
     check_last_row(a, no_sample.batches[0]);
+
+    // 别名改变了实际存储的元素宽度。Worker 必须在按 Int32 上传前拒绝它。
+    auto alias = input.input_ids();
+    alias.to_(Dtype::kFloat32).to_(Dtype::kFloat16);
+    ExpectError("Model input requires a nonempty Int32 token vector", [&] { worker.execute(input); });
 }
 
 void CheckLastLogitsBudget(const fs::path& path, Dtype dtype) {
