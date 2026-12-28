@@ -125,6 +125,12 @@ void CheckSiluLayouts(Device device, Dtype dtype) {
     check(0, count);
     check(1, count - 2);
     check(0, count - 1);
+    if (device == Device::kCPU && dtype == Dtype::kBFloat16) {
+        // 转置后的相邻编码相差 256，能反复覆盖同一缓存槽；与标量路径逐位比较。
+        for (int length : {576, 1023, 1024, 1025, 576}) check(1, length);
+        // 并行门槛两侧和末段有余数时，逐元素检查各段的起止位置。
+        for (int length : {8191, 8192, 8193, 9 * 1536 + 1}) check(1, length);
+    }
 }
 
 template <typename T>
@@ -148,8 +154,11 @@ void CheckSwiGLU(Device device, Dtype dtype) {
         const auto large_gate = gate.broadcast({8192, 8}).contiguous();
         const auto large_up = up.broadcast({8192, 8}).contiguous();
         check(large_gate, large_up);
-        // 超过 BF16 建表阈值，首地址错开一个元素，最后一组不足 8 个。
-        check(large_gate.reshape({65536}).narrow(0, 1, 1027), large_up.reshape({65536}).narrow(0, 1, 1027));
+        // 首地址错开一个元素，覆盖建表边界、非整块和不足 8 个元素的尾部。
+        for (int length : {1023, 1024, 1027, 9 * 1536 + 1}) {
+            check(large_gate.reshape({65536}).narrow(0, 1, length),
+                  large_up.reshape({65536}).narrow(0, 1, length));
+        }
         check(gate.narrow(0, 0, 6), up.narrow(0, 1, 6));
         check(gate.narrow(0, 1, 6), up.narrow(0, 0, 6));
         check(gate.narrow(0, 0, 7), up.narrow(0, 0, 7));
