@@ -192,7 +192,7 @@ Tensor Llama::forward(const ModelInput& input, bool last_only, Tensor* logits_ou
     profile::Scope trace(profile::Tag::Forward);
     const auto& config = static_cast<const LlamaConfig&>(this->config());
     const auto device = embed_tokens_->weight().device();
-    const auto ids = input.input_ids_for_forward(device, config.context_length);
+    const auto ids = prepare_input_ids(input, device);
     Tensor x;
     if (buffers_ && !EnableGrad() && buffers_->hidden.dtype() == dtype() && buffers_->hidden.device() == device) {
         const int tokens = input.cu_seqlens_q().back();

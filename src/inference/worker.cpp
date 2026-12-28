@@ -85,16 +85,12 @@ void Worker::compute_logits(const ModelInput& input) {
     const int count = input.cu_seqlens_q().back();
     if (count > max_input_tokens_) throw std::length_error("Worker input exceeds buffer capacity");
 
-    // 只替换本次前向的 ID 句柄。原批次仍持有 CPU 数据，位置和页表在两者间共享。
-    auto prepared = input;
     if (inference_config_.device == Device::kCUDA && input.input_ids().device() == Device::kCPU) {
-        const auto& source = input.checked_ids(model_->config().context_length);
-        auto ids = input_ids_buffer_.narrow(0, 0, count);
-        ids.update_version();
-        CopyBytes(ids.data_ptr(), Device::kCUDA, source.data_ptr(), Device::kCPU, ids.nbytes());
-        prepared.input_ids_ = std::move(ids);
+        const auto prepared = input.upload_ids(input_ids_buffer_, model_->config().context_length);
+        model_->forward(prepared, /*last_only=*/true, &active);
+    } else {
+        model_->forward(input, /*last_only=*/true, &active);
     }
-    model_->forward(prepared, /*last_only=*/true, &active);
 }
 
 ModelOutput Worker::execute(const ModelInput& input) {

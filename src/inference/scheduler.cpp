@@ -196,12 +196,12 @@ ModelInput Scheduler::schedule(std::vector<RequestResult>& results) {
     if (total > std::numeric_limits<int>::max()) throw std::out_of_range("Batch exceeds the supported token range");
     Tensor ids;
     if (total) {
+        // TODO: 若 token ID 上传成为瓶颈，再评估复用页锁定内存并异步上传。
         ids = Tensor({static_cast<int>(total)}, Dtype::kInt32);
         auto* dst = static_cast<std::int32_t*>(ids.data_ptr());
         for (std::size_t i = 0; i < batches.size(); ++i) {
             const auto& item = batches[i];
-            const auto* src = running_queue_[i].token_ids().data() + item.kv_len();
-            dst = std::copy_n(src, item.num_input_tokens(), dst);
+            dst = running_queue_[i].copy_input_tokens(dst, item.kv_len(), item.num_input_tokens());
         }
     }
     ModelInput input(std::move(batches), std::move(ids));

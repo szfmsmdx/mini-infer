@@ -12,6 +12,11 @@ namespace mtensor {
 
 // 页地址借用块池存储，须非空且按 4 字节对齐。复制地址表不会迁移 KV 页。
 struct KVBlockTable {
+    KVBlockTable() = default;
+    // 手动传入页地址时必须指定块池设备，不能从 Token ID 的设备推断。
+    KVBlockTable(Dtype dtype, std::vector<void*> addresses, Device device)
+        : dtype(dtype), addresses(std::move(addresses)), device(device) {}
+
     Dtype dtype = Dtype::kFloat32;
     std::vector<void*> addresses;
     Device device = Device::kCPU;
@@ -63,9 +68,10 @@ public:
     const std::vector<ModelInputItem>& batches() const noexcept;
     const std::vector<int>& cu_seqlens_q() const noexcept;
 
-    // 公开接口返回独立快照。前向可直接读同设备的整批 ID。
+    // 使用前核对整批 ID 的类型及每条请求的上下文长度。
+    void validate_ids(std::size_t context_length) const;
+    // 返回指定设备上的独立快照，即使原始 ID 已在该设备上。
     Tensor pack_ids(Device device, std::size_t context_length) const;
-    Tensor input_ids_for_forward(Device device, std::size_t context_length) const;
     // 每个 token 的绝对位置。只读 Int32 向量，同一步的各层共用。
     const Tensor& position_ids(Device device) const;
     int max_kv_len() const noexcept;
@@ -82,7 +88,8 @@ public:
 
 private:
     friend class Worker;
-    const Tensor& checked_ids(std::size_t context_length) const;
+    // 返回值借用 Worker 上传区的有效部分，只供本轮前向使用。
+    ModelInput upload_ids(Tensor& buffer, std::size_t context_length) const;
 
     // Worker 给模型传递一个设备端 ID 视图，原批次保留 CPU ID。二者共享只读元数据及设备缓存。
     struct Batch;

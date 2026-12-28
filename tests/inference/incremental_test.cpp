@@ -467,7 +467,7 @@ void CheckIncrementalForward(Device device) {
     request.append_token(7);
     Check(request.num_generated_tokens() == 2, "appended tokens count toward the generation budget");
     Check(request.prompt_len() == 2 && request.token_ids() == std::vector<std::int32_t>{2, 4, 5, 7}, "request history");
-    const Tensor tokens = request.input_tokens(0, 4, device);
+    const Tensor tokens(request.token_ids().data(), {4}, Dtype::kInt32, device);
     Request reference(request.token_ids());
     Check(cache.allocate(reference, 4), "allocate full-forward reference page");
     const auto full_table = blocks.block_table(reference.block_ids(), 0);
@@ -476,8 +476,10 @@ void CheckIncrementalForward(Device device) {
     const auto run_step = [&](std::size_t count, bool is_decode) {
         const auto kv_len = request.num_computed_tokens();
         Check(cache.allocate(request, count), "allocate incremental cache pages");
-        const ModelInput input({{request.input_tokens(kv_len, count, device), kv_len,
-                                 blocks.block_table(request.block_ids(), kv_len), is_decode}});
+        Tensor ids({static_cast<int>(count)}, Dtype::kInt32);
+        auto* dst = static_cast<std::int32_t*>(ids.data_ptr());
+        Check(request.copy_input_tokens(dst, kv_len, count) == dst + count, "next token write position");
+        const ModelInput input({{count, kv_len, blocks.block_table(request.block_ids(), kv_len), is_decode}}, ids);
         Check(input.cu_seqlens_q().back() == static_cast<int>(count) &&
                   input.batches().front().is_prefill() == !is_decode,
               "scheduled model input");
@@ -492,9 +494,10 @@ void CheckIncrementalForward(Device device) {
     const auto table = blocks.block_table(request.block_ids(), request.num_computed_tokens());
     CheckBlockNear(block_manager_config, table.addresses.front(), full_table.addresses.front(), 4,
                    "incremental K/V cache differs from full forward");
-    Check(request.input_tokens(4, 0).empty(), "zero scheduled tokens");
-    CheckThrows<std::out_of_range>([&] { request.input_tokens(5, 0); }, "request start beyond the sequence");
-    CheckThrows<std::out_of_range>([&] { request.input_tokens(4, 1); }, "request read beyond pending tokens");
+    std::int32_t token = 0;
+    Check(request.copy_input_tokens(&token, 4, 0) == &token, "zero scheduled tokens");
+    CheckThrows<std::out_of_range>([&] { request.copy_input_tokens(&token, 5, 0); }, "request start beyond the sequence");
+    CheckThrows<std::out_of_range>([&] { request.copy_input_tokens(&token, 4, 1); }, "request read beyond pending tokens");
     CheckThrows<std::out_of_range>([&] { cache.commit(request, 4, 1); }, "request progress beyond pending tokens");
 
     CheckThrows<std::invalid_argument>([&] { model.forward(ModelInput({}), false); },
@@ -543,6 +546,11 @@ void CheckBatchDecode(Device device) {
 }
 
 void CheckPackedIds(Device device) {
+    struct TestModel : GPT {
+        using CausalLM::prepare_input_ids;
+        using GPT::GPT;
+    };
+    const TestModel model(GPTConfig{16, 5, 8, 2, 1}, device);
     const std::int32_t tokens[] = {2, 3, 5, 7, 9, 11};
     const Tensor ids(tokens, {3, 2}, Dtype::kInt32);
     const auto columns = ids.transpose(0, 1);
@@ -554,12 +562,13 @@ void CheckPackedIds(Device device) {
     const ModelInput mixed({{columns[1], 0, {}, false}, {columns[0].to(device), 2, {}, false}});
     Check(std::equal(expected, expected + 6, static_cast<const std::int32_t*>(mixed.input_ids().data_ptr())),
           "manual batches can combine CPU and CUDA IDs");
-    const ModelInput direct(input.batches(), packed);
-    Check(direct.input_ids().shares_storage(packed), "packed batches reuse the supplied ID storage");
-    Check(!direct.input_ids_for_forward(Device::kCPU, 5).shares_storage(packed), "training needs a snapshot");
+    const auto device_ids = packed.to(device);
+    const ModelInput direct(input.batches(), device_ids);
+    Check(direct.input_ids().shares_storage(device_ids), "packed batches reuse the supplied ID storage");
+    Check(!model.prepare_input_ids(direct, device).shares_storage(device_ids), "training needs a snapshot");
     {
         NoGradGuard guard;
-        Check(direct.input_ids_for_forward(Device::kCPU, 5).shares_storage(packed), "inference reads the batch directly");
+        Check(model.prepare_input_ids(direct, device).shares_storage(device_ids), "inference reads the batch directly");
     }
     CheckThrows<std::invalid_argument>([&] { ModelInput(input.batches(), packed.narrow(0, 0, 5)); }, "reject a short ID batch");
     CheckThrows<std::invalid_argument>([&] {

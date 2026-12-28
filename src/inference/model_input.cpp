@@ -10,7 +10,6 @@
 #include <utility>
 
 #include "mini_infer/inference/model_input.h"
-#include "mini_infer/core/autograd/autograd.h"
 #include "core/runtime/memory.h"
 #include "core/tensor/check.h"
 #include "inference/block_manager.h"
@@ -153,25 +152,29 @@ const std::vector<std::size_t>& ModelInput::block_starts() const noexcept {
     return batch_->block_starts_;
 }
 
-const Tensor& ModelInput::checked_ids(std::size_t context_length) const {
+void ModelInput::validate_ids(std::size_t context_length) const {
     if (batches().empty()) throw std::invalid_argument("Model input requires at least one input sequence");
     if (static_cast<std::size_t>(max_kv_len()) > context_length) {
         throw std::invalid_argument("Model input sequence exceeds context_length");
     }
     // 调用方持有的 Tensor 别名可能通过 to_ 改过类型，按 Int32 上传前需再次确认。
     CheckTokenIds(input_ids_);
-    return input_ids_;
 }
 
 Tensor ModelInput::pack_ids(Device device, std::size_t context_length) const {
-    const auto& ids = checked_ids(context_length);
-    return ids.device() == device ? ids.clone() : ids.to(device);
+    validate_ids(context_length);
+    return input_ids_.device() == device ? input_ids_.clone() : input_ids_.to(device);
 }
 
-Tensor ModelInput::input_ids_for_forward(Device device, std::size_t context_length) const {
-    // Embedding 反向要用本轮的 ID。推理时同设备的 to() 只复制句柄。
-    if (EnableGrad()) return pack_ids(device, context_length);
-    return checked_ids(context_length).to(device);
+ModelInput ModelInput::upload_ids(Tensor& buffer, std::size_t context_length) const {
+    validate_ids(context_length);
+    auto ids = buffer.narrow(0, 0, input_ids_.size(0));
+    ids.update_version();
+    CopyBytes(ids.data_ptr(), ids.device(), input_ids_.data_ptr(), input_ids_.device(), input_ids_.nbytes());
+
+    auto prepared = *this;
+    prepared.input_ids_ = std::move(ids);
+    return prepared;
 }
 
 const Tensor& ModelInput::position_ids(Device device) const {

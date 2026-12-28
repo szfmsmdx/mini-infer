@@ -1,4 +1,4 @@
-#include <limits>
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -16,15 +16,12 @@ Request::Request(std::vector<std::int32_t> prompt, std::size_t max_new_token)
     : req_id_(next_id_++), max_new_token_(max_new_token), token_ids_(std::move(prompt)),
       prompt_len_(token_ids_.size()) {}
 
-Tensor Request::input_tokens(std::size_t start, std::size_t count, Device device) const {
+std::int32_t* Request::copy_input_tokens(std::int32_t* dst, std::size_t start, std::size_t count) const {
     if (start > token_ids_.size() || count > token_ids_.size() - start) {
         throw std::out_of_range("Input tokens exceed request length");
     }
-    if (count == 0) return {};
-    if (count > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        throw std::out_of_range("Scheduled token count exceeds the Tensor dimension range");
-    }
-    return Tensor(token_ids_.data() + start, {static_cast<int>(count)}, Dtype::kInt32, device);
+    if (count == 0) return dst;
+    return std::copy_n(token_ids_.data() + start, count, dst);
 }
 
 void Request::append_token(std::int32_t token_id) {

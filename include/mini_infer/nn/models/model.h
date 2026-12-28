@@ -43,6 +43,9 @@ public:
 
 protected:
     using Model::Model;
+    // Embedding 反向需要独立的 ID 快照；推理时可直接借用同设备的 ID。
+    Tensor prepare_input_ids(const ModelInput& input, Device device) const;
+
     // 每条请求取一行。仅在 NoGradGuard 下可提供独立的 last_rows_buffer。
     // 单请求或每条请求恰有一行时直接借用 packed。其他批次写入缓冲区前 batch_size 行，未提供时用 stack。
     static Tensor last_token_rows(const Tensor& packed, const ModelInput& input, Tensor* last_rows_buffer = nullptr);
