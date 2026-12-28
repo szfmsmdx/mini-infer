@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <optional>
 #include <type_traits>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -51,13 +53,52 @@ struct Partial64 {
 
 // 每个中间结果保存一个头的未归一化分子、最大值和分母，工作区上限为 594 KiB。
 constexpr int kMaxPartials = 2304;
-constexpr int kBlockKVLimit = 256;
+constexpr int kSplitKVThreshold = 256;
 constexpr int kMergeWarps = 8;
 
-Partial64* SplitWorkspace() {
+struct AttentionDevice {
+    explicit AttentionDevice(int device) {
+        CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+    }
+
     // 同一线程的各层在默认流上顺序执行，复用试跑时计入峰值的工作区。
-    static thread_local const auto storage = GetAllocator(Device::kCUDA).allocate(kMaxPartials * sizeof(Partial64));
-    return static_cast<Partial64*>(storage.get());
+    Partial64* split_workspace() {
+        if (!storage) storage.emplace(GetAllocator(Device::kCUDA).allocate(kMaxPartials * sizeof(Partial64)));
+        return static_cast<Partial64*>(storage->get());
+    }
+
+    int sm_count;
+    std::optional<DataPtr> storage;
+};
+
+AttentionDevice& CurrentAttentionDevice() {
+    static thread_local std::map<int, AttentionDevice> devices;
+    int device;
+    CUDA_CHECK(cudaGetDevice(&device));
+    return devices.try_emplace(device, device).first->second;
+}
+
+enum class DecodePath { kWarp,
+                        kBlock4,
+                        kBlock16,
+                        kSplitKV };
+
+struct DecodeConfig {
+    DecodePath path = DecodePath::kWarp;
+    int splits = 1;
+};
+
+constexpr DecodeConfig SelectDecode64(std::size_t query_heads, int max_kv_len, std::size_t sm_count) {
+    // 每个 SM 平均超过 9 个独立查询头时，优先让各头并行，不再拆分同一个头。
+    if (max_kv_len < 16 || query_heads > 9 * sm_count) return {};
+    // 仅当工作区能给每个头分配至少 4 段时才跨块归约，每段占用一个中间结果。
+    constexpr int min_splits = 4;
+    if (max_kv_len > kSplitKVThreshold && query_heads <= kMaxPartials / min_splits) {
+        const int target_splits = std::min(128, max_kv_len / 8);
+        const int workspace_limit = static_cast<int>(kMaxPartials / query_heads);
+        return {DecodePath::kSplitKV, std::min(target_splits, workspace_limit)};
+    }
+    return {query_heads <= sm_count ? DecodePath::kBlock16 : DecodePath::kBlock4};
 }
 
 // 合并同一个头的多个分段。先统一 softmax 的最大值，再按列并行累加各段的分子和分母。
@@ -204,15 +245,16 @@ __global__ void SplitKV64(const T* q, PagedAttentionParams params, int kv_channe
     AttentionWarp64<CacheT, T>(q, params, kv_channels, heads, blockIdx.x, blockIdx.y, gridDim.y, nullptr, partial);
 }
 
-// 只在整批都能直接读取当前 K/V 时走 Flash，否则由分页 warp 读取历史。
 template <typename T>
-bool LaunchFlashPrefill64(const T* q, const T* k, const T* v, const PagedAttentionParams& params,
-                          int count, int heads, int kv_channels, T* output) {
-    if (params.has_history || count < 16 || heads > 65535 || reinterpret_cast<std::uintptr_t>(q) % 32 != 0 ||
-        reinterpret_cast<std::uintptr_t>(k) % 32 != 0 || reinterpret_cast<std::uintptr_t>(v) % 16 != 0) {
-        return false;
-    }
+bool CanFlashPrefill64(const T* q, const T* k, const T* v, const PagedAttentionParams& params, int count, int heads) {
+    // Flash 只读当前 K/V；有历史的请求必须查页表。
+    return !params.has_history && count >= 16 && heads <= 65535 && reinterpret_cast<std::uintptr_t>(q) % 32 == 0 &&
+           reinterpret_cast<std::uintptr_t>(k) % 32 == 0 && reinterpret_cast<std::uintptr_t>(v) % 16 == 0;
+}
 
+template <typename T>
+void LaunchFlashPrefill64(const T* q, const T* k, const T* v, const PagedAttentionParams& params,
+                          int count, int heads, int kv_channels, std::size_t sm_count, T* output) {
     // 无历史时，只有所有请求都达到最长长度，总 token 数才等于 batch_size × length。
     const int length = params.max_kv_len;
     const bool uniform = length % 16 == 0 && length / 16 <= 65535 && params.batch_size <= 65535 &&
@@ -223,29 +265,27 @@ bool LaunchFlashPrefill64(const T* q, const T* k, const T* v, const PagedAttenti
         FlashPrefill64<16, 4, true><<<dim3((count - 1) / 16 + 1, heads), dim3(32, 4)>>>(
             q, k, v, params.position_ids, channels, kv_channels, count, output);
     } else {
-        // 以 16 行 Q 的块数估算并行度。块数充足时，合并相邻 Q 块来复用同一份 K/V。
-        // Q 和 K/V 都按整块读取，块大小必须整除每条请求的长度。
+        // 合并相邻的 16 行 Q 来复用 K/V；整块读取要求长度可整除，合并后仍需每个 SM 有足够的块。
         dim3 grid(heads, params.batch_size, length / 16);
         const auto groups = static_cast<std::size_t>(heads) * params.batch_size;
         const auto blocks = groups * grid.z;
-        if (length >= 128 && length % 64 == 0 && blocks >= 1536) {
+        if (length >= 128 && length % 64 == 0 && blocks / 4 >= 3 * sm_count) {
             grid.z /= 4;
             FlashPrefillWarp64<4><<<grid, dim3(32, 4)>>>(q, k, v, channels, kv_channels, length, output);
-        } else if (length >= 128 && length % 32 == 0 && blocks >= 512) {
+        } else if (length >= 128 && length % 32 == 0 && blocks / 2 >= 2 * sm_count) {
             grid.z /= 2;
             FlashPrefillWarp64<2><<<grid, dim3(32, 2)>>>(q, k, v, channels, kv_channels, length, output);
-        } else if (length >= 256 && length % 64 == 0 && groups <= 16 && blocks <= 512) {
+        } else if (length >= 256 && length % 64 == 0 && groups <= sm_count / 8 && blocks <= 4 * sm_count) {
             FlashPrefill64<64, 4, false><<<grid, dim3(32, 4)>>>(q, k, v, params.position_ids, channels, kv_channels, length, output);
-        } else if (length % 32 == 0 && groups <= 32) {
+        } else if (length % 32 == 0 && groups <= sm_count / 4) {
             FlashPrefill64<32, 4, false><<<grid, dim3(32, 4)>>>(q, k, v, params.position_ids, channels, kv_channels, length, output);
-        } else if (length >= 96 && blocks >= 512) {
+        } else if (length >= 96 && blocks >= 4 * sm_count) {
             FlashPrefill64<16, 2, false><<<grid, dim3(32, 2)>>>(q, k, v, params.position_ids, channels, kv_channels, length, output);
         } else {
             FlashPrefill64<16, 4, false><<<grid, dim3(32, 4)>>>(q, k, v, params.position_ids, channels, kv_channels, length, output);
         }
     }
     CUDA_CHECK(cudaGetLastError());
-    return true;
 }
 
 // 其他头宽的通用路径。
@@ -285,17 +325,18 @@ __global__ void PagedCausalAttentionKernel(const T* q, PagedAttentionParams para
 void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                               const PagedAttentionParams& params, Tensor& output) {
     const auto rows = static_cast<std::size_t>(q.size(0)) * heads;
-    const bool head64 = q.size(1) / heads == 64;
-    const bool decode = q.size(0) == params.batch_size && params.has_history;
-    // 在写入 KV 前申请工作区。试跑使用整批 prefill，按后续长序列 decode 的需求预留。
-    Partial64* partials = nullptr;
-    if (head64 && params.max_kv_len > kBlockKVLimit && (params.profile || (decode && rows <= kMaxPartials / 4))) {
-        partials = SplitWorkspace();
-    }
+    auto* device = q.size(1) / heads == 64 ? &CurrentAttentionDevice() : nullptr;
     if (params.profile) {
+        // 试跑使用整批 prefill，按后续长序列 decode 的需求预留。
+        if (device && params.max_kv_len > kSplitKVThreshold) device->split_workspace();
         CUDA_CHECK(cudaMemsetAsync(output.data_ptr(), 0, output.nbytes(), nullptr));
         return;
     }
+
+    // 只拆分每条请求恰有一个 query 的 decode。在写入 KV 前选定路径并申请工作区。
+    const bool is_decode = q.size(0) == params.batch_size && params.has_history;
+    const auto decode = device && is_decode ? SelectDecode64(rows, params.max_kv_len, device->sm_count) : DecodeConfig{};
+    Partial64* partials = decode.path == DecodePath::kSplitKV ? device->split_workspace() : nullptr;
 
     DispatchAttentionDtypes(q.dtype(), params.kv_cache_dtype, [&](auto input_tag, auto cache_tag) {
         using T = CUDAFloat<typename decltype(input_tag)::type>;
@@ -305,24 +346,23 @@ void PagedCausalAttentionCUDA(DeviceContext&, const Tensor& q, const Tensor& k, 
         const auto* values = static_cast<const T*>(v.data_ptr());
         WriteBlockKV<CacheT><<<Blocks(k.numel()), kThreads>>>(keys, values, params, k.size(1), k.numel());
         CUDA_CHECK(cudaGetLastError());
-        if (head64) {
+        if (device) {
+            const auto sm_count = static_cast<std::size_t>(device->sm_count);
             auto* out = static_cast<T*>(output.data_ptr());
             if constexpr (!std::is_same_v<T, float>) {
-                if (LaunchFlashPrefill64(queries, keys, values, params, q.size(0), heads, k.size(1), out)) return;
+                if (CanFlashPrefill64(queries, keys, values, params, q.size(0), heads)) {
+                    return LaunchFlashPrefill64(queries, keys, values, params, q.size(0), heads, k.size(1), sm_count, out);
+                }
             }
-            // 只拆分每条请求恰有一个 query 的 decode。4090 实测超过 1152 个头时原路径已足够并行。
-            const int length = params.max_kv_len;
-            if (!decode || length < 16 || rows > 1152) {
-                const dim3 block(32, rows < 32 ? 1 : 4);
+            if (decode.path == DecodePath::kWarp) {
+                const dim3 block(32, rows * 4 < sm_count ? 1 : 4);
                 PagedAttentionWarp64<CacheT><<<(rows + block.y - 1) / block.y, block>>>(
                     queries, params, k.size(1), heads, rows, out);
-            } else if (partials) {
-                // 长序列跨 block 分摊。每段至少 8 个 token，并给每个头预留至少 4 段。
-                const int splits = std::min({128, length / 8, static_cast<int>(kMaxPartials / rows)});
-                SplitKV64<CacheT><<<dim3(rows, splits), 32>>>(queries, params, k.size(1), heads, partials);
+            } else if (decode.path == DecodePath::kSplitKV) {
+                SplitKV64<CacheT><<<dim3(rows, decode.splits), 32>>>(queries, params, k.size(1), heads, partials);
                 CUDA_CHECK(cudaGetLastError());
-                MergeSplitKV64<<<rows, dim3(32, kMergeWarps)>>>(partials, splits, out);
-            } else if (rows <= 128) {
+                MergeSplitKV64<<<rows, dim3(32, kMergeWarps)>>>(partials, decode.splits, out);
+            } else if (decode.path == DecodePath::kBlock16) {
                 PagedAttentionBlock64<16, CacheT><<<rows, dim3(32, 16)>>>(queries, params, k.size(1), heads, out);
             } else {
                 PagedAttentionBlock64<4, CacheT><<<rows, dim3(32, 4)>>>(queries, params, k.size(1), heads, out);

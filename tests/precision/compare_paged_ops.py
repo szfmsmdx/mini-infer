@@ -152,6 +152,8 @@ def main():
         cases["split_kv_bf16"] = ("paged_causal_attention", "bfloat16")
         cases["split_kv_native_fp16"] = ("paged_causal_attention", "float16")
         cases["split_kv_native_bf16"] = ("paged_causal_attention", "bfloat16")
+        cases["split_kv_capacity"] = ("paged_causal_attention", "float32")
+        cases["split_kv_over_capacity"] = ("paged_causal_attention", "float32")
     for name, (op, dtype_name) in cases.items():
         case = data[name]
         if case["dtype"] != dtype_name:
