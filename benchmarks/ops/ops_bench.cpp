@@ -42,7 +42,8 @@ struct Options {
     int warmups = 3;
     int rows = 0;
     int cols = 1024;
-    int ggml_threads = GGML_DEFAULT_N_THREADS;
+    int threads = 0;
+    int ggml_threads = 0;
     std::string op = "all";
 };
 
@@ -65,9 +66,18 @@ Options ParseOptions(int argc, char** argv) {
         else if (option == "--warmups") options.warmups = number;
         else if (option == "--rows") options.rows = number;
         else if (option == "--cols") options.cols = number;
+#ifndef OPS_BENCH_CUDA
+        else if (option == "--threads")
+            options.threads = number;
+#endif
         else if (option == "--ggml-threads") options.ggml_threads = number;
         else throw std::invalid_argument("unknown option: " + option);
     }
+    if (options.threads && options.ggml_threads) {
+        throw std::invalid_argument("use --threads or --ggml-threads, not both");
+    }
+    if (!options.ggml_threads) options.ggml_threads = options.threads ? options.threads : GGML_DEFAULT_N_THREADS;
+    if (options.ggml_threads > GGML_MAX_N_THREADS) throw std::invalid_argument("too many ggml threads");
     if (options.op != "all" &&
         std::none_of(std::begin(kOperators), std::end(kOperators),
                      [&](const Operator& op) { return options.op == op.name; })) {
@@ -249,9 +259,11 @@ int main(int argc, char** argv) {
         backend.reset(ggml_backend_cuda_init(0));
         std::cout << "# device=" << gpu.name << " SM" << gpu.major << gpu.minor << '\n';
 #else
+        const int threads = benchmark::ConfigureCpuThreads(options.threads);
         backend.reset(ggml_backend_cpu_init());
         if (backend) ggml_backend_cpu_set_n_threads(backend.get(), options.ggml_threads);
-        std::cout << "# mini_threads=1 ggml_threads=" << options.ggml_threads
+        std::cout << "# mini_threads=" << threads << " ggml_threads=" << options.ggml_threads
+                  << " threads_scope=budget"
                   << " ggml_AVX2=" << ggml_cpu_has_avx2() << " ggml_FMA=" << ggml_cpu_has_fma() << '\n';
 #endif
         if (!backend) throw std::runtime_error("ggml backend initialization failed");
