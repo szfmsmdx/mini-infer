@@ -4,13 +4,11 @@
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
-#if defined(_OPENMP) && __has_include(<omp.h>)
-#include <omp.h>
-#endif
 
 #include "mini_infer/core/tensor/tensor.h"
 #include "backend/common/dtype_dispatch.h"
 #include "backend/cpu/half_math.h"
+#include "backend/cpu/parallel.h"
 
 namespace mtensor {
 namespace {
@@ -142,9 +140,8 @@ void ForwardTyped(const Tensor& x, const Tensor& weight, float eps, Tensor& outp
         }
     };
 #if defined(_OPENMP) && __has_include(<omp.h>)
-    // 小批量直接串行；进入并行域后用固定上限分配整行，避免反复调整线程数。
-    const int threads = static_cast<int>(std::min<std::ptrdiff_t>({rows, 8, omp_get_max_threads()}));
-    if (x.numel() >= 8192 && threads > 1) {
+    const int threads = cpu::ParallelRowThreads(rows, x.numel());
+    if (threads > 1) {
 #pragma omp parallel for schedule(static) num_threads(threads)
         for (std::ptrdiff_t row = 0; row < rows; ++row) forward_row(row);
         return;

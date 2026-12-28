@@ -7,9 +7,6 @@
 #include <cstring>
 #include <stdexcept>
 #include <type_traits>
-#if defined(_OPENMP) && __has_include(<omp.h>)
-#include <omp.h>
-#endif
 
 #include "ops/activation/kernels.h"
 #include "mini_infer/core/tensor/tensor.h"
@@ -17,6 +14,7 @@
 #include "backend/common/silu_cache.h"
 #include "backend/cpu/cpu_iteration.h"
 #include "backend/cpu/half_math.h"
+#include "backend/cpu/parallel.h"
 #include "mini_infer/ops/elementwise.h"
 
 namespace mtensor {
@@ -89,67 +87,84 @@ SiluCache BuildSiluTable() {
     return cache;
 }
 
-const SiluCache* GetSiluCache(const Tensor& x) {
-    // 小张量不触发建表，非连续视图和非默认舍入模式沿用逐元素计算。
-    if (x.numel() < 1024 || !x.is_contiguous() || std::fegetround() != FE_TONEAREST) {
-        return nullptr;
-    }
-    static const SiluCache cache = BuildSiluTable();
-    return &cache;
-}
-
-void SiluBF16CPU(const Tensor& x, Tensor& out) {
-    const auto* cache = GetSiluCache(x);
-    if (!cache) return SiluTypedCPU<BFloat16, BFloat16>(x, out);
-
-    const auto* input = static_cast<const BFloat16*>(x.data_ptr());
-    auto* output = static_cast<BFloat16*>(out.data_ptr());
-    const auto count = static_cast<std::ptrdiff_t>(x.numel());
-#if defined(_OPENMP) && __has_include(<omp.h>)
-    const int threads = std::min(8, omp_get_max_threads());
-#pragma omp parallel for schedule(static) if (count >= 8192 && threads > 1) num_threads(threads)
-#endif
-    for (std::ptrdiff_t i = 0; i < count; ++i) output[i] = cache->lookup(input[i]);
+// 小张量只缓存实际出现的 BF16 值，避免一次性计算 65536 次 SiLU。
+BFloat16 LookupSmallSilu(BFloat16 value) {
+    struct Entry {
+        std::uint16_t input;
+        std::uint16_t output;
+    };
+    // 正负数分开索引，保留尾数和低 3 位指数；命中时核对完整编码。初始项对应 SiLU(+0)。
+    constexpr int slots_per_sign = 1 << 10;
+    static thread_local Entry cache[2][slots_per_sign]{};
+    auto& entry = cache[value.bits >> 15][value.bits & (slots_per_sign - 1)];
+    if (entry.input != value.bits) entry = {value.bits, SiluValue<BFloat16>(value).bits};
+    return BFloat16::from_bits(entry.output);
 }
 
 #ifdef MINI_INFER_X86_AVX2
-// 查表结果已按 BF16 舍入。与独立 Mul 一样，转成 FP32 相乘后再舍入一次。
 #ifdef _MSC_VER
 __declspec(noinline)
 #else
 __attribute__((target("avx2")))
 #endif
-void
-SwiGLUBF16x8(const SiluCache& cache, const BFloat16* gate, const BFloat16* up, BFloat16* out) {
-    std::uint16_t activated[8];
-    for (int i = 0; i < 8; ++i) activated[i] = cache.lookup(gate[i]).bits;
-    const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(activated));
-    const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(up));
-    const auto product = _mm256_mul_ps(cpu::WidenBF16x8(a), cpu::WidenBF16x8(b));
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), cpu::NarrowBF16x8(product));
+std::ptrdiff_t
+MultiplyUpAVX2(BFloat16* activated, const BFloat16* up, std::ptrdiff_t count) {
+    std::ptrdiff_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(activated + i));
+        const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(up + i));
+        const auto product = _mm256_mul_ps(cpu::WidenBF16x8(a), cpu::WidenBF16x8(b));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(activated + i), cpu::NarrowBF16x8(product));
+    }
+    return i;
 }
 #endif
 
-void SwiGLUFromTable(const SiluCache& cache, const BFloat16* gate, const BFloat16* up,
-                     BFloat16* out, std::ptrdiff_t count) {
+// SwiGLU 在输出中保留 SiLU 的 BF16 舍入，再原地乘 up；输出可以与 gate 重合。
+void MultiplyUp(BFloat16* activated, const BFloat16* up, std::ptrdiff_t count) {
+    std::ptrdiff_t i = 0;
 #ifdef MINI_INFER_X86_AVX2
-    const bool vectorize = cpu::HasAVX2();
+    if (cpu::HasAVX2()) i = MultiplyUpAVX2(activated, up, count);
 #endif
-#if defined(_OPENMP) && __has_include(<omp.h>)
-    const int threads = std::min(8, omp_get_max_threads());
-#pragma omp parallel for schedule(static) if (count >= 8192 && threads > 1) num_threads(threads)
-#endif
-    for (std::ptrdiff_t i = 0; i < count; i += 8) {
-#ifdef MINI_INFER_X86_AVX2
-        if (vectorize && i + 8 <= count) {
-            SwiGLUBF16x8(cache, gate + i, up + i, out + i);
-            continue;
-        }
-#endif
-        for (auto j = i; j < std::min(i + 8, count); ++j) {
-            out[j] = cpu::Store<BFloat16>(cpu::Load(cache.lookup(gate[j])) * cpu::Load(up[j]));
-        }
+    for (; i < count; ++i)
+        activated[i] = cpu::Store<BFloat16>(cpu::Load(activated[i]) * cpu::Load(up[i]));
+}
+
+void ApplySiluBlock(const SiluCache& cache, const BFloat16* input, BFloat16* output,
+                    const BFloat16* up, std::ptrdiff_t count) {
+    std::ptrdiff_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        for (int j = 0; j < 8; ++j) output[i + j] = cache.lookup(input[i + j]);
     }
+    for (; i < count; ++i) output[i] = cache.lookup(input[i]);
+    if (up) MultiplyUp(output, up, count);
+}
+
+// 连续 BF16 输入使用默认舍入时，SiLU 和 SwiGLU 共用查表路径。
+void ApplySiluBF16(const BFloat16* input, BFloat16* output, std::ptrdiff_t count, const BFloat16* up = nullptr) {
+    constexpr std::ptrdiff_t min_table_elements = 1024;
+    if (count < min_table_elements) {
+        for (std::ptrdiff_t i = 0; i < count; ++i) output[i] = LookupSmallSilu(input[i]);
+        if (up) MultiplyUp(output, up, count);
+        return;
+    }
+    static const SiluCache cache = BuildSiluTable();
+#if defined(_OPENMP) && __has_include(<omp.h>)
+    // 并行按总工作量决定，分段只需对齐向量宽度，最后一段处理尾部。
+    const int threads = cpu::ParallelThreads(count, cpu::kMinParallelElements);
+    constexpr std::ptrdiff_t vector_width = 8;
+    const auto chunk = count / threads / vector_width * vector_width;
+    if (threads > 1 && chunk > 0) {
+#pragma omp parallel for schedule(static) num_threads(threads)
+        for (int part = 0; part < threads; ++part) {
+            const auto start = part * chunk;
+            const auto end = part + 1 == threads ? count : start + chunk;
+            ApplySiluBlock(cache, input + start, output + start, up ? up + start : nullptr, end - start);
+        }
+        return;
+    }
+#endif
+    ApplySiluBlock(cache, input, output, up, count);
 }
 
 template <typename T>
@@ -230,7 +245,12 @@ void SiluCPU(const Tensor& x, Tensor& out) {
         case Dtype::kFloat32: SiluTypedCPU<float, float>(x, out); break;
         case Dtype::kFloat16: SiluTypedCPU<Float16, Float16>(x, out); break;
         case Dtype::kBFloat16:
-            SiluBF16CPU(x, out);
+            if (x.is_contiguous() && std::fegetround() == FE_TONEAREST) {
+                ApplySiluBF16(static_cast<const BFloat16*>(x.data_ptr()),
+                              static_cast<BFloat16*>(out.data_ptr()), x.numel());
+            } else {
+                SiluTypedCPU<BFloat16, BFloat16>(x, out);
+            }
             break;
         case Dtype::kInt8: SiluTypedCPU<std::int8_t, float>(x, out); break;
         case Dtype::kUInt8: SiluTypedCPU<std::uint8_t, float>(x, out); break;
@@ -249,7 +269,7 @@ void SwiGLUCPU(const Tensor& gate, const Tensor& up, Tensor& out) {
         auto* y = static_cast<T*>(out.data_ptr());
         const auto count = static_cast<std::ptrdiff_t>(gate.numel());
         if constexpr (std::is_same_v<T, BFloat16>) {
-            if (const auto* cache = GetSiluCache(gate)) return SwiGLUFromTable(*cache, g, u, y, count);
+            if (std::fegetround() == FE_TONEAREST) return ApplySiluBF16(g, y, count, u);
         }
         for (std::ptrdiff_t i = 0; i < count; ++i) {
             const T activated = SiluValue<T>(g[i]);

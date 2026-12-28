@@ -124,6 +124,45 @@ json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dty
     };
 }
 
+void CheckUniformPrefill64(Device device, int batch_size) {
+    NogradNode no_grad;
+    constexpr int length = 128, heads = 8, kv_heads = 2, head_dim = 64;
+    constexpr int kv_dim = kv_heads * head_dim;
+    constexpr auto dtype = Dtype::kBFloat16;
+    BlockManagerConfig config;
+    config.device = device;
+    config.block_size = kBlockSize;
+    config.kv_cache_dtype = dtype;
+    config.num_layers = 1;
+    config.kv_width = kv_dim;
+    const auto pages = length / config.block_size;
+    config.budget_bytes = batch_size * pages * config.block_stride_bytes();
+    BlockManager blocks(config);
+    std::vector<ModelInputItem> batch;
+    for (int i = 0; i < batch_size; ++i) {
+        batch.emplace_back(length, 0, blocks.block_table(blocks.allocate_block(pages).value(), 0), false);
+    }
+
+    // QK 全为零，因果注意力就是当前请求和 KV 头的前缀均值；各位置的期望值均可用 BF16 精确表示。
+    const int rows = batch_size * length;
+    const ModelInput input(std::move(batch), Tensor({rows}, Dtype::kInt32, device));
+    const auto q = full({rows, heads * head_dim}, 0.0f, dtype, device);
+    const auto k = full({rows, kv_dim}, 0.0f, dtype, device);
+    std::vector<float> values(rows * kv_dim);
+    for (int i = 0; i < rows; ++i) {
+        for (int j = 0; j < kv_dim; ++j) values[i * kv_dim + j] = i / length + i % length + j / head_dim;
+    }
+    const auto v = Tensor(values.data(), {rows, kv_dim}, Dtype::kFloat32, device).to(dtype);
+    const auto output = Values(paged_causal_attention(q, k, v, heads, input, 0));
+    for (int i = 0; i < rows; ++i) {
+        for (int j = 0; j < heads * head_dim; ++j) {
+            const int kv_head = j / head_dim / (heads / kv_heads);
+            const float expected = i / length + kv_head + 0.5f * (i % length);
+            if (output[i * heads * head_dim + j] != expected) throw std::runtime_error("D64 prefill prefix mean mismatch");
+        }
+    }
+}
+
 json SplitKVDecode(Device device, Dtype dtype, int rows, std::size_t history, Dtype cache_dtype = Dtype::kFloat32) {
     NogradNode no_grad;
     constexpr int heads = 9, kv_heads = 3, head_dim = 64;
@@ -267,12 +306,15 @@ int main(int argc, char* argv[]) {
         result["paged_gqa_native_fp16"] = PagedAttention(device, 9, 3, 2, Dtype::kFloat16, Dtype::kFloat16);
         result["paged_gqa_native_bf16"] = PagedAttention(device, 9, 3, 2, Dtype::kBFloat16, Dtype::kBFloat16);
         if (device == Device::kCUDA) {
+            for (int batch_size : {1, 8, 24}) CheckUniformPrefill64(device, batch_size);
             result["split_kv"] = SplitKVDecode(device, Dtype::kFloat32, 1, 2048);
             result["split_kv_fp16"] = SplitKVDecode(device, Dtype::kFloat16, 2, 128);
             result["split_kv_bf16"] = SplitKVDecode(device, Dtype::kBFloat16, 2, 2048);
-            // 15 × 9 个查询头超过 128，短历史改用 4 个 warp 在块内合并。
             result["split_kv_native_fp16"] = SplitKVDecode(device, Dtype::kFloat16, 15, 16, Dtype::kFloat16);
             result["split_kv_native_bf16"] = SplitKVDecode(device, Dtype::kBFloat16, 2, 2048, Dtype::kBFloat16);
+            // 至少 64 个 SM 时，64 × 9 个头各分 4 段刚好用满工作区；SM 更少时优先走单 warp。
+            result["split_kv_capacity"] = SplitKVDecode(device, Dtype::kFloat32, 64, 256);
+            result["split_kv_over_capacity"] = SplitKVDecode(device, Dtype::kFloat32, 65, 256);
         }
         result["paged_gpt"] = PagedGPT(device);
         output << result << '\n';

@@ -6,11 +6,35 @@
 #include <iomanip>
 #include <numeric>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#if defined(_OPENMP) && __has_include(<omp.h>)
+#include <omp.h>
+#endif
 
 #include "workload.h"
 
 namespace benchmark {
+
+// 记录调用线程可用的并行预算，不等同于每个 kernel 的实际并发度。
+// 未传 --threads 时保留调用方的 OpenMP 设置。
+inline int ConfigureCpuThreads(int requested) {
+#if defined(_OPENMP) && __has_include(<omp.h>)
+    if (requested) {
+        omp_set_dynamic(0);
+        omp_set_num_threads(requested);
+    }
+    int threads = omp_get_max_threads();
+#if _OPENMP >= 200805
+    threads = std::min(threads, omp_get_thread_limit());
+#endif
+    if (requested && threads != requested) throw std::runtime_error("--threads exceeds the OpenMP thread limit");
+    return threads;
+#else
+    if (requested > 1) throw std::runtime_error("--threads > 1 requires an OpenMP build");
+    return 1;
+#endif
+}
 
 template <typename Run>
 double TimeMs(Run run) {

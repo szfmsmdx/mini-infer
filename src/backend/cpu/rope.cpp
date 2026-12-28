@@ -3,13 +3,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
-#if defined(_OPENMP) && __has_include(<omp.h>)
-#include <omp.h>
-#endif
 
 #include "mini_infer/ops/position_embedding.h"
 #include "backend/common/dtype_dispatch.h"
 #include "backend/common/rope_cache.h"
+#include "backend/cpu/parallel.h"
 #include "backend/dispatch.h"
 
 namespace mtensor {
@@ -27,8 +25,8 @@ Tensor BuildRoPETable(int head_width, float base) {
         frequencies[pair] = std::pow(base, -static_cast<float>(2 * pair) / head_width);
     }
 #if defined(_OPENMP) && __has_include(<omp.h>)
-    const int threads = std::min(8, omp_get_max_threads());
-#pragma omp parallel for schedule(static) num_threads(threads)
+    const int threads = cpu::ParallelRowThreads(rows, table.numel());
+#pragma omp parallel for schedule(static) if (threads > 1) num_threads(threads)
 #endif
     for (int pos = 0; pos < rows; ++pos) {
         for (int pair = 0; pair < pairs_per_head; ++pair) {
@@ -106,9 +104,9 @@ void RoPECPU(DeviceContext&, const Tensor& q, const Tensor* k, const Tensor& pos
 
         std::vector<float> scratch;
 #if defined(_OPENMP) && __has_include(<omp.h>)
-        const int threads = std::min({rows, 8, omp_get_max_threads()});
         const auto elements = q.numel() + (k ? k->numel() : 0);
-        if (elements >= 8192 && threads > 1) {
+        const int threads = cpu::ParallelRowThreads(rows, elements);
+        if (threads > 1) {
 #pragma omp parallel for schedule(static) num_threads(threads) private(scratch)
             for (int row = 0; row < rows; ++row) rotate_row(row, scratch);
             return;

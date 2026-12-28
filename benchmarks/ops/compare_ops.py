@@ -1,4 +1,4 @@
-"""Compare two ops_cpu_bench or ops_cuda_bench CSVs: old / new mini-infer median.
+"""Compare two operator benchmark CSVs: old / new mini-infer median.
 
     python benchmarks/ops/compare_ops.py old.csv new.csv > speedup.csv
 
@@ -13,11 +13,15 @@ import re
 import sys
 
 
-COLUMNS = {"op", "rows", "cols", "dtype", "mini_median_ms", "status"}
+OP_KEY = ("op", "rows", "cols", "dtype")
+MATMUL_KEY = ("m", "k", "n", "layout", "dtype", "output_dtype")
 COMMON = {"backend", "scope", "includes", "dtype"}
 THREADS = {"mini_threads", "ggml_threads"}
-SETTINGS = COMMON | THREADS | {"device", "ggml_AVX2", "ggml_FMA", "compiler", "config",
-                               "ggml_revision", "warmups", "samples", "alternating_order", "seed"}
+ACTIVATION = {"mini_threads", "gate_inputs", "calls_per_sample"}
+SETTINGS = COMMON | THREADS | ACTIVATION | {
+    "device", "ggml_AVX2", "ggml_FMA", "compiler", "config", "threads_scope", "output_dtype",
+    "ggml_revision", "warmups", "samples", "alternating_order", "seed",
+}
 
 
 def read_run(path):
@@ -34,22 +38,35 @@ def read_run(path):
                 if name in settings:
                     raise ValueError(f"{path}: duplicate setting {name}")
                 settings[name] = value
-    required = COMMON | ({"device"} if "device" in settings else THREADS)
+    if settings.get("scope") == "cpu_activation":
+        required = COMMON | ACTIVATION
+    else:
+        required = COMMON | ({"device"} if "device" in settings else THREADS)
+    if settings.get("scope") == "cpu_matmul":
+        required.add("output_dtype")
     missing = [key for key in sorted(required) if not settings.get(key)]
     if missing:
         raise ValueError(f"{path}: missing metadata: {', '.join(missing)}")
 
     reader = csv.DictReader(lines)
     fields = reader.fieldnames or []
-    if not COLUMNS.issubset(fields) or len(set(fields)) != len(fields):
+    matmul = settings["scope"] == "cpu_matmul"
+    columns = set(MATMUL_KEY if matmul else OP_KEY) | {"mini_median_ms", "status"}
+    if not columns.issubset(fields) or len(set(fields)) != len(fields):
         raise ValueError(f"{path}: missing or duplicate CSV columns")
     cases = {}
     for row in reader:
-        if None in row or not all(row[key] for key in COLUMNS - {"mini_median_ms"}):
+        if None in row or not all(row[key] for key in columns - {"mini_median_ms"}):
             raise ValueError(f"{path}: incomplete or malformed row {reader.line_num}")
-        rows, cols = int(row["rows"]), int(row["cols"])
-        key = row["op"], rows, cols, row["dtype"]
-        if rows <= 0 or cols <= 0 or row["dtype"] != settings["dtype"]:
+        if matmul:
+            shape = int(row["m"]), int(row["k"]), int(row["n"])
+            key = (*shape, row["layout"], row["dtype"], row["output_dtype"])
+            if row["output_dtype"] != settings["output_dtype"] or row["layout"] not in {"weight.T", "row-major"}:
+                raise ValueError(f"{path}: invalid layout or inconsistent output dtype for {key}")
+        else:
+            shape = int(row["rows"]), int(row["cols"])
+            key = (row["op"], *shape, row["dtype"])
+        if min(shape) <= 0 or row["dtype"] != settings["dtype"]:
             raise ValueError(f"{path}: invalid shape or inconsistent dtype for {key}")
         if key in cases:
             raise ValueError(f"{path}: duplicate case {key}")
@@ -80,7 +97,8 @@ def compare(old_path, new_path):
         raise ValueError("no comparable cases: all unsupported by ggml in at least one run")
 
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(["op", "rows", "cols", "dtype", "old_median_ms", "new_median_ms", "speedup", "status"])
+    fields = MATMUL_KEY if old_settings["scope"] == "cpu_matmul" else OP_KEY
+    writer.writerow([*fields, "old_median_ms", "new_median_ms", "speedup", "status"])
     for key, before in old.items():
         after = new[key]
         if before is None or after is None:
