@@ -22,6 +22,8 @@ struct InferenceConfig {
     CacheConfig cache_config;
 
     void validate() const;
+    // 单轮前向最多处理的输入 token 数，不含已缓存的历史 token。
+    int resolve_max_input_tokens(int context_length) const;
 };
 
 InferenceConfig LoadInferenceConfig(const YAML::Node& setting);

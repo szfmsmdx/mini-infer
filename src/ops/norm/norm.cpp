@@ -8,6 +8,7 @@
 #include "backend/dispatch.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "core/tensor/check.h"
+#include "ops/common/input_checks.h"
 
 namespace mtensor {
 namespace {
@@ -28,10 +29,7 @@ public:
     }
 };
 
-}  // namespace
-
-Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps) {
-    profile::Scope trace(profile::Tag::RmsNormOp);
+void CheckRMSNormInputs(const Tensor& x, const Tensor& weight) {
     CheckNotEmpty(x, "rms_norm: x must not be empty");
     CheckNotEmpty(weight, "rms_norm: weight must not be empty");
     CheckFloatingDtype(x.dtype(), "rms_norm: input must have floating dtype");
@@ -44,6 +42,13 @@ Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps) {
     }
     CheckSameDtype(x, weight, "rms_norm: x and weight must have the same dtype");
     CheckSameDevice(x, weight, "rms_norm: x and weight must have the same device");
+}
+
+} // namespace
+
+Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps) {
+    profile::Scope trace(profile::Tag::RmsNormOp);
+    CheckRMSNormInputs(x, weight);
     Tensor output(x.shape(), x.dtype(), x.device());
     GetKernelTable().rms_norm.call(x.device(), "rms_norm", x, weight, eps, output);
     if (ShouldRecordGrad({&x, &weight}, output.dtype())) {
@@ -55,6 +60,16 @@ Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps) {
         output.set_grad_node(std::move(node));
     }
     return output;
+}
+
+Tensor& rms_norm_out(const Tensor& x, const Tensor& weight, float eps, Tensor& out) {
+    profile::Scope trace(profile::Tag::RmsNormOp);
+    CheckRMSNormInputs(x, weight);
+    CheckInferenceOutput(out, x.shape(), x.dtype(), x.device(), {&x, &weight},
+                         "rms_norm_out: expected NoGradGuard and an independent contiguous output matching x");
+    out.update_version();
+    GetKernelTable().rms_norm.call(x.device(), "rms_norm", x, weight, eps, out);
+    return out;
 }
 
 }  // namespace mtensor

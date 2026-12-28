@@ -102,8 +102,11 @@ std::vector<ModelResult> RunModelBench(const Config& config, const std::vector<M
     if (cases.empty()) return {};
     const auto& model_config = *config.model_config;
     const auto context = std::min<std::size_t>(config.inference_config.max_seq_len, model_config.context_length);
-    Worker worker(config.inference_config, model_config);
-    BlockManager blocks({config.inference_config, model_config, worker.compute_kv_cache_budget()});
+    // latency 和 fixed 绕过 Scheduler，depth 和 prefill 都按整段提交给 Worker。
+    auto inference = config.inference_config;
+    inference.scheduler_config.chunk_size = 0;
+    Worker worker(inference, model_config);
+    BlockManager blocks({inference, model_config, worker.compute_kv_cache_budget()});
     std::vector<ModelResult> results;
     for (const auto& test : cases) {
         const auto skip = [&](const char* reason) {

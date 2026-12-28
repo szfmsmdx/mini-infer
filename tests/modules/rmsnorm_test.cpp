@@ -81,6 +81,15 @@ void CheckStructure(Dtype dtype) {
         NogradNode guard;
         Require(!module(x).grad_node() && !rms_norm(x, w, 3).grad_node(),
                 "RMSNorm built a graph under no-grad");
+        Tensor storage({3, 2}, dtype, kDevice);
+        auto out = storage.narrow(0, 1, 2);
+        const auto version = storage.version();
+        Require(&layer.forward_out(x, out) == &out && storage.version() == version + 1 && !out.grad_node(),
+                "RMSNorm must write to the supplied view and update its version once");
+        const auto buffered = out.to(Device::kCPU);
+        const auto reference = y.to(Device::kCPU);
+        Require(std::memcmp(buffered.data_ptr(), reference.data_ptr(), reference.nbytes()) == 0,
+                "RMSNorm buffered output differs from forward");
     }
     {
         // 行数和特征数均跨过 CUDA 的 256 线程边界。
@@ -163,7 +172,7 @@ void CheckStructure(Dtype dtype) {
     }
     auto rejects = [](auto action) {
         try { action(); } catch (const std::invalid_argument&) { return; }
-        throw std::runtime_error("RMSNorm accepted invalid shape");
+        throw std::runtime_error("RMSNorm accepted invalid arguments");
     };
     Tensor matrix_weight({1, 2}, dtype, kDevice);
     rejects([&] { RMSNorm invalid(matrix_weight, 1e-5f); });
@@ -172,6 +181,15 @@ void CheckStructure(Dtype dtype) {
     rejects([&] { RMSNorm invalid(wrong_length, 1e-5f); invalid(x); });
     Tensor scalar(xv, {}, dtype, kDevice);
     rejects([&] { module(scalar); });
+
+    Tensor out(x.shape(), dtype, kDevice);
+    rejects([&] { layer.forward_out(x, out); });
+    NoGradGuard guard;
+    auto alias = x.detach();
+    auto strided = out.transpose(0, 1);
+    rejects([&] { layer.forward_out(x, alias); });
+    rejects([&] { layer.forward_out(x, strided); });
+    Require(out.version() == 0, "RMSNorm must not write to an invalid output");
 }
 
 void CheckBFloat16Rounding() {

@@ -26,4 +26,12 @@ Tensor causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int h
 Tensor paged_causal_attention(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
                               const ModelInput& input, int layer);
 
+// 按 Q 的头宽和精度查询推理时是否需要独立的 FP32 暂存区。
+bool paged_causal_attention_needs_fp32_buffer(int head_dim, Dtype dtype);
+
+// 仅用于 NoGradGuard 下的推理。out 与 Q 同形同类型，需要 FP32 暂存区时其形状也与 Q 一致。
+// 两个缓冲区须连续、位于输入设备且与输入、KV 块及彼此独立。
+Tensor& paged_causal_attention_out(const Tensor& q, const Tensor& k, const Tensor& v, int heads,
+                                   const ModelInput& input, int layer, Tensor& out, Tensor* fp32_buffer = nullptr);
+
 }  // namespace mtensor

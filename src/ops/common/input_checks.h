@@ -11,6 +11,24 @@
 
 namespace mtensor {
 
+// 推理复用的输出不能参与建图或覆盖仍在读取的输入。调用方完成全部校验后再递增版本。
+inline void CheckInferenceStorage(const Tensor& out, std::initializer_list<const Tensor*> inputs, const char* message) {
+    if (EnableGrad() || out.requires_grad() || out.grad_node() || out.empty() || !out.is_contiguous()) {
+        throw std::invalid_argument(message);
+    }
+    for (const auto* input : inputs) {
+        if (out.shares_storage(*input)) throw std::invalid_argument(message);
+    }
+}
+
+inline void CheckInferenceOutput(const Tensor& out, ShapeView shape, Dtype dtype, Device device,
+                                 std::initializer_list<const Tensor*> inputs, const char* message) {
+    CheckInferenceStorage(out, inputs, message);
+    if (out.shape() != shape || out.dtype() != dtype || out.device() != device) {
+        throw std::invalid_argument(message);
+    }
+}
+
 inline void CheckFloatMatrix(const Tensor& x, const char* message,
                              std::initializer_list<Dtype> dtypes = {Dtype::kFloat32}) {
     if (x.empty() || x.dim() != 2 || std::find(dtypes.begin(), dtypes.end(), x.dtype()) == dtypes.end()) {

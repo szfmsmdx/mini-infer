@@ -8,6 +8,7 @@
 #endif
 
 #include "mini_infer/nn/modules/linear.h"
+#include "mini_infer/core/autograd/autograd.h"
 
 namespace {
 using namespace mtensor;
@@ -59,6 +60,30 @@ void CheckLinear(bool with_bias) {
     Check(x.grad(), {2, 3}, {8, 3, 1, 19, 7, 3}, "linear input gradient");
     Check(w.grad(), {2, 3}, {22, 29, 36, 31, 41, 51}, "linear weight gradient");
     if (with_bias) Check(b.grad(), {2}, {7, 10}, "linear bias gradient");
+}
+
+void CheckLinearOut() {
+    Linear projection(full({2, 3}, 1.0f, Dtype::kFloat32, kDevice));
+    const auto x = full({2, 3}, 2.0f, Dtype::kFloat32, kDevice);
+    auto storage = full({3, 2}, -1.0f, Dtype::kFloat32, kDevice);
+    auto out = storage.narrow(0, 0, 2);
+    const auto version = storage.version();
+    const auto expect_rejection = [&](Linear& layer) {
+        try {
+            layer.forward_out(x, out);
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        throw std::runtime_error("Linear::forward_out accepted gradients or bias");
+    };
+    expect_rejection(projection);
+    NoGradGuard no_grad;
+    Linear biased(projection.weight(), full({2}, 1.0f, Dtype::kFloat32, kDevice));
+    expect_rejection(biased);
+    if (&projection.forward_out(x, out) != &out || storage.version() != version + 1) {
+        throw std::runtime_error("Linear::forward_out must write the supplied view exactly once");
+    }
+    Check(storage, {3, 2}, {6, 6, 6, 6, -1, -1}, "Linear::forward_out active rows");
 }
 
 void CheckSizedLinear(bool with_bias, int in_features, int out_features, Dtype dtype) {
@@ -125,6 +150,7 @@ int main() {
 #endif
         CheckLinear(false);
         CheckLinear(true);
+        CheckLinearOut();
         for (bool with_bias : {false, true}) {
             CheckSizedLinear(with_bias, 128, 256, Dtype::kFloat32);
             CheckSizedLinear(with_bias, 33, 17, Dtype::kFloat16);

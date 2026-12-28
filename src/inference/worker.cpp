@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -18,31 +17,24 @@
 namespace mtensor {
 
 Worker::Worker(const InferenceConfig& inference_config, const ModelConfig& model_config)
-    : inference_config_(inference_config) {
+    : inference_config_(inference_config), buffer_manager_(inference_config.device) {
     sampling_config_ = SamplingConfig::load_from_model(model_config);
     model_ = LoadCausalLM(model_config, inference_config.device);
-    logits_buffer_ = Tensor({static_cast<int>(inference_config.scheduler_config.max_batch_size), model_config.vocab_size},
-                            Dtype::kFloat32, inference_config.device);
+    max_input_tokens_ = inference_config.resolve_max_input_tokens(model_config.context_length);
+    model_->prepare_buffers(buffer_manager_, max_input_tokens_);
+    const int max_batch_size = static_cast<int>(inference_config.scheduler_config.max_batch_size);
+    logits_buffer_ = buffer_manager_.create_buffer("logits", {max_batch_size, model_config.vocab_size}, Dtype::kFloat32);
     profile::RegisterLayers(model_config.layers);
 }
 
 std::size_t Worker::profile_run() {
     profile::Scope probe(profile::Tag::KVProbe);
-    // 先按满批估算：每条序列取有效上下文长度，试跑的总 token 数不能超过 ModelInput 的 int 范围。
+    // 试跑与常驻激活使用同一份单轮预算，每条序列的历史补到有效上下文长度。
     const auto context_length = model_->config().context_length;
     const auto kv_dtype = inference_config_.cache_config.resolve_kv_cache_dtype(model_->config().dtype);
     const auto prefill_len = std::min<std::size_t>(inference_config_.max_seq_len, context_length);
-    const auto max_batch_size = logits_buffer_.size(0);
-    const auto max_batched_tokens = inference_config_.scheduler_config.max_batched_tokens;
-    const auto full_batch_tokens = static_cast<std::uint64_t>(prefill_len) * max_batch_size;
-    const auto profile_tokens = std::min<std::uint64_t>(full_batch_tokens, max_batched_tokens);
-    if (profile_tokens == 0 || profile_tokens > std::numeric_limits<int>::max()) {
-        throw std::length_error("Profile prefill exceeds the ModelInput token range");
-    }
-
-    // 中间激活按 token 数分配，末行投影复用已有缓冲区。把预算分给尽可能多的非空请求。
-    const int tokens = static_cast<int>(profile_tokens);
-    const int batch_size = std::min(max_batch_size, tokens);
+    const int tokens = max_input_tokens_;
+    const int batch_size = std::min(logits_buffer_.size(0), tokens);
 
     // 在峰值统计范围内构造输入并跑一次前向，把输入张量的分配也计入设备内存峰值。
     NoGradGuard no_grad;
@@ -78,7 +70,8 @@ std::size_t Worker::compute_kv_cache_budget() {
     if (logger.has_server_output()) {
         constexpr double mib = 1024.0 * 1024.0;
         std::ostringstream message;
-        message << "Memory | available=" << available / mib << " MiB  prefill_peak=" << peak / mib
+        message << "Memory | available=" << available / mib << " MiB  buffers="
+                << buffer_manager_.get_buffer_memory_used() / mib << " MiB  prefill_peak=" << peak / mib
                 << " MiB  kv_cache_ratio=" << ratio << "  kv_budget=" << budget / mib << " MiB";
         logger.progress(message.str());
     }

@@ -28,6 +28,8 @@ public:
 
     // x: [batch, in_features] -> [batch, out_features]
     Tensor forward(const Tensor& x) override;
+    // 无偏置投影的推理入口。NoGradGuard 下直接写入调用方提供的连续输出。
+    Tensor& forward_out(const Tensor& x, Tensor& out);
     const Tensor& weight() const { return weight_; }
 
 private:
