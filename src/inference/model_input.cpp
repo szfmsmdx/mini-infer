@@ -16,7 +16,36 @@
 
 namespace mtensor {
 
-struct ModelInput::BlockCache {
+namespace {
+
+void CheckTokenIds(const Tensor& ids) {
+    if (ids.empty() || ids.dim() != 1 || ids.dtype() != Dtype::kInt32) {
+        throw std::invalid_argument("Model input requires a nonempty Int32 token vector");
+    }
+}
+
+} // namespace
+
+ModelInputItem::ModelInputItem(std::size_t num_input_tokens, std::size_t kv_len, KVBlockTable blocks,
+                               bool is_decode, std::optional<std::size_t> req_id, bool need_sample)
+    : num_input_tokens_(num_input_tokens), kv_len_(kv_len), is_decode_(is_decode),
+      blocks_(std::move(blocks)), req_id_(req_id), need_sample_(need_sample) {
+    if (!num_input_tokens_) throw std::invalid_argument("Each sequence requires at least one token");
+    if (num_input_tokens_ > std::numeric_limits<int>::max()) {
+        throw std::out_of_range("Model input exceeds the supported token range");
+    }
+}
+
+struct ModelInput::Batch {
+    Batch(std::vector<ModelInputItem> batches, std::size_t packed_length);
+
+    std::vector<ModelInputItem> batches_;
+    std::vector<int> cu_seqlens_q_{0};
+    int max_kv_len_ = 0;
+    bool has_history_ = false;
+    Tensor position_ids_;
+    KVBlockTable blocks_;
+    std::vector<std::size_t> block_starts_;
     std::once_flag validated[2]; // 反向不能复用推理时较宽松的共享页校验。
     std::once_flag positions_uploaded;
     std::optional<Tensor> cuda_positions;
@@ -24,24 +53,23 @@ struct ModelInput::BlockCache {
     std::optional<DataPtr> tables;
 };
 
-ModelInputItem::ModelInputItem(Tensor input_ids, std::size_t kv_len, KVBlockTable blocks,
-                               bool is_decode, std::optional<std::size_t> req_id, bool need_sample)
-    : input_ids_(std::move(input_ids)), kv_len_(kv_len), is_decode_(is_decode),
-      blocks_(std::move(blocks)), req_id_(req_id), need_sample_(need_sample) {
-    if (input_ids_.empty() || input_ids_.dim() != 1 || input_ids_.dtype() != Dtype::kInt32) {
-        throw std::invalid_argument("ModelInputItem requires a nonempty Int32 token vector");
+ModelInput::Batch::Batch(std::vector<ModelInputItem> batches, std::size_t packed_length)
+    : batches_(std::move(batches)) {
+    if (batches_.empty()) {
+        if (packed_length != 0) throw std::invalid_argument("Empty batches cannot contain token IDs");
+        return;
     }
-}
-
-ModelInput::ModelInput(std::vector<ModelInputItem> batches)
-    : block_cache_(std::make_shared<BlockCache>()), batches_(std::move(batches)), cu_seqlens_q_{0} {
-    if (batches_.empty()) return;
+    cu_seqlens_q_.reserve(batches_.size() + 1);
     blocks_.dtype = batches_.front().block_table().dtype;
+    blocks_.device = batches_.front().block_table().device;
     for (const auto& item : batches_) {
         if (item.block_table().dtype != blocks_.dtype) {
             throw std::invalid_argument("All requests in a batch must use the same KV cache dtype");
         }
-        const int tokens = item.input_ids().size(0);
+        if (item.block_table().device != blocks_.device) {
+            throw std::invalid_argument("All requests in a batch must use the same KV cache device");
+        }
+        const int tokens = static_cast<int>(item.num_input_tokens());
         const auto start = cu_seqlens_q_.back();
         if (tokens > std::numeric_limits<int>::max() - start ||
             item.kv_len() > static_cast<std::size_t>(std::numeric_limits<int>::max() - tokens)) {
@@ -50,37 +78,100 @@ ModelInput::ModelInput(std::vector<ModelInputItem> batches)
         cu_seqlens_q_.push_back(start + tokens);
         max_kv_len_ = std::max(max_kv_len_, static_cast<int>(item.kv_len()) + tokens);
         has_history_ = has_history_ || item.kv_len() != 0;
+    }
 
-        block_starts_.insert(block_starts_.end(), tokens, blocks_.addresses.size());
+    // 先核对总长度，避免错误的请求长度导致按 token 分配过大的位置和页表。
+    const int total = cu_seqlens_q_.back();
+    if (packed_length != static_cast<std::size_t>(total)) {
+        throw std::invalid_argument("Packed token IDs must match the batch length");
+    }
+    position_ids_ = Tensor({total}, Dtype::kInt32);
+    auto* positions = static_cast<std::int32_t*>(position_ids_.data_ptr());
+    block_starts_.reserve(total);
+    for (std::size_t i = 0; i < batches_.size(); ++i) {
+        const auto& item = batches_[i];
+        std::iota(positions + cu_seqlens_q_[i], positions + cu_seqlens_q_[i + 1], item.kv_len());
+        block_starts_.insert(block_starts_.end(), item.num_input_tokens(), blocks_.addresses.size());
         const auto& addresses = item.block_addresses();
         blocks_.addresses.insert(blocks_.addresses.end(), addresses.begin(), addresses.end());
     }
-    position_ids_ = Tensor({cu_seqlens_q_.back()}, Dtype::kInt32);
-    auto* positions = static_cast<std::int32_t*>(position_ids_.data_ptr());
-    for (std::size_t i = 0; i < batches_.size(); ++i) {
-        std::iota(positions + cu_seqlens_q_[i], positions + cu_seqlens_q_[i + 1], batches_[i].kv_len());
+}
+
+ModelInput::ModelInput(std::vector<ModelInputItem> batches, Tensor input_ids)
+    : input_ids_(std::move(input_ids)) {
+    if (!input_ids_.empty()) {
+        CheckTokenIds(input_ids_);
+        if (!input_ids_.is_contiguous()) throw std::invalid_argument("Packed token IDs must be contiguous");
     }
+    batch_ = std::make_shared<Batch>(std::move(batches), input_ids_.numel());
+}
+
+const std::vector<ModelInputItem>& ModelInput::batches() const noexcept {
+    return batch_->batches_;
+}
+const std::vector<int>& ModelInput::cu_seqlens_q() const noexcept {
+    return batch_->cu_seqlens_q_;
+}
+int ModelInput::max_kv_len() const noexcept {
+    return batch_->max_kv_len_;
+}
+bool ModelInput::has_history() const noexcept {
+    return batch_->has_history_;
+}
+Dtype ModelInput::kv_cache_dtype() const noexcept {
+    return batch_->blocks_.dtype;
+}
+Device ModelInput::kv_cache_device() const noexcept {
+    return batch_->blocks_.device;
+}
+const std::vector<void*>& ModelInput::block_addresses() const noexcept {
+    return batch_->blocks_.addresses;
+}
+
+void ModelInput::validate_ids(std::size_t context_length) const {
+    if (batches().empty()) throw std::invalid_argument("Model input requires at least one input sequence");
+    if (static_cast<std::size_t>(max_kv_len()) > context_length) {
+        throw std::invalid_argument("Model input sequence exceeds context_length");
+    }
+    // 调用方持有的 Tensor 别名可能通过 to_ 改过类型，按 Int32 上传前需再次确认。
+    CheckTokenIds(input_ids_);
+}
+
+Tensor ModelInput::pack_ids(Device device, std::size_t context_length) const {
+    validate_ids(context_length);
+    return input_ids_.device() == device ? input_ids_.clone() : input_ids_.to(device);
+}
+
+ModelInput ModelInput::upload_ids(Tensor& buffer, std::size_t context_length) const {
+    validate_ids(context_length);
+    auto ids = buffer.narrow(0, 0, input_ids_.size(0));
+    ids.update_version();
+    CopyBytes(ids.data_ptr(), ids.device(), input_ids_.data_ptr(), input_ids_.device(), input_ids_.nbytes());
+
+    auto prepared = *this;
+    prepared.input_ids_ = std::move(ids);
+    return prepared;
 }
 
 const Tensor& ModelInput::position_ids(Device device) const {
-    if (batches_.empty()) throw std::invalid_argument("Model input requires at least one input sequence");
+    if (batch_->batches_.empty()) throw std::invalid_argument("Model input requires at least one input sequence");
     // 位置直接参与 KV 寻址，拒绝经共享句柄原地修改的数据。
-    CheckVersion(position_ids_, 0, "Model input positions were modified");
-    if (device == Device::kCPU) return position_ids_;
-    std::call_once(block_cache_->positions_uploaded, [&] {
-        block_cache_->cuda_positions.emplace(position_ids_.to(Device::kCUDA));
+    CheckVersion(batch_->position_ids_, 0, "Model input positions were modified");
+    if (device == Device::kCPU) return batch_->position_ids_;
+    std::call_once(batch_->positions_uploaded, [&] {
+        batch_->cuda_positions.emplace(batch_->position_ids_.to(Device::kCUDA));
     });
-    CheckVersion(*block_cache_->cuda_positions, 0, "Model input positions were modified");
-    return *block_cache_->cuda_positions;
+    CheckVersion(*batch_->cuda_positions, 0, "Model input positions were modified");
+    return *batch_->cuda_positions;
 }
 
 std::size_t ModelInput::validate_blocks(bool record_grad) const {
     if (profile_block_size_) return profile_block_size_;
     const auto block_size = Block::block_size();
     if (!block_size) throw std::logic_error("Initialize the KV block pool before paged attention");
-    std::call_once(block_cache_->validated[record_grad], [&] {
+    std::call_once(batch_->validated[record_grad], [&] {
         std::unordered_map<void*, bool> readable;
-        for (const auto& item : batches_) {
+        for (const auto& item : batch_->batches_) {
             const auto& block_addresses = item.block_addresses();
             const auto total_len = item.kv_len() + item.num_input_tokens();
             const auto needed_blocks = (total_len - 1) / block_size + 1;
@@ -110,40 +201,27 @@ std::size_t ModelInput::validate_blocks(bool record_grad) const {
 }
 
 std::pair<void* const*, const std::size_t*> ModelInput::block_tables(Device device) const {
-    if (device == Device::kCPU) return {blocks_.addresses.data(), block_starts_.data()};
-    std::call_once(block_cache_->tables_uploaded, [&] {
-        auto count = blocks_.addresses.size();
+    if (device == Device::kCPU) return {batch_->blocks_.addresses.data(), batch_->block_starts_.data()};
+    std::call_once(batch_->tables_uploaded, [&] {
+        auto count = batch_->blocks_.addresses.size();
         if (profile_block_size_) {
             // 无 KV 试跑也要把整步常驻的页表计入峰值显存。
-            for (const auto& item : batches_) {
+            for (const auto& item : batch_->batches_) {
                 count += (item.kv_len() + item.num_input_tokens() - 1) / profile_block_size_ + 1;
             }
         }
-        const auto start_bytes = block_starts_.size() * sizeof(std::size_t);
+        const auto start_bytes = batch_->block_starts_.size() * sizeof(std::size_t);
         const auto address_bytes = count * sizeof(void*);
         auto tables = GetAllocator(Device::kCUDA).allocate(start_bytes + address_bytes);
         if (!profile_block_size_) {
             auto* data = static_cast<std::byte*>(tables.get());
-            CopyBytes(data, Device::kCUDA, block_starts_.data(), Device::kCPU, start_bytes);
-            CopyBytes(data + start_bytes, Device::kCUDA, blocks_.addresses.data(), Device::kCPU, address_bytes);
+            CopyBytes(data, Device::kCUDA, batch_->block_starts_.data(), Device::kCPU, start_bytes);
+            CopyBytes(data + start_bytes, Device::kCUDA, batch_->blocks_.addresses.data(), Device::kCPU, address_bytes);
         }
-        block_cache_->tables.emplace(std::move(tables));
+        batch_->tables.emplace(std::move(tables));
     });
-    const auto* starts = static_cast<const std::size_t*>(block_cache_->tables->get());
-    return {reinterpret_cast<void* const*>(starts + block_starts_.size()), starts};
-}
-
-Tensor ModelInput::pack_ids(Device device, std::size_t context_length) const {
-    if (batches_.empty()) throw std::invalid_argument("Model input requires at least one input sequence");
-    Tensor ids({cu_seqlens_q_.back()}, Dtype::kInt32, device);
-    for (std::size_t i = 0; i < batches_.size(); ++i) {
-        const auto& batch = batches_[i];
-        if (batch.kv_len() + batch.num_input_tokens() > context_length) {
-            throw std::invalid_argument("Model input sequence exceeds context_length");
-        }
-        ids.narrow(0, cu_seqlens_q_[i], cu_seqlens_q_[i + 1] - cu_seqlens_q_[i]).copy_(batch.input_ids());
-    }
-    return ids;
+    const auto* starts = static_cast<const std::size_t*>(batch_->tables->get());
+    return {reinterpret_cast<void* const*>(starts + batch_->block_starts_.size()), starts};
 }
 
 } // namespace mtensor

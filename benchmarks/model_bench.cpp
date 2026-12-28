@@ -53,15 +53,15 @@ ModelResult Measure(const Config& config, const ModelCase& test, bool fixed, Wor
     const auto forward = [&](std::size_t kv_len, const std::vector<std::int32_t>& ids, bool decode) {
         const auto count = ids.size() / test.batch_size;
         const auto visible = (kv_len + count - 1) / block_size + 1;
+        Tensor packed(ids.data(), {static_cast<int>(ids.size())}, Dtype::kInt32);
         std::vector<ModelInputItem> items;
         items.reserve(test.batch_size);
         for (std::size_t i = 0; i < test.batch_size; ++i) {
             const auto first = pages.addresses.begin() + i * pages_per_seq;
-            Tensor input(ids.data() + i * count, {static_cast<int>(count)}, Dtype::kInt32, device);
-            items.emplace_back(std::move(input), kv_len, KVBlockTable{pages.dtype, {first, first + visible}},
+            items.emplace_back(count, kv_len, KVBlockTable{pages.dtype, {first, first + visible}, pages.device},
                                decode, i, /*need_sample=*/false);
         }
-        worker.execute(ModelInput(std::move(items)));
+        worker.execute(ModelInput(std::move(items), std::move(packed)));
         Synchronize(device);
     };
 

@@ -56,6 +56,7 @@ classDiagram
         +forward(input) Tensor
     }
     class ModelInput {
+        +input_ids() Tensor
         +batches() ModelInputItems
         +cu_seqlens_q() Offsets
     }
@@ -65,7 +66,7 @@ classDiagram
     class Request {
         +req_id() RequestId
         +token_ids() TokenIds
-        +prompt_len() size_t
+        +num_generated_tokens() size_t
         +num_computed_tokens() size_t
         +max_new_token() size_t
         -BlockIds block_ids_
@@ -146,7 +147,7 @@ sequenceDiagram
     end
 ```
 
-- **输入与输出。** `ModelInputItem` 携带请求 ID、本轮 token、`kv_len`、块地址和 `need_sample`。Worker 按 `cu_seqlens_q()` 取每条序列末行的 logits，按需贪心采样，并在 `ModelOutputItem` 中标记 `is_eos`。Scheduler 按 `req_id` 匹配输入和输出。
+- **输入与输出。** Scheduler 按请求顺序把本轮 token ID 写入一个连续的 CPU Tensor。`ModelInput` 持有整批 ID 和每条请求的 `ModelInputItem`，后者记录请求 ID、本轮 token 数、`kv_len`、块地址和 `need_sample`。CUDA Worker 一次上传整批 ID，模型按 `cu_seqlens_q()` 取每条序列的末行。Worker 按需贪心采样，在 `ModelOutputItem` 中标记 `is_eos`。Scheduler 按 `req_id` 匹配输入和输出。
 - **抢占与恢复。** 缺块时从尚未入批的 running 队尾释放 KV，必要时抢占当前请求自己。请求 ID、原始 prompt 长度和已生成的 token 都保留。本轮暂停接纳 waiting，下一轮从 waiting 队头恢复时用完整 token 历史查前缀，只补算未命中的部分。prompt 本身超过整个块池容量时，提交立即返回 `kError`。
 - **提交与回收。** `item.kv_len()` 是本轮开始前的进度，包含已认领的前缀。提交先累加本轮实际算过的 token 数，再发布新满块，最后追加普通采样 token。命中 EOS 或达到生成上限时，只归还该请求的 KV。EOS 不写入历史，也不回传给调用方。
 

@@ -37,6 +37,7 @@ private:
     BufferManager buffer_manager_;
     std::unique_ptr<CausalLM> model_;
     int max_input_tokens_;
+    Tensor input_ids_buffer_; // CUDA 推理按整批上传，只覆盖本轮有效的 token。
     Tensor logits_buffer_; // [max_batch_size, vocab_size]，每行存一条请求末位置的 logits。
 };
 

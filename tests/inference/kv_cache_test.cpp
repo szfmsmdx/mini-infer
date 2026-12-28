@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,17 @@ constexpr auto kBlockBytes = 2 * kBlockSize * kNumLayers * kKvWidth * sizeof(flo
 
 void Check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+void CheckInputIds(const ModelInput& input, const std::vector<int>& offsets, const std::vector<std::int32_t>& expected) {
+    Check(input.batches().size() + 1 == offsets.size() && input.cu_seqlens_q() == offsets,
+          "input offsets must match the scheduled request boundaries");
+    const auto& ids = input.input_ids();
+    Check(ids.device() == Device::kCPU && ids.dtype() == Dtype::kInt32 && ids.dim() == 1 && ids.is_contiguous(),
+          "scheduler input IDs must be a contiguous Int32 vector on CPU");
+    Check(ids.numel() == expected.size() &&
+              std::equal(expected.begin(), expected.end(), static_cast<const std::int32_t*>(ids.data_ptr())),
+          "input IDs must contain the scheduled tokens in batch order");
 }
 
 BlockManagerConfig MakeBlockManagerConfig(std::size_t num_blocks) {
@@ -247,14 +259,13 @@ void CheckBatchPrefixSharing() {
 
     // A 写两个满块，B 只算第九个 token。两条请求恰好占用 4 块、10 个 token。
     const auto input = scheduler.schedule(results);
-    Check(input.cu_seqlens_q() == std::vector<int>{0, 9, 10}, "charge the shared prefix only once");
+    CheckInputIds(input, {0, 9, 10}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
     const auto& writer = input.batches()[0];
     const auto& reader = input.batches()[1];
     const auto& x = writer.block_addresses();
     const auto& y = reader.block_addresses();
     Check(writer.kv_len() == 0 && reader.kv_len() == 8 && x.size() == 3 && y.size() == 3 &&
-              x[0] == y[0] && x[1] == y[1] && x[2] != y[2] &&
-              *static_cast<const std::int32_t*>(reader.input_ids().data_ptr()) == 10,
+              x[0] == y[0] && x[1] == y[1] && x[2] != y[2],
           "share full pages but keep both tails private");
     scheduler.update_from_output(input, ModelOutput{{{b, {}, 11}, {a, {}, 12}}}, results);
 
@@ -354,8 +365,9 @@ void CheckChunkedPrefillOrder() {
     // B 先 decode，A 续算时写满首块。C 复用这块，只剩 1 个 token 的预算。
     const auto c = scheduler.add_request({1, 2, 3, 4, 21, 22}, 0).req_id.value();
     const auto mixed = scheduler.schedule(results);
+    CheckInputIds(mixed, {0, 1, 4, 5}, {13, 4, 5, 6, 21});
     const auto& batch = mixed.batches();
-    Check(mixed.cu_seqlens_q() == std::vector<int>{0, 1, 4, 5} && batch[0].req_id() == b && batch[0].is_decode() &&
+    Check(batch[0].req_id() == b && batch[0].is_decode() &&
               batch[1].req_id() == a && batch[1].kv_len() == 3 && batch[2].req_id() == c && batch[2].kv_len() == 4 &&
               batch[1].block_addresses().at(0) == batch[2].block_addresses().at(0),
           "schedule decode, continuing prefill and new prefill in order within the token budget");
@@ -443,11 +455,9 @@ void CheckChunkedReplay() {
     scheduler.update_from_output(replay, ModelOutput{{{b, {}, std::nullopt}}}, results);
     Check(results.size() == 1 && !results[0].token_id, "replay must not emit another token");
     const auto tail = scheduler.schedule(results);
-    Check(tail.cu_seqlens_q() == std::vector<int>{0, 2} && tail.batches()[0].is_prefill() &&
-              tail.batches()[0].kv_len() == 3 && tail.batches()[0].need_sample(),
+    CheckInputIds(tail, {0, 2}, {14, 15});
+    Check(tail.batches()[0].is_prefill() && tail.batches()[0].kv_len() == 3 && tail.batches()[0].need_sample(),
           "recomputing multiple generated tokens is still prefill");
-    const auto* tokens = static_cast<const std::int32_t*>(tail.batches()[0].input_ids().data_ptr());
-    Check(tokens[0] == 14 && tokens[1] == 15, "replay must preserve the original generated tokens");
     scheduler.update_from_output(tail, ModelOutput{{{b, {}, 16}}}, results);
     Check(!scheduler.has_unfinished_requests() && results.size() == 1 && results.front().token_id == 16,
           "replay must not extend the generation limit");
@@ -520,12 +530,11 @@ void CheckSchedulerUpdateFromOutput() {
 
     const auto prefill_probe = scheduler.add_request({21, 22, 23, 24, 25}, 0).req_id.value();
     const auto decode = scheduler.schedule(results);
-    Check(decode.batches().size() == 2 && decode.batches()[1].req_id() == prefill_probe &&
-              decode.batches()[1].kv_len() == 4,
+    CheckInputIds(decode, {0, 1, 2}, {14, 25});
+    Check(decode.batches()[1].req_id() == prefill_probe && decode.batches()[1].kv_len() == 4,
           "new prefill reuses the completed prefill-only request's block");
     const auto& item = decode.batches().front();
-    Check(item.req_id() == generate_id && item.is_decode() && item.kv_len() == 3 && item.num_input_tokens() == 1 &&
-              *static_cast<const std::int32_t*>(item.input_ids().data_ptr()) == 14,
+    Check(item.req_id() == generate_id && item.is_decode() && item.kv_len() == 3 && item.num_input_tokens() == 1,
           "decode starts at the committed progress with the token sampled for its request ID");
     scheduler.update_from_output(decode, ModelOutput{{{generate_id, {}, 15}, {prefill_probe, {}, std::nullopt}}}, results);
     Check(!scheduler.has_unfinished_requests(), "both requests finish at their token limits");
@@ -667,8 +676,7 @@ void CheckSchedulerPreemptsAndReplays() {
     const auto& item = replay.batches().front();
     Check(item.req_id() == second_id && item.is_prefill() && item.kv_len() == 0 && item.num_input_tokens() == 9,
           "replay includes the prompt and previously sampled tokens after prefix eviction");
-    const auto* tokens = static_cast<const std::int32_t*>(item.input_ids().data_ptr());
-    Check(tokens[4] == 41 && tokens[8] == 45, "replay preserves the generated token history");
+    CheckInputIds(replay, {0, 9}, {21, 22, 23, 24, 41, 42, 43, 44, 45});
     scheduler.update_from_output(replay, ModelOutput{{{second_id, {}, 46}}}, results);
 
     const auto next = scheduler.schedule(results);
@@ -699,8 +707,8 @@ void CheckSchedulerPreemptsCurrentTail() {
     const auto replay = scheduler.schedule(results);
     Check(replay.batches().size() == 1, "the tail is readmitted for replay");
     const auto& item = replay.batches().front();
-    Check(item.req_id() == second_id && item.kv_len() == 4 && item.num_input_tokens() == 1 &&
-              *static_cast<const std::int32_t*>(item.input_ids().data_ptr()) == 42,
+    CheckInputIds(replay, {0, 1}, {42});
+    Check(item.req_id() == second_id && item.kv_len() == 4 && item.num_input_tokens() == 1,
           "replay reuses a cached block that includes a generated token");
     scheduler.update_from_output(replay, ModelOutput{{{second_id, {}, 43}}}, results);
     Check(!results.back().cached_prompt_tokens, "Replaying a generated prefix must not change the first hit count");

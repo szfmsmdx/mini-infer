@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -13,21 +15,6 @@
 #include "utils/logger.h"
 
 namespace mtensor {
-
-namespace {
-
-void AddToBatch(std::vector<ModelInputItem>& batches, const Request& request, const BlockManager& block_manager,
-                std::size_t kv_len, std::size_t scheduled_tokens) {
-    // 中间 chunk 只写 KV，处理完全部已知 token 后才采样。
-    const bool need_sample = kv_len + scheduled_tokens == request.token_ids().size() &&
-                             request.num_generated_tokens() < request.max_new_token();
-    // 跳过前 kv_len 个 token，但仍要传完整块表，供 attention 读取前缀 KV。
-    batches.emplace_back(request.input_tokens(kv_len, scheduled_tokens, block_manager.device()), kv_len,
-                         block_manager.block_table(request.block_ids(), kv_len), !request.is_prefill(),
-                         request.req_id(), need_sample);
-}
-
-} // namespace
 
 void Scheduler::publish_metrics() const {
     metrics_.publish(waiting_queue_.size(), running_queue_.size(), cache_manager_->block_manager());
@@ -147,12 +134,11 @@ ModelInput Scheduler::schedule(std::vector<RequestResult>& results) {
 
     BatchPrefixes batch_prefixes;
     bool preempted = false;
-    std::size_t cur_batch_size = 0;
-    while (remaining_tokens > 0 && cur_batch_size < config_.max_batch_size) {
+    while (remaining_tokens > 0 && batches.size() < config_.max_batch_size) {
         // 2. 先从 running_queue_ 取请求，再从 waiting_queue_ 取队首。
-        const bool from_waiting = cur_batch_size == running_queue_.size();
+        const bool from_waiting = batches.size() == running_queue_.size();
         if (from_waiting && (preempted || waiting_queue_.empty())) break;
-        auto& request = from_waiting ? waiting_queue_.front() : running_queue_[cur_batch_size];
+        auto& request = from_waiting ? waiting_queue_.front() : running_queue_[batches.size()];
 
         // 3. 匹配前缀，确定本轮要计算的 token 范围。
         const bool prefill = request.is_prefill();
@@ -185,14 +171,17 @@ ModelInput Scheduler::schedule(std::vector<RequestResult>& results) {
         }
 
         // 5. 将请求加入 batch，扣除本轮实际计算的 token 数。
-        AddToBatch(batches, request, block_manager, kv_len, scheduled_tokens);
+        // 后续请求可能共享本请求写满的页，须在共享前检查写权限并取得页表。
+        const bool need_sample = kv_len + scheduled_tokens == request.token_ids().size() &&
+                                 request.num_generated_tokens() < request.max_new_token();
+        batches.emplace_back(scheduled_tokens, kv_len, block_manager.block_table(request.block_ids(), kv_len),
+                             !prefill, request.req_id(), need_sample);
         if (prefill) {
             metrics_.prefill(scheduled_tokens, hit_tokens);
         } else {
             metrics_.decode(scheduled_tokens);
         }
         remaining_tokens -= scheduled_tokens;
-        ++cur_batch_size;
 
         // 6. 将首次入批或抢占恢复的请求移入 running_queue_。
         if (from_waiting) {
@@ -202,7 +191,20 @@ ModelInput Scheduler::schedule(std::vector<RequestResult>& results) {
         }
     }
 
-    ModelInput input(std::move(batches));
+    // 7. 入批顺序与 running_queue_ 的前缀一致。总长度确定后，只分配一次 CPU Tensor。
+    const auto total = config_.max_batched_tokens - remaining_tokens;
+    if (total > std::numeric_limits<int>::max()) throw std::out_of_range("Batch exceeds the supported token range");
+    Tensor ids;
+    if (total) {
+        // TODO: 若 token ID 上传成为瓶颈，再评估复用页锁定内存并异步上传。
+        ids = Tensor({static_cast<int>(total)}, Dtype::kInt32);
+        auto* dst = static_cast<std::int32_t*>(ids.data_ptr());
+        for (std::size_t i = 0; i < batches.size(); ++i) {
+            const auto& item = batches[i];
+            dst = running_queue_[i].copy_input_tokens(dst, item.kv_len(), item.num_input_tokens());
+        }
+    }
+    ModelInput input(std::move(batches), std::move(ids));
     metrics_.scheduled(start, input.batches().size(), results);
     publish_metrics();
     return input;

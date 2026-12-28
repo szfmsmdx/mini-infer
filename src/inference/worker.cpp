@@ -21,6 +21,9 @@ Worker::Worker(const InferenceConfig& inference_config, const ModelConfig& model
     sampling_config_ = SamplingConfig::load_from_model(model_config);
     model_ = LoadCausalLM(model_config, inference_config.device);
     max_input_tokens_ = inference_config.resolve_max_input_tokens(model_config.context_length);
+    if (inference_config.device == Device::kCUDA) {
+        input_ids_buffer_ = buffer_manager_.create_buffer("input_ids", {max_input_tokens_}, Dtype::kInt32);
+    }
     model_->prepare_buffers(buffer_manager_, max_input_tokens_);
     const int max_batch_size = static_cast<int>(inference_config.scheduler_config.max_batch_size);
     logits_buffer_ = buffer_manager_.create_buffer("logits", {max_batch_size, model_config.vocab_size}, Dtype::kFloat32);
@@ -36,21 +39,19 @@ std::size_t Worker::profile_run() {
     const int tokens = max_input_tokens_;
     const int batch_size = std::min(logits_buffer_.size(0), tokens);
 
-    // 在峰值统计范围内构造输入并跑一次前向，把输入张量的分配也计入设备内存峰值。
+    // 与实际调度一样在 CPU 合批，试跑复用已经登记的 CUDA 上传区。
     NoGradGuard no_grad;
     return MeasureDeviceMemoryPeak(inference_config_.device, [&] {
         std::vector<ModelInputItem> batches;
         batches.reserve(batch_size);
         for (int i = 0; i < batch_size; ++i) {
             const int len = tokens / batch_size + (i < tokens % batch_size);
-            Tensor ids({len}, Dtype::kInt32, inference_config_.device);
-            ids.zero_();
             // 未输入的前缀只计长度，让注意力仍按最大上下文估算页表和临时空间。
-            batches.emplace_back(std::move(ids), prefill_len - len, KVBlockTable{kv_dtype, {}}, false);
+            batches.emplace_back(len, prefill_len - len, KVBlockTable{kv_dtype, {}, inference_config_.device}, false);
         }
 
         // 试跑时还没有 KV 块池，按配置的块大小估算页表空间。
-        ModelInput input(std::move(batches));
+        ModelInput input(std::move(batches), full({tokens}, 0, Dtype::kInt32));
         input.profile_block_size_ = inference_config_.cache_config.block_size;
         compute_logits(input);
     });
@@ -81,7 +82,15 @@ std::size_t Worker::compute_kv_cache_budget() {
 void Worker::compute_logits(const ModelInput& input) {
     const auto rows = static_cast<int>(input.batches().size());
     Tensor active = logits_buffer_.narrow(0, 0, rows);
-    model_->forward(input, /*last_only=*/true, &active);
+    const int count = input.cu_seqlens_q().back();
+    if (count > max_input_tokens_) throw std::length_error("Worker input exceeds buffer capacity");
+
+    if (inference_config_.device == Device::kCUDA && input.input_ids().device() == Device::kCPU) {
+        const auto prepared = input.upload_ids(input_ids_buffer_, model_->config().context_length);
+        model_->forward(prepared, /*last_only=*/true, &active);
+    } else {
+        model_->forward(input, /*last_only=*/true, &active);
+    }
 }
 
 ModelOutput Worker::execute(const ModelInput& input) {

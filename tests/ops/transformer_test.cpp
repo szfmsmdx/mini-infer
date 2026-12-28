@@ -179,7 +179,9 @@ void CheckAttentionBuffers(int width, Dtype dtype, bool interleaved) {
     config.budget_bytes = config.block_stride_bytes();
     BlockManager blocks(config);
     const auto pages = blocks.block_table(blocks.allocate_block(1).value(), 0);
-    const ModelInput batch({{full({2}, 1, Dtype::kInt32, kDevice), 0, pages, false}});
+    const auto ids = full({2}, 1, Dtype::kInt32, kDevice);
+    const ModelInput batch({{ids.numel(), 0, pages, false}}, ids);
+    Expect(batch.kv_cache_device() == kDevice, "KV cache must retain the block pool device");
     const auto& positions = batch.position_ids(kDevice);
     auto q = full({2, 2 * width}, 0.5f, dtype, kDevice);
     auto k = full({2, width}, -0.25f, dtype, kDevice);
@@ -206,12 +208,30 @@ void CheckAttentionBuffers(int width, Dtype dtype, bool interleaved) {
     ExpectNear(q.to(kFloat), Values(rotated.first.to(kFloat)), "in-place RoPE Q", 0);
     ExpectNear(k.to(kFloat), Values(rotated.second.to(kFloat)), "in-place RoPE K", 0);
 
-    const auto expected = paged_causal_attention(q, k, v, 2, batch, 0);
-    ExpectError<std::invalid_argument>([&] { paged_causal_attention_out(q, k, v, 2, batch, 0, q); },
-                                       "attention output must not alias Q");
     Tensor fp32_buffer(q.shape(), kFloat, kDevice);
     const bool needs_fp32_buffer = paged_causal_attention_needs_fp32_buffer(width, dtype);
     Expect(needs_fp32_buffer == (width != 64 && dtype != kFloat), "paged attention FP32 buffer requirement");
+    // 只改设备标记，保留本机有效地址，避免校验失效时访问异设备内存。
+    auto wrong_pages = pages;
+    wrong_pages.device = kDevice == Device::kCPU ? Device::kCUDA : Device::kCPU;
+    const ModelInput wrong_device({{ids.numel(), 0, wrong_pages, false}}, ids);
+    const std::vector<float> sentinel(2 * config.block_size * width, -1.0f);
+    const auto bytes = sentinel.size() * sizeof(float);
+    CopyBytes(pages.addresses[0], kDevice, sentinel.data(), Device::kCPU, bytes);
+    ExpectError<std::invalid_argument>([&] { paged_causal_attention(q, k, v, 2, wrong_device, 0); },
+                                       "paged attention must reject a KV cache on another device");
+    ExpectError<std::invalid_argument>([&] {
+        paged_causal_attention_out(q, k, v, 2, wrong_device, 0, out, needs_fp32_buffer ? &fp32_buffer : nullptr);
+    },
+                                       "paged attention output must reject a KV cache on another device");
+    std::vector<float> after(sentinel.size());
+    CopyBytes(after.data(), Device::kCPU, pages.addresses[0], kDevice, bytes);
+    Expect(after == sentinel && out.version() == 0 && fp32_buffer.version() == 0,
+           "a KV device mismatch must leave the cache and output buffers untouched");
+
+    const auto expected = paged_causal_attention(q, k, v, 2, batch, 0);
+    ExpectError<std::invalid_argument>([&] { paged_causal_attention_out(q, k, v, 2, batch, 0, q); },
+                                       "attention output must not alias Q");
     if (needs_fp32_buffer) {
         ExpectError<std::invalid_argument>([&] { paged_causal_attention_out(q, k, v, 2, batch, 0, out); },
                                            "missing FP32 attention buffer");
@@ -292,7 +312,7 @@ void CheckPagedDecoderForward() {
     const auto pages = blocks.allocate_block(1);
     Expect(pages.has_value(), "allocate decoder KV page");
     const Tensor token_ids(ids, {2}, Dtype::kInt32, kDevice);
-    const ModelInput batch({{token_ids, 0, blocks.block_table(*pages, 0), false}});
+    const ModelInput batch({{token_ids.numel(), 0, blocks.block_table(*pages, 0), false}}, token_ids);
     const Tensor input(inputs, {2, 2}, kFloat, kDevice);
     const Tensor output = layer.forward(input, batch);
     Expect(output.shape() == input.shape() && output.dtype() == kFloat && output.device() == kDevice,

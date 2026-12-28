@@ -192,11 +192,11 @@ Tensor Llama::forward(const ModelInput& input, bool last_only, Tensor* logits_ou
     profile::Scope trace(profile::Tag::Forward);
     const auto& config = static_cast<const LlamaConfig&>(this->config());
     const auto device = embed_tokens_->weight().device();
+    const auto ids = prepare_input_ids(input, device);
     Tensor x;
     if (buffers_ && !EnableGrad() && buffers_->hidden.dtype() == dtype() && buffers_->hidden.device() == device) {
         const int tokens = input.cu_seqlens_q().back();
         if (tokens > buffers_->hidden.size(0)) throw std::length_error("Llama input exceeds buffer capacity");
-        const auto ids = input.pack_ids(device, config.context_length);
         auto buffers = buffers_->active_rows(tokens);
         embed_tokens_->forward_out(ids, buffers.hidden);
         for (const auto& layer : layers_) layer->forward_out(buffers, input, config);
@@ -205,7 +205,7 @@ Tensor Llama::forward(const ModelInput& input, bool last_only, Tensor* logits_ou
         x = rows.size(0) == tokens ? buffers.projection_buffer : buffers.projection_buffer.narrow(0, 0, rows.size(0));
         norm_->forward_out(rows, x);
     } else {
-        x = embed_tokens_->forward(input.pack_ids(device, config.context_length));
+        x = embed_tokens_->forward(ids);
         for (const auto& layer : layers_) x = layer->forward(x, input, config);
         if (last_only) x = last_token_rows(x, input);
         x = norm_->forward(x);

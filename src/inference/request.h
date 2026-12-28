@@ -6,7 +6,6 @@
 #include <vector>
 
 #include "inference/block_manager.h"
-#include "mini_infer/core/tensor/tensor.h"
 #include "mini_infer/inference/request_result.h"
 
 namespace mtensor {
@@ -18,7 +17,6 @@ public:
     RequestId req_id() const noexcept { return req_id_; }
     std::size_t max_new_token() const noexcept { return max_new_token_; }
     const std::vector<std::int32_t>& token_ids() const noexcept { return token_ids_; }
-    std::size_t prompt_len() const noexcept { return prompt_len_; }
     std::size_t num_generated_tokens() const noexcept { return token_ids_.size() - prompt_len_; }
     std::size_t num_computed_tokens() const noexcept { return num_computed_tokens_; }
     std::size_t num_blocks() const noexcept { return block_ids_.size(); }
@@ -30,8 +28,9 @@ public:
                token_ids_.size() - num_computed_tokens_ > 1;
     }
 
+    // 从 start 复制 count 个 token 到 CPU 缓冲区，返回下一个写入位置。
     // 本轮起点可跳过同批共享前缀，但前向成功前不推进计算进度。
-    Tensor input_tokens(std::size_t start, std::size_t count, Device device = Device::kCPU) const;
+    std::int32_t* copy_input_tokens(std::int32_t* dst, std::size_t start, std::size_t count) const;
     void reset_computed_tokens() noexcept { num_computed_tokens_ = 0; }
     void append_token(std::int32_t token_id);
 

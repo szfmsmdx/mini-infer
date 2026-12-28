@@ -86,7 +86,7 @@ std::size_t BlockManager::block_size() const noexcept {
 
 KVBlockTable BlockManager::block_table(const std::vector<BlockId>& block_ids, std::size_t kv_len) const {
     const auto history_blocks = kv_len / block_size();
-    KVBlockTable table{kv_cache_dtype_, {}};
+    KVBlockTable table{kv_cache_dtype_, {}, device_};
     auto& addresses = table.addresses;
     addresses.reserve(block_ids.size());
     for (const auto id : block_ids) {

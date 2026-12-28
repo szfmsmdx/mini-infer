@@ -134,7 +134,6 @@ void PagedAttention(const Config& config) {
     const auto k = Matrix(rows, pool.kv_width, config.dtype, rng);
     const auto v = Matrix(rows, pool.kv_width, config.dtype, rng);
     std::vector<ModelInputItem> items;
-    const Tensor ids({tokens}, Dtype::kInt32, kDevice);
     for (int i = 0; i < batch; ++i) {
         auto pages = blocks.block_table(blocks.allocate_block(pages_per_seq).value(), history);
         // 直接填充历史页，避免为长上下文额外跑一次 prefill。每轮只覆盖本轮的新 K/V。
@@ -142,9 +141,9 @@ void PagedAttention(const Config& config) {
             const auto data = Matrix(2 * static_cast<int>(pool.block_size), pool.kv_width, pool.kv_cache_dtype, rng);
             CopyBytes(pages.addresses[j], kDevice, data.data_ptr(), kDevice, data.nbytes());
         }
-        items.emplace_back(ids, history, std::move(pages), tokens == 1 && history > 0);
+        items.emplace_back(tokens, history, std::move(pages), tokens == 1 && history > 0);
     }
-    const ModelInput input(std::move(items));
+    const ModelInput input(std::move(items), Tensor({rows}, Dtype::kInt32, kDevice));
     Replay(config, [&] { return paged_causal_attention(q, k, v, heads, input, 0); });
 }
 

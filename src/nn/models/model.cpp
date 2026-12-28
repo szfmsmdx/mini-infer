@@ -25,6 +25,13 @@ Model& Model::to_(Device device, Dtype dtype) {
     return *this;
 }
 
+Tensor CausalLM::prepare_input_ids(const ModelInput& input, Device device) const {
+    const auto context_length = config().context_length;
+    if (EnableGrad()) return input.pack_ids(device, context_length);
+    input.validate_ids(context_length);
+    return input.input_ids().to(device);
+}
+
 Tensor CausalLM::last_token_rows(const Tensor& packed, const ModelInput& input, Tensor* last_rows_buffer) {
     if (last_rows_buffer && EnableGrad()) {
         throw std::invalid_argument("last_token_rows: last_rows_buffer requires NoGradGuard");
