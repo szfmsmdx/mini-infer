@@ -3,15 +3,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
-#if defined(_OPENMP) && __has_include(<omp.h>)
-#include <omp.h>
-#endif
 
 #include "ops/matmul/kernels.h"
 #include "backend/cpu/half_math.h"
+#include "backend/cpu/parallel.h"
 #include "mini_infer/ops/matmul.h"
 
 namespace mtensor {
@@ -126,6 +125,12 @@ __attribute__((target("avx,f16c"))) void MatmulF16C(const Float16* a, const Floa
 #endif
 
 #ifdef MINI_INFER_X86_AVX2
+// 临时激活的每一行都从 AVX2 向量边界开始，点积只读前 K 个元素。
+constexpr std::size_t kVectorFloats = 8;
+std::size_t ProjectionStride(std::size_t k) {
+    return (k + kVectorFloats - 1) / kVectorFloats * kVectorFloats;
+}
+
 // 同一组 BF16 权重只展开一次，供多行输入复用。固定 8 个向量累加器，
 // 单行时沿 K 展开 8 组，满 8 行时每行用 1 组。
 template <int Rows, typename Out>
@@ -138,6 +143,7 @@ void
 ProjectBF16AVX2(const float* x, const BFloat16* w, Out* output,
                 std::size_t k, std::size_t n, std::size_t w_stride, int width) {
     constexpr int groups = 8 / Rows;
+    const auto input_stride = ProjectionStride(k);
     for (int j = 0; j < width; ++j) {
         const auto* weight = w + j * w_stride;
         __m256 sums[Rows][groups] = {};
@@ -146,22 +152,22 @@ ProjectBF16AVX2(const float* x, const BFloat16* w, Out* output,
             for (int g = 0; g < groups; ++g) {
                 const auto offset = p + 8 * g;
                 const auto bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(weight + offset));
-                const auto values = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
+                const auto values = cpu::WidenBF16x8(bits);
                 for (int r = 0; r < Rows; ++r) {
-                    const auto input = _mm256_loadu_ps(x + r * k + offset);
+                    const auto input = _mm256_load_ps(x + r * input_stride + offset);
                     sums[r][g] = _mm256_add_ps(sums[r][g], _mm256_mul_ps(input, values));
                 }
             }
         }
         for (int r = 0; r < Rows; ++r) {
-            const auto* row = x + r * k;
+            const auto* row = x + r * input_stride;
             auto sum = sums[r][0];
             for (int g = 1; g < groups; ++g) sum = _mm256_add_ps(sum, sums[r][g]);
             std::size_t tail = p;
             for (; tail + 8 <= k; tail += 8) {
                 const auto bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(weight + tail));
-                const auto values = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
-                sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_loadu_ps(row + tail), values));
+                const auto values = cpu::WidenBF16x8(bits);
+                sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_load_ps(row + tail), values));
             }
             auto halves = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
             halves = _mm_add_ps(halves, _mm_movehl_ps(halves, halves));
@@ -177,51 +183,92 @@ ProjectBF16AVX2(const float* x, const BFloat16* w, Out* output,
     }
 }
 
-// X[M,K] @ W[N,K].T：线程按列块分工，块内复用权重，避免每 8 行扫描一次整个 W。
+// 在线程分到的矩形内按列分块，使相邻行组复用同一段权重。
+template <typename Out>
+void ProjectBF16Block(const float* x, const BFloat16* w, Out* output, int rows, int columns,
+                      std::size_t k, std::size_t n, std::size_t w_stride) {
+    constexpr int tile_columns = 32;
+    const auto input_stride = ProjectionStride(k);
+    for (int j = 0; j < columns;) {
+        const int width = std::min(tile_columns, columns - j);
+        const auto* weight = w + j * w_stride;
+        for (int i = 0; i < rows;) {
+            const auto* src = x + i * input_stride;
+            auto* dst = output + i * n + j;
+            const int left = rows - i;
+            if (left >= 8) {
+                ProjectBF16AVX2<8>(src, weight, dst, k, n, w_stride, width);
+                i += 8;
+            } else if (left >= 4) {
+                ProjectBF16AVX2<4>(src, weight, dst, k, n, w_stride, width);
+                i += 4;
+            } else if (left >= 2) {
+                ProjectBF16AVX2<2>(src, weight, dst, k, n, w_stride, width);
+                i += 2;
+            } else {
+                ProjectBF16AVX2<1>(src, weight, dst, k, n, w_stride, width);
+                ++i;
+            }
+        }
+        j += width;
+    }
+}
+
+// X[M,K] @ W[N,K].T：按输出列或完整行组分工，线程独立算完每个点积。
 template <typename Out>
 void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
                     int m, int k, int n, std::size_t x_stride, std::size_t w_stride) {
-    constexpr int columns = 32;
-    const int blocks = 1 + (n - 1) / columns;
     // 分批展开激活，长序列也只需至多 128 行 FP32 临时空间。
     const int rows = std::min(m, 128);
-    std::vector<float> input(static_cast<std::size_t>(rows) * k);
-#if defined(_OPENMP) && __has_include(<omp.h>)
-    const int threads = std::min({blocks, 8, omp_get_max_threads()});
-#endif
+    const auto input_stride = ProjectionStride(k);
+    const auto elements = rows * input_stride;
+    const auto capacity = elements + kVectorFloats - 1;
+    std::unique_ptr<float[]> storage(new float[capacity]);
+    void* start = storage.get();
+    auto bytes = capacity * sizeof(float);
+    auto* input = static_cast<float*>(std::align(kVectorFloats * sizeof(float), elements * sizeof(float), start, bytes));
     for (int first = 0; first < m;) {
         const int count = std::min(rows, m - first);
         for (int i = 0; i < count; ++i) {
             const auto* row = x + (first + i) * x_stride;
-            std::transform(row, row + k, input.data() + static_cast<std::size_t>(i) * k, cpu::Load<BFloat16>);
+            std::transform(row, row + k, input + i * input_stride, cpu::Load<BFloat16>);
         }
-#if defined(_OPENMP) && __has_include(<omp.h>)
-        // 按本批乘加次数决定是否并行。各列块工作量相近，静态分配连续列块。
         const auto work = static_cast<std::size_t>(count) * n * k;
-#pragma omp parallel for schedule(static) if (threads > 1 && work >= 32768) num_threads(threads)
+        const int threads = cpu::ParallelThreads(work, cpu::kMinParallelMultiplyAdds);
+        // 窄输出沿 M 切，保留原有 8/4/2/1 行分组及其 K 维累加顺序。
+        const int row_groups = (count + 7) / 8;
+        const bool split_rows = row_groups > n;
+        const int units = split_rows ? row_groups : n;
+        // 小投影静态均分；大投影给每个线程多份任务，减少快核等慢核的时间。
+        constexpr int parts_per_thread = 4;
+        constexpr std::size_t min_work_per_part = 256 * 1024;
+        const bool use_dynamic_schedule = threads > 1 && !split_rows && units / threads >= parts_per_thread &&
+                                          work / threads >= parts_per_thread * min_work_per_part;
+        const int parts = use_dynamic_schedule ? threads * parts_per_thread : std::min(units, threads);
+        const int per_part = units / parts;
+        const int extra = units % parts;
+        const auto project = [&](int part) {
+            const int begin = part * per_part + std::min(part, extra);
+            const int length = per_part + (part < extra);
+            const int row = split_rows ? begin * 8 : 0;
+            const int col = split_rows ? 0 : begin;
+            const int height = split_rows ? std::min(count - row, length * 8) : count;
+            const int width = split_rows ? n : length;
+            ProjectBF16Block(input + row * input_stride, w + col * w_stride,
+                             output + static_cast<std::size_t>(first + row) * n + col, height, width, k, n, w_stride);
+        };
+        if (parts == 1) {
+            project(0);
+        } else if (use_dynamic_schedule) {
+#if defined(_OPENMP) && __has_include(<omp.h>)
+#pragma omp parallel for schedule(dynamic) num_threads(threads)
 #endif
-        for (int block = 0; block < blocks; ++block) {
-            const int j = block * columns;
-            const int width = std::min(columns, n - j);
-            const auto* weight = w + j * w_stride;
-            for (int i = 0; i < count;) {
-                const auto* src = input.data() + static_cast<std::size_t>(i) * k;
-                auto* dst = output + static_cast<std::size_t>(first + i) * n + j;
-                const int left = count - i;
-                if (left >= 8) {
-                    ProjectBF16AVX2<8>(src, weight, dst, k, n, w_stride, width);
-                    i += 8;
-                } else if (left >= 4) {
-                    ProjectBF16AVX2<4>(src, weight, dst, k, n, w_stride, width);
-                    i += 4;
-                } else if (left >= 2) {
-                    ProjectBF16AVX2<2>(src, weight, dst, k, n, w_stride, width);
-                    i += 2;
-                } else {
-                    ProjectBF16AVX2<1>(src, weight, dst, k, n, w_stride, width);
-                    ++i;
-                }
-            }
+            for (int part = 0; part < parts; ++part) project(part);
+        } else {
+#if defined(_OPENMP) && __has_include(<omp.h>)
+#pragma omp parallel for schedule(static) num_threads(threads)
+#endif
+            for (int part = 0; part < parts; ++part) project(part);
         }
         first += count;
     }

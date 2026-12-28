@@ -4,13 +4,11 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
-#if defined(_OPENMP) && __has_include(<omp.h>)
-#include <omp.h>
-#endif
 
 #include "mini_infer/core/tensor/tensor.h"
 #include "backend/common/dtype_dispatch.h"
 #include "backend/cpu/half_math.h"
+#include "backend/cpu/parallel.h"
 #include "backend/dispatch.h"
 
 namespace mtensor {
@@ -130,15 +128,14 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
     // 按实际可见的 QK 点积估算工作量，短上下文的小批 decode 直接串行。
     std::size_t pairs = 0;
     for (int i = 0; i < tokens; ++i) pairs += positions[i] + 1;
-    if (pairs * channels >= 32768) {
-        threads = static_cast<int>(std::min<std::ptrdiff_t>({jobs, 8, omp_get_max_threads()}));
-    }
+    if (jobs > 1) threads = cpu::ParallelThreads(pairs * channels, cpu::kMinParallelMultiplyAdds);
 #endif
     // 相邻线程的分数行留出一个缓存行，避免行尾和下一行的开头反复互相失效。
     constexpr int padding = 64 / sizeof(float);
     int score_stride = params.max_kv_len;
     if (threads > 1 && score_stride <= std::numeric_limits<int>::max() - padding) score_stride += padding;
-    Tensor score_rows({threads, score_stride}, Dtype::kFloat32, Device::kCPU);
+    const int score_row_count = static_cast<int>(std::min<std::ptrdiff_t>(jobs, threads));
+    Tensor score_rows({score_row_count, score_stride}, Dtype::kFloat32, Device::kCPU);
     auto* scratch = static_cast<float*>(score_rows.data_ptr());
     if (params.profile) {
         std::memset(result, 0, output.nbytes());
@@ -210,6 +207,13 @@ void PagedCausalAttentionCPU(DeviceContext&, const Tensor& q, const Tensor& k, c
         };
 #if defined(_OPENMP) && __has_include(<omp.h>)
         if (threads > 1) {
+            if (jobs <= threads) {
+                // 每个头独占一行。先写少量 KV，省去线程间同步和动态领取任务。
+                for (int i = 0; i < tokens; ++i) write_kv(i);
+#pragma omp parallel for schedule(static) num_threads(threads)
+                for (std::ptrdiff_t job = 0; job < jobs; ++job) attend(job, scratch + job * score_stride);
+                return;
+            }
             // 长短请求混排时动态分配整行；行数较少时拆到单个 Q 头。
             const int chunk = tokens >= 2 * threads ? heads : 1;
 #pragma omp parallel num_threads(threads)
