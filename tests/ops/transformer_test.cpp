@@ -180,7 +180,7 @@ void CheckAttentionBuffers(int width, Dtype dtype, bool interleaved) {
     BlockManager blocks(config);
     const auto pages = blocks.block_table(blocks.allocate_block(1).value(), 0);
     const auto ids = full({2}, 1, Dtype::kInt32, kDevice);
-    const ModelInput batch({{ids, 0, pages, false}});
+    const ModelInput batch({{ids.numel(), 0, pages, false}}, ids);
     Expect(batch.kv_cache_device() == kDevice, "KV cache must retain the block pool device");
     const auto& positions = batch.position_ids(kDevice);
     auto q = full({2, 2 * width}, 0.5f, dtype, kDevice);
@@ -214,7 +214,7 @@ void CheckAttentionBuffers(int width, Dtype dtype, bool interleaved) {
     // 只改设备标记，保留本机有效地址，避免校验失效时访问异设备内存。
     auto wrong_pages = pages;
     wrong_pages.device = kDevice == Device::kCPU ? Device::kCUDA : Device::kCPU;
-    const ModelInput wrong_device({{ids, 0, wrong_pages, false}});
+    const ModelInput wrong_device({{ids.numel(), 0, wrong_pages, false}}, ids);
     const std::vector<float> sentinel(2 * config.block_size * width, -1.0f);
     const auto bytes = sentinel.size() * sizeof(float);
     CopyBytes(pages.addresses[0], kDevice, sentinel.data(), Device::kCPU, bytes);
@@ -312,7 +312,7 @@ void CheckPagedDecoderForward() {
     const auto pages = blocks.allocate_block(1);
     Expect(pages.has_value(), "allocate decoder KV page");
     const Tensor token_ids(ids, {2}, Dtype::kInt32, kDevice);
-    const ModelInput batch({{token_ids, 0, blocks.block_table(*pages, 0), false}});
+    const ModelInput batch({{token_ids.numel(), 0, blocks.block_table(*pages, 0), false}}, token_ids);
     const Tensor input(inputs, {2, 2}, kFloat, kDevice);
     const Tensor output = layer.forward(input, batch);
     Expect(output.shape() == input.shape() && output.dtype() == kFloat && output.device() == kDevice,

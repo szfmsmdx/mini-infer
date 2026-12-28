@@ -37,7 +37,7 @@ ModelInputItem::ModelInputItem(std::size_t num_input_tokens, std::size_t kv_len,
 }
 
 struct ModelInput::Batch {
-    explicit Batch(std::vector<ModelInputItem> batches, std::optional<std::size_t> packed_length = std::nullopt);
+    Batch(std::vector<ModelInputItem> batches, std::size_t packed_length);
 
     std::vector<ModelInputItem> batches_;
     std::vector<int> cu_seqlens_q_{0};
@@ -53,10 +53,10 @@ struct ModelInput::Batch {
     std::optional<DataPtr> tables;
 };
 
-ModelInput::Batch::Batch(std::vector<ModelInputItem> batches, std::optional<std::size_t> packed_length)
+ModelInput::Batch::Batch(std::vector<ModelInputItem> batches, std::size_t packed_length)
     : batches_(std::move(batches)) {
     if (batches_.empty()) {
-        if (packed_length.value_or(0)) throw std::invalid_argument("Empty batches cannot contain token IDs");
+        if (packed_length != 0) throw std::invalid_argument("Empty batches cannot contain token IDs");
         return;
     }
     cu_seqlens_q_.reserve(batches_.size() + 1);
@@ -82,7 +82,7 @@ ModelInput::Batch::Batch(std::vector<ModelInputItem> batches, std::optional<std:
 
     // 先核对总长度，避免错误的请求长度导致按 token 分配过大的位置和页表。
     const int total = cu_seqlens_q_.back();
-    if (packed_length && *packed_length != static_cast<std::size_t>(total)) {
+    if (packed_length != static_cast<std::size_t>(total)) {
         throw std::invalid_argument("Packed token IDs must match the batch length");
     }
     position_ids_ = Tensor({total}, Dtype::kInt32);
@@ -106,27 +106,6 @@ ModelInput::ModelInput(std::vector<ModelInputItem> batches, Tensor input_ids)
     batch_ = std::make_shared<Batch>(std::move(batches), input_ids_.numel());
 }
 
-ModelInput::ModelInput(std::vector<Sequence> sequences) {
-    std::vector<ModelInputItem> batches;
-    batches.reserve(sequences.size());
-    for (auto& seq : sequences) {
-        CheckTokenIds(seq.input_ids);
-        batches.emplace_back(seq.input_ids.size(0), seq.kv_len, std::move(seq.blocks),
-                             seq.is_decode, seq.req_id, seq.need_sample);
-    }
-    batch_ = std::make_shared<Batch>(std::move(batches));
-    if (sequences.empty()) return;
-
-    // 手动传入的分散 ID 只在构造时拼接一次。KV 页始终留在块池所在设备。
-    const auto device = sequences.front().input_ids.device();
-    const auto& offsets = cu_seqlens_q();
-    input_ids_ = Tensor({offsets.back()}, Dtype::kInt32, device);
-    for (std::size_t i = 0; i < sequences.size(); ++i) {
-        const auto& ids = sequences[i].input_ids;
-        input_ids_.narrow(0, offsets[i], ids.size(0)).copy_(ids.to(device));
-    }
-}
-
 const std::vector<ModelInputItem>& ModelInput::batches() const noexcept {
     return batch_->batches_;
 }
@@ -147,9 +126,6 @@ Device ModelInput::kv_cache_device() const noexcept {
 }
 const std::vector<void*>& ModelInput::block_addresses() const noexcept {
     return batch_->blocks_.addresses;
-}
-const std::vector<std::size_t>& ModelInput::block_starts() const noexcept {
-    return batch_->block_starts_;
 }
 
 void ModelInput::validate_ids(std::size_t context_length) const {

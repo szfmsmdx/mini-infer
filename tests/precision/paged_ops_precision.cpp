@@ -79,13 +79,13 @@ json PagedAttention(Device device, int heads, int kv_heads, int decode_rows, Dty
     const auto second = blocks.block_table(blocks.allocate_block(1).value(), 0);
     const Tensor prefix_k = Matrix(5, 3, device, kv_dim).to(cache_dtype);
     const Tensor prefix_v = Matrix(5, 5, device, kv_dim).to(cache_dtype);
-    const ModelInput prefix({{Tensor({5}, Dtype::kInt32, device), 0, first, false}});
+    const ModelInput prefix({{5, 0, first, false}}, Tensor({5}, Dtype::kInt32, device));
     const auto prefix_q = Matrix(5, 3, device, q_dim).to(cache_dtype);
     paged_causal_attention(prefix_q, prefix_k, prefix_v, heads, prefix, layer);
 
-    const ModelInput input({{Tensor({decode_rows}, Dtype::kInt32, device), 5, first, true},
-                            {Tensor({3}, Dtype::kInt32, device), 0, second, false}});
     const int rows = decode_rows + 3;
+    const ModelInput input({{static_cast<std::size_t>(decode_rows), 5, first, true}, {3, 0, second, false}},
+                           Tensor({rows}, Dtype::kInt32, device));
     auto q = Matrix(rows, 7, device, q_dim).to(dtype);
     auto k = Matrix(rows, 11, device, kv_dim).to(dtype);
     auto v = Matrix(rows, 13, device, kv_dim).to(dtype);
@@ -142,17 +142,17 @@ json SplitKVDecode(Device device, Dtype dtype, int rows, std::size_t history, Dt
     const auto prefix_k = Matrix(kBlockSize, 3, device, kv_dim).to(cache_dtype);
     const auto prefix_v = Matrix(kBlockSize, 5, device, kv_dim).to(cache_dtype);
     const KVBlockTable prefix_page{pages.dtype, {pages.addresses[0]}, pages.device};
-    const ModelInput prefix({{Tensor({kBlockSize}, Dtype::kInt32, device), 0, prefix_page, false}});
+    const ModelInput prefix({{kBlockSize, 0, prefix_page, false}}, Tensor({kBlockSize}, Dtype::kInt32, device));
     paged_causal_attention(Matrix(kBlockSize, 7, device, q_dim).to(cache_dtype), prefix_k, prefix_v, heads, prefix, 0);
-    const Tensor ids({1}, Dtype::kInt32, device);
-    std::vector<ModelInput::Sequence> batch;
+    std::vector<ModelInputItem> batch;
+    batch.reserve(rows);
     for (int i = 0; i < rows; ++i) {
         const auto kv_len = i == 0 ? history : 0;
         KVBlockTable table{pages.dtype, std::vector<void*>(kv_len / kBlockSize, pages.addresses[0]), pages.device};
         table.addresses.push_back(pages.addresses[i + 1]);
-        batch.push_back({ids, kv_len, std::move(table), true});
+        batch.emplace_back(1, kv_len, std::move(table), true);
     }
-    const ModelInput input(std::move(batch));
+    const ModelInput input(std::move(batch), Tensor({rows}, Dtype::kInt32, device));
 
     auto q = Matrix(rows, 7, device, q_dim).to(dtype);
     auto k = Matrix(rows, 11, device, kv_dim).to(dtype);
@@ -202,7 +202,8 @@ json PagedGPT(Device device) {
     std::vector<float> logits;
     int start = 0;
     for (int count : {4, 1, 1}) {
-        const ModelInput input({{tokens.narrow(0, start, count), static_cast<std::size_t>(start), pages, start != 0}});
+        const auto chunk = tokens.narrow(0, start, count);
+        const ModelInput input({{chunk.numel(), static_cast<std::size_t>(start), pages, start != 0}}, chunk);
         const Tensor output = model.forward(input, false);
         if (output.dtype() != config.dtype || output.device() != device || output.shape() != std::vector<int>{count, config.vocab_size}) {
             throw std::runtime_error("paged GPT logits metadata mismatch");

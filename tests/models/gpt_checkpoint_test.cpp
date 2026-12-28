@@ -203,7 +203,8 @@ void CheckLlamaTrainingStep(const ModelConfig& config, const InferenceConfig& in
     BlockManagerConfig pool(inference_config, model->config(), 0);
     pool.budget_bytes = pool.block_stride_bytes();
     BlockManager blocks(pool);
-    const ModelInput input({{input_ids, 0, blocks.block_table(blocks.allocate_block(1).value(), 0), false}});
+    const auto pages = blocks.block_table(blocks.allocate_block(1).value(), 0);
+    const ModelInput input({{input_ids.numel(), 0, pages, false}}, input_ids);
     auto loss = cross_entropy(model->forward(input, false), targets);
     const auto host_loss = loss.detach().to(Device::kCPU);
     Check(std::isfinite(*static_cast<const float*>(host_loss.data_ptr())), "Converted Llama training loss must be finite");
@@ -257,15 +258,15 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     const auto full_pages = blocks.block_table(blocks.allocate_block(2).value(), 0);
     const auto split_pages = blocks.block_table(blocks.allocate_block(2).value(), 0);
     const std::int32_t ids[] = {1, 7, 2, 5, 3};
+    const Tensor tokens(ids, {5}, Dtype::kInt32, kLoadDevice);
     const auto input = [&](int start, int count, const KVBlockTable& pages) {
-        return ModelInput({{Tensor(ids + start, {count}, Dtype::kInt32, kLoadDevice),
-                            static_cast<std::size_t>(start), pages, start != 0}});
+        const auto chunk = tokens.narrow(0, start, count);
+        return ModelInput({{chunk.numel(), static_cast<std::size_t>(start), pages, start != 0}}, chunk);
     };
     const auto model_config = LoadModelConfig(directory / "config.json");
     if (dtype == Dtype::kBFloat16) {
         // 用同一段 token 错开一位做下一词预测，训练副本不影响后面的推理对照。
-        const Tensor targets(ids + 1, {4}, Dtype::kInt32, kLoadDevice);
-        CheckLlamaTrainingStep(*model_config, inference_config, Tensor(ids, {4}, Dtype::kInt32, kLoadDevice), targets);
+        CheckLlamaTrainingStep(*model_config, inference_config, tokens.narrow(0, 0, 4), tokens.narrow(0, 1, 4));
     }
 
     Tensor direct({1, config.vocab_size}, Dtype::kFloat32, kLoadDevice);
@@ -663,14 +664,14 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
     BlockManager blocks(block_manager_config);
     // 与 Scheduler 一样在 CPU 组批，CUDA 上由 Worker 上传整批 ID。
     const std::int32_t ids[] = {2, 3, 5, 7, 11, 13, 17, 19};
-    const ModelInput::Sequence a{Tensor(ids, {3}, Dtype::kInt32), 0,
-                                 blocks.block_table(blocks.allocate_block(1).value(), 0), false, 42, false};
-    const ModelInput::Sequence b{Tensor(ids + 3, {5}, Dtype::kInt32), 0,
-                                 blocks.block_table(blocks.allocate_block(2).value(), 0), false, 17, true};
-    const ModelInput input({a, b});
-    const auto original_ids = input.input_ids();
+    const Tensor original_ids(ids, {8}, Dtype::kInt32);
+    const auto a_ids = original_ids.narrow(0, 0, 3);
+    const auto b_ids = original_ids.narrow(0, 3, 5);
+    const ModelInputItem a{a_ids.numel(), 0, blocks.block_table(blocks.allocate_block(1).value(), 0), false, 42, false};
+    const ModelInputItem b{b_ids.numel(), 0, blocks.block_table(blocks.allocate_block(2).value(), 0), false, 17, true};
+    const ModelInput input({a, b}, original_ids);
     const auto original_version = original_ids.version();
-    Check(original_ids.device() == Device::kCPU, "Worker must receive CPU input IDs");
+    Check(input.input_ids().device() == Device::kCPU, "Worker must receive CPU input IDs");
     const auto batch = worker.execute(input);
     const auto& packed = input.input_ids();
     Check(packed.device() == Device::kCPU && packed.data_ptr() == original_ids.data_ptr() &&
@@ -683,9 +684,8 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
     Check(!batch.batches[0].sample_token && batch.batches[1].sample_token.has_value(),
           "only the second request asked for a token");
 
-    const auto check_last_row = [&](ModelInput::Sequence sequence, const ModelOutputItem& output) {
-        sequence.input_ids = sequence.input_ids.to(kLoadDevice);
-        const ModelInput request({sequence});
+    const auto check_last_row = [&](const ModelInputItem& item, const Tensor& tokens, const ModelOutputItem& output) {
+        const ModelInput request({item}, tokens.to(kLoadDevice));
         Tensor direct({1, config.vocab_size}, Dtype::kFloat32, kLoadDevice);
         const auto projected = reference.forward(request, true, &direct);
         Check(projected.data_ptr() == direct.data_ptr(), "GPT must return the supplied logits buffer");
@@ -708,23 +708,23 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
             Check(std::abs(values[i] - scores[i]) <= 1e-5f + 1e-4f * std::abs(scores[i]),
                   "batched Worker logits differ from the last row of the single-request forward");
         }
-        if (sequence.need_sample) {
+        if (item.need_sample()) {
             const auto* best = std::max_element(scores, scores + expected.numel());
             Check(output.sample_token.value() == best - scores, "Worker returned the wrong greedy token");
         }
     };
-    check_last_row(a, batch.batches[0]);
-    check_last_row(b, batch.batches[1]);
+    check_last_row(a, a_ids, batch.batches[0]);
+    check_last_row(b, b_ids, batch.batches[1]);
 
     const auto version = batch.batches[0].logits.version();
-    const auto no_sample = worker.execute(ModelInput({a}));
+    const auto no_sample = worker.execute(ModelInput({a}, a_ids));
     Check(no_sample.batches.size() == 1 && no_sample.batches[0].req_id == 42 && !no_sample.batches[0].sample_token,
           "a batch without sampling must still return its request");
     Check(no_sample.batches[0].logits.data_ptr() == batch.batches[0].logits.data_ptr(),
           "successive Worker calls must reuse logits slot zero");
     Check(batch.batches[0].logits.version() == version + 1,
           "writing the next batch must invalidate previous logits views exactly once");
-    check_last_row(a, no_sample.batches[0]);
+    check_last_row(a, a_ids, no_sample.batches[0]);
 
     // 别名改变了实际存储的元素宽度。Worker 必须在按 Int32 上传前拒绝它。
     auto alias = input.input_ids();
@@ -814,7 +814,7 @@ void TestModelRoundTrip(const fs::path& path) {
         BlockManager blocks(block_manager_config);
         const auto pages = blocks.allocate_block(page_count);
         Check(pages.has_value(), "allocate checkpoint prefill pages");
-        return lm.forward(ModelInput({{prompt.to(device), 0, blocks.block_table(*pages, 0), false}}), false);
+        return lm.forward(ModelInput({{prompt.numel(), 0, blocks.block_table(*pages, 0), false}}, prompt.to(device)), false);
     };
     const Tensor logits = prefill(dynamic_cast<CausalLM&>(*restored), kLoadDevice);
     const Tensor reference = prefill(model, Device::kCPU);

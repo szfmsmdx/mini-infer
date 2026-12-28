@@ -49,18 +49,7 @@ private:
 
 class ModelInput {
 public:
-    // 手动组批时允许各段来自不同设备或非连续视图。构造完成后不保留这些句柄。
-    struct Sequence {
-        Tensor input_ids;
-        std::size_t kv_len;
-        KVBlockTable blocks;
-        bool is_decode;
-        std::optional<std::size_t> req_id = std::nullopt;
-        bool need_sample = false;
-    };
-
-    explicit ModelInput(std::vector<Sequence> sequences);
-    // ID 已按请求顺序连续排列。接管整批 Tensor，避免拆成视图后再拼接。
+    // input_ids 按请求顺序连续存放整批 Int32 ID，长度等于各请求本轮 token 数之和。
     ModelInput(std::vector<ModelInputItem> batches, Tensor input_ids);
 
     // 第 i 条请求的 ID 在 [cu_seqlens_q()[i], cu_seqlens_q()[i + 1])。
@@ -79,9 +68,9 @@ public:
     Dtype kv_cache_dtype() const noexcept;
     Device kv_cache_device() const noexcept;
     const std::vector<void*>& block_addresses() const noexcept;
-    const std::vector<std::size_t>& block_starts() const noexcept;
-    // 同一步的各层共用页表。校验后返回每块容量；设备指针只在本批次内有效。
+    // 校验后返回每块容量。
     std::size_t validate_blocks(bool record_grad) const;
+    // 返回整批 KV 页地址和各 token 所属请求的页表起点，指针仅在本批次内有效。
     std::pair<void* const*, const std::size_t*> block_tables(Device device) const;
     // 非零仅用于 Worker 的无 KV 试跑；给分页后端计算页表大小。
     std::size_t profile_block_size() const noexcept { return profile_block_size_; }

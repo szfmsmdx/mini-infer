@@ -61,8 +61,7 @@ public:
     BlockManager& operator=(const BlockManager&) = delete;
 
     std::size_t block_size() const noexcept;
-    Device device() const noexcept { return device_; }
-    // 按块表顺序返回请求持有的 KV 块地址及其元素类型。
+    // 按块表顺序返回请求持有的 KV 块地址、元素类型和所在设备。
     KVBlockTable block_table(const std::vector<BlockId>& block_ids, std::size_t kv_len) const;
     std::size_t num_blocks() const noexcept;
     std::size_t num_free_blocks() const noexcept;
