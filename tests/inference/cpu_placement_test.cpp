@@ -1,16 +1,72 @@
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <map>
+#include <omp.h>
+#include <sched.h>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <omp.h>
-#include <sched.h>
 
 #include "inference/cpu_placement.h"
 
 namespace {
+
+namespace fs = std::filesystem;
+
+void CheckTopology(const fs::path& root) {
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    for (int cpu = 0; cpu < 8; ++cpu) {
+        CPU_SET(cpu, &allowed);
+        const auto path = root / "devices/system/cpu" / ("cpu" + std::to_string(cpu));
+        fs::create_directories(path / "topology");
+        fs::create_directories(path / "cache/index0");
+        std::ofstream(path / "topology/thread_siblings_list") << (cpu < 2 ? "0-1" : std::to_string(cpu));
+        std::ofstream(path / "topology/physical_package_id") << (cpu < 5 ? 1 : 0);
+        std::ofstream(path / "cache/index0/level") << 3;
+        std::ofstream(path / "cache/index0/shared_cpu_list") << (cpu < 3 ? "0-2" : cpu < 5 ? "3-4"
+                                                                                           : "5-7");
+    }
+    const auto check = [&](const std::vector<int>& expected) {
+        if (mtensor::ReadCpuTopology(allowed, root.string()).preferred != expected) {
+            throw std::runtime_error("Unexpected default CPU order");
+        }
+    };
+    // 最大 L3 在较小的插槽。默认取另一插槽的两个 L3，显式配置仍可跨插槽、使用 SMT。
+    check({0, 2, 3, 4});
+    const auto all = mtensor::ReadCpuTopology(allowed, root.string()).cpus;
+    if (all != std::vector<int>{5, 6, 7, 0, 2, 3, 4, 1}) throw std::runtime_error("Unexpected explicit CPU order");
+    CPU_CLR(0, &allowed);
+    CPU_CLR(4, &allowed);
+    check({1, 2, 3});
+    CPU_CLR(3, &allowed);
+    check({5, 6, 7});
+    CPU_SET(3, &allowed);
+    CPU_SET(4, &allowed);
+
+    const auto devices = root / "bus/event_source/devices";
+    fs::create_directories(devices / "cpu_core");
+    fs::create_directories(devices / "cpu_atom");
+    std::ofstream(devices / "cpu_core/cpus") << "0-2,4\n";
+    std::ofstream(devices / "cpu_atom/cpus") << "3,5-7\n";
+    check({1, 2, 4});
+    // 分类冲突、缺失或格式错误时不排除任何可见核。
+    for (const auto* invalid : {"2-3,5-7", "3,5-6", "3,7-5"}) {
+        std::ofstream(devices / "cpu_atom/cpus") << invalid;
+        check({1, 2, 3, 4});
+    }
+    fs::remove(devices / "cpu_atom/cpus");
+    fs::remove(root / "devices/system/cpu/cpu2/topology/physical_package_id");
+    check({5, 6, 7, 1, 2, 3, 4});
+    std::ofstream(devices / "cpu_atom/cpus") << "3,5-7";
+    CPU_CLR(1, &allowed);
+    CPU_CLR(2, &allowed);
+    CPU_CLR(4, &allowed);
+    check({5, 6, 7});
+}
 
 std::vector<int> CheckTeam(int threads, const cpu_set_t& allowed, bool compact) {
     std::vector<int> cpus(threads, -1);
@@ -31,44 +87,39 @@ std::vector<int> CheckTeam(int threads, const cpu_set_t& allowed, bool compact) 
 } // namespace
 
 int main(int argc, char** argv) try {
+    const std::string mode = argc == 1 ? "auto" : argv[1];
+    if (mode == "topology") {
+        char root[] = "/tmp/mini-infer-cpu-XXXXXX";
+        if (!mkdtemp(root)) return 1;
+        try {
+            CheckTopology(root);
+        } catch (...) {
+            fs::remove_all(root);
+            throw;
+        }
+        fs::remove_all(root);
+        return 0;
+    }
     cpu_set_t allowed;
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return 77;
-    std::vector<std::string> core(CPU_SETSIZE), cache(CPU_SETSIZE);
-    std::map<std::string, std::set<std::string>> domains;
-    std::set<std::string> cores;
-    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-        if (!CPU_ISSET(cpu, &allowed)) continue;
-        const auto path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
-        if (!(std::ifstream(path + "/topology/thread_siblings_list") >> core[cpu])) return 77;
-        cores.insert(core[cpu]);
-        for (int index = 0;; ++index) {
-            const auto entry = path + "/cache/index" + std::to_string(index);
-            int level;
-            if (!(std::ifstream(entry + "/level") >> level)) return 77;
-            if (level != 3) continue;
-            if (!(std::ifstream(entry + "/shared_cpu_list") >> cache[cpu])) return 77;
-            domains[cache[cpu]].insert(core[cpu]);
-            break;
-        }
-    }
-    if (cores.size() < 2 || omp_get_thread_limit() < 2) return 77;
-    const std::string mode = argc == 1 ? "auto" : argv[1];
+    const auto topology = mtensor::ReadCpuTopology(allowed, "/sys");
+    if (topology.preferred.empty() || omp_get_thread_limit() < 2) return 77;
     const int before = omp_get_max_threads();
-    const int expected = mode == "auto" ? static_cast<int>(cores.size() - cores.size() / 4) : 2;
+    const auto& order = mode == "auto" ? topology.preferred : topology.cpus;
+    const int expected = mode == "auto" ? static_cast<int>(order.size()) : 2;
     struct Interrupted {};
     try {
         mtensor::ScopedCpuPlacement scope;
         if (omp_get_max_threads() != expected) throw std::runtime_error("Unexpected thread budget");
         const auto cpus = CheckTeam(expected, allowed, mode != "inherit");
         if (mode != "inherit") {
+            if (!std::is_permutation(cpus.begin(), cpus.end(), order.begin())) throw std::runtime_error("Unexpected worker placement");
             std::set<std::string> used;
             for (const auto cpu : cpus) {
-                if (!used.insert(core[cpu]).second) throw std::runtime_error("SMT used before distinct cores");
-            }
-            for (const auto& domain : domains) {
-                if (domain.second.size() < cpus.size()) continue;
-                for (const auto cpu : cpus) {
-                    if (cache[cpu] != cache[cpus.front()]) throw std::runtime_error("Unnecessary L3 split");
+                std::string core;
+                const auto path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+                if (!(std::ifstream(path + "/topology/thread_siblings_list") >> core) || !used.insert(core).second) {
+                    throw std::runtime_error("Expected distinct physical cores");
                 }
             }
         }

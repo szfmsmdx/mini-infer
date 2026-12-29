@@ -48,6 +48,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_include_directories(cpu_placement_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
         set(placement_env ${CMAKE_COMMAND} -E env --unset=OMP_NUM_THREADS --unset=OMP_PLACES --unset=OMP_PROC_BIND
             --unset=GOMP_CPU_AFFINITY --unset=KMP_AFFINITY --unset=KMP_HW_SUBSET --unset=OMP_THREAD_LIMIT OMP_DYNAMIC=false)
+        add_test(NAME cpu_placement_topology COMMAND cpu_placement_test topology)
         add_test(NAME cpu_placement_auto COMMAND ${placement_env} $<TARGET_FILE:cpu_placement_test>)
         add_test(NAME cpu_placement_explicit COMMAND ${placement_env} OMP_NUM_THREADS=2 $<TARGET_FILE:cpu_placement_test> explicit)
         add_test(NAME cpu_placement_inherit COMMAND ${placement_env} OMP_PROC_BIND=false OMP_NUM_THREADS=2 $<TARGET_FILE:cpu_placement_test> inherit)
