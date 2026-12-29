@@ -144,6 +144,7 @@ add_library(mini_infer STATIC
     src/inference/block_manager.cpp
     src/inference/buffer_manager.cpp
     src/inference/cache_manager.cpp
+    src/inference/cpu_placement.cpp
     src/inference/engine.cpp
     src/inference/model_input.cpp
     src/inference/request.cpp
