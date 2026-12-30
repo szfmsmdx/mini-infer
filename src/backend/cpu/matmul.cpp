@@ -125,6 +125,70 @@ __attribute__((target("avx,f16c"))) void MatmulF16C(const Float16* a, const Floa
 #endif
 
 #ifdef MINI_INFER_X86_AVX2
+#ifdef MINI_INFER_X86_BF16
+constexpr int kBF16Vector = 32;
+// VDPBF16PS 会把次正规输入和结果清零。非零操作数的绝对值均 >= 2^-56 时，
+// 每个 BF16 值都是 2^-63 的整数倍，乘积及相消后的和都不会落入 FP32 次正规区。
+constexpr unsigned kTinyBF16 = (127 - 56) << 7;
+
+// 返回首个含极小值的行号，未找到时返回 rows。仅用于 K 连续且长度为 32 倍数的投影。
+__attribute__((target("avx512f,avx512bw"))) int FirstTinyBF16Row(const BFloat16* data, int rows,
+                                                                 std::size_t k, std::size_t stride) {
+    for (int i = 0; i < rows; ++i) {
+        const auto* row = data + i * stride;
+        for (std::size_t p = 0; p < k; p += kBF16Vector) {
+            const auto bits = _mm512_loadu_si512(row + p);
+            const auto mag = _mm512_and_si512(bits, _mm512_set1_epi16(0x7fff));
+            // ±0 的绝对值编码减 1 后回绕为 0xffff，不会被判为极小值。
+            const auto minus_one = _mm512_sub_epi16(mag, _mm512_set1_epi16(1));
+            if (_mm512_cmplt_epu16_mask(minus_one, _mm512_set1_epi16(kTinyBF16 - 1))) return i;
+        }
+    }
+    return rows;
+}
+
+float DotBF16(const BFloat16* x, const BFloat16* w, std::size_t k) {
+    float value = 0;
+    for (std::size_t p = 0; p < k; ++p) value += cpu::Load(x[p]) * cpu::Load(w[p]);
+    return value;
+}
+
+// 直接读 BF16 行。每个向量将 32 对元素累加到 16 个 FP32 lane，多行复用同一段权重。
+template <int Rows, typename Out>
+__attribute__((target("avx512f,avx512bf16"))) void ProjectBF16Tile(
+    const BFloat16* x, const BFloat16* w, Out* output, std::size_t k, std::size_t n,
+    std::size_t x_stride, std::size_t w_stride, int width) {
+    // 单行或双行时沿 K 交替累加两组，缩短点积的依赖链。
+    constexpr int groups = Rows <= 2 ? 2 : 1;
+    for (int j = 0; j < width; ++j) {
+        const auto* weight = w + j * w_stride;
+        __m512 sums[Rows][groups] = {};
+        for (std::size_t p = 0; p < k; p += groups * kBF16Vector) {
+            for (int g = 0; g < groups; ++g) {
+                const auto offset = p + g * kBF16Vector;
+                if (offset >= k) break;
+                const auto rhs = reinterpret_cast<__m512bh>(_mm512_loadu_si512(weight + offset));
+                for (int r = 0; r < Rows; ++r) {
+                    const auto lhs = reinterpret_cast<__m512bh>(_mm512_loadu_si512(x + r * x_stride + offset));
+                    sums[r][g] = _mm512_dpbf16_ps(sums[r][g], lhs, rhs);
+                }
+            }
+        }
+        // 在处理舍入和溢出分支前完成归约，避免把整组向量暂存到栈上。
+        float values[Rows];
+        for (int r = 0; r < Rows; ++r) {
+            auto sum = sums[r][0];
+            if constexpr (groups == 2) sum = _mm512_add_ps(sum, sums[r][1]);
+            values[r] = _mm512_reduce_add_ps(sum);
+        }
+        for (int r = 0; r < Rows; ++r) {
+            if (!std::isfinite(values[r])) values[r] = DotBF16(x + r * x_stride, weight, k);
+            output[r * n + j] = cpu::Store<Out>(values[r]);
+        }
+    }
+}
+#endif
+
 // 临时激活的每一行都从 AVX2 向量边界开始，点积只读前 K 个元素。
 constexpr std::size_t kVectorFloats = 8;
 std::size_t ProjectionStride(std::size_t k) {
@@ -140,10 +204,9 @@ __declspec(noinline)
 __attribute__((target("avx2")))
 #endif
 void
-ProjectBF16AVX2(const float* x, const BFloat16* w, Out* output,
-                std::size_t k, std::size_t n, std::size_t w_stride, int width) {
+ProjectBF16Tile(const float* x, const BFloat16* w, Out* output,
+                std::size_t k, std::size_t n, std::size_t input_stride, std::size_t w_stride, int width) {
     constexpr int groups = 8 / Rows;
-    const auto input_stride = ProjectionStride(k);
     for (int j = 0; j < width; ++j) {
         const auto* weight = w + j * w_stride;
         __m256 sums[Rows][groups] = {};
@@ -184,29 +247,41 @@ ProjectBF16AVX2(const float* x, const BFloat16* w, Out* output,
 }
 
 // 在线程分到的矩形内按列分块，使相邻行组复用同一段权重。
-template <typename Out>
-void ProjectBF16Block(const float* x, const BFloat16* w, Out* output, int rows, int columns,
-                      std::size_t k, std::size_t n, std::size_t w_stride) {
+template <typename Input, typename Out>
+void ProjectBF16Block(const Input* x, const BFloat16* w, Out* output, int rows, int columns,
+                      std::size_t k, std::size_t n, std::size_t input_stride, std::size_t w_stride) {
     constexpr int tile_columns = 32;
-    const auto input_stride = ProjectionStride(k);
     for (int j = 0; j < columns;) {
-        const int width = std::min(tile_columns, columns - j);
+        int width = std::min(tile_columns, columns - j);
         const auto* weight = w + j * w_stride;
+#ifdef MINI_INFER_X86_BF16
+        if constexpr (std::is_same_v<Input, BFloat16>) {
+            // 各线程只检查自己的权重。先算连续的正常列，仅极小值所在列按原顺序累加。
+            width = FirstTinyBF16Row(weight, width, k, w_stride);
+            if (width == 0) {
+                for (int i = 0; i < rows; ++i) {
+                    output[i * n + j] = cpu::Store<Out>(DotBF16(x + i * input_stride, weight, k));
+                }
+                ++j;
+                continue;
+            }
+        }
+#endif
         for (int i = 0; i < rows;) {
             const auto* src = x + i * input_stride;
             auto* dst = output + i * n + j;
             const int left = rows - i;
             if (left >= 8) {
-                ProjectBF16AVX2<8>(src, weight, dst, k, n, w_stride, width);
+                ProjectBF16Tile<8>(src, weight, dst, k, n, input_stride, w_stride, width);
                 i += 8;
             } else if (left >= 4) {
-                ProjectBF16AVX2<4>(src, weight, dst, k, n, w_stride, width);
+                ProjectBF16Tile<4>(src, weight, dst, k, n, input_stride, w_stride, width);
                 i += 4;
             } else if (left >= 2) {
-                ProjectBF16AVX2<2>(src, weight, dst, k, n, w_stride, width);
+                ProjectBF16Tile<2>(src, weight, dst, k, n, input_stride, w_stride, width);
                 i += 2;
             } else {
-                ProjectBF16AVX2<1>(src, weight, dst, k, n, w_stride, width);
+                ProjectBF16Tile<1>(src, weight, dst, k, n, input_stride, w_stride, width);
                 ++i;
             }
         }
@@ -218,20 +293,31 @@ void ProjectBF16Block(const float* x, const BFloat16* w, Out* output, int rows, 
 template <typename Out>
 void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
                     int m, int k, int n, std::size_t x_stride, std::size_t w_stride) {
-    // 分批展开激活，长序列也只需至多 128 行 FP32 临时空间。
+    // 原生点积直接读取输入，K 有尾项或输入有极小值时保留 AVX2 路径。
+#ifdef MINI_INFER_X86_BF16
+    const bool native = k % kBF16Vector == 0 && cpu::HasAVX512BF16() && FirstTinyBF16Row(x, m, k, x_stride) == m;
+#else
+    constexpr bool native = false;
+#endif
     const int rows = std::min(m, 128);
     const auto input_stride = ProjectionStride(k);
     const auto elements = rows * input_stride;
     const auto capacity = elements + kVectorFloats - 1;
-    std::unique_ptr<float[]> storage(new float[capacity]);
-    void* start = storage.get();
-    auto bytes = capacity * sizeof(float);
-    auto* input = static_cast<float*>(std::align(kVectorFloats * sizeof(float), elements * sizeof(float), start, bytes));
+    std::unique_ptr<float[]> storage;
+    float* input = nullptr;
+    if (!native) {
+        storage.reset(new float[capacity]);
+        void* start = storage.get();
+        auto bytes = capacity * sizeof(float);
+        input = static_cast<float*>(std::align(kVectorFloats * sizeof(float), elements * sizeof(float), start, bytes));
+    }
     for (int first = 0; first < m;) {
         const int count = std::min(rows, m - first);
-        for (int i = 0; i < count; ++i) {
-            const auto* row = x + (first + i) * x_stride;
-            std::transform(row, row + k, input + i * input_stride, cpu::Load<BFloat16>);
+        if (!native) {
+            for (int i = 0; i < count; ++i) {
+                const auto* row = x + (first + i) * x_stride;
+                std::transform(row, row + k, input + i * input_stride, cpu::Load<BFloat16>);
+            }
         }
         const auto work = static_cast<std::size_t>(count) * n * k;
         const int threads = cpu::ParallelThreads(work, cpu::kMinParallelMultiplyAdds);
@@ -254,8 +340,14 @@ void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
             const int col = split_rows ? 0 : begin;
             const int height = split_rows ? std::min(count - row, length * 8) : count;
             const int width = split_rows ? n : length;
-            ProjectBF16Block(input + row * input_stride, w + col * w_stride,
-                             output + static_cast<std::size_t>(first + row) * n + col, height, width, k, n, w_stride);
+            const auto* weight = w + col * w_stride;
+            auto* dst = output + static_cast<std::size_t>(first + row) * n + col;
+#ifdef MINI_INFER_X86_BF16
+            if (native) {
+                return ProjectBF16Block(x + (first + row) * x_stride, weight, dst, height, width, k, n, x_stride, w_stride);
+            }
+#endif
+            ProjectBF16Block(input + row * input_stride, weight, dst, height, width, k, n, input_stride, w_stride);
         };
         if (parts == 1) {
             project(0);
@@ -276,15 +368,12 @@ void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
 #endif
 
 #ifdef MINI_INFER_X86_BF16
-// 任一输入含有 0 < |x| < 2^-56 的元素时，整次矩阵乘法回退到标量路径。
+// 非按行投影的通用布局仍按整个矩阵决定是否回退。
 bool HasTinyBF16(const BFloat16* data, int rows, int cols, StrideView stride) {
-    // VDPBF16PS 会把次正规输入和结果清零。非零操作数的绝对值均 >= 2^-56 时，
-    // 每个 BF16 值都是 2^-63 的整数倍，乘积及相消后的和都不会落入 FP32 次正规区。
-    constexpr unsigned threshold = (127 - 56) << 7;
     for (int i = 0; i < rows; ++i) {
         for (int j = 0; j < cols; ++j) {
             const auto bits = data[i * stride[0] + j * stride[1]].bits & 0x7fffu;
-            if (bits != 0 && bits < threshold) return true;
+            if (bits != 0 && bits < kTinyBF16) return true;
         }
     }
     return false;
@@ -332,8 +421,8 @@ __attribute__((target("avx512f,avx512bf16"))) void MatmulAVX512(const BFloat16* 
 //   ├─ AVX + F16C   → MatmulF16C（8 列）
 //   └─ 其余情况     → 标量计算
 // MatmulFloat<BFloat16>
-//   ├─ 大批量或不适合按行投影时，优先使用通过极小值检查的 AVX-512 BF16
-//   ├─ 两侧 K 维连续且支持 AVX2 → MatmulBF16Rows
+//   ├─ 适合按行投影且支持 AVX2 → MatmulBF16Rows，可按线程预算并行
+//   ├─ 其余布局通过极小值检查且支持 AVX-512 BF16 → MatmulAVX512
 //   └─ 其余情况     → 标量计算
 template <typename T, typename Out>
 void MatmulFloat(const void* a, const void* b, Out* result, int m, int k, int n,
@@ -352,7 +441,7 @@ void MatmulFloat(const void* a, const void* b, Out* result, int m, int k, int n,
         const bool by_rows = k >= 8 && a_stride[1] == 1 && b_stride[0] == 1 &&
                              b_stride[1] >= static_cast<std::size_t>(k) && cpu::HasAVX2();
 #ifdef MINI_INFER_X86_BF16
-        if ((m > 8 || !by_rows) && cpu::HasAVX512BF16() &&
+        if (!by_rows && cpu::HasAVX512BF16() &&
             !HasTinyBF16(lhs, m, k, a_stride) && !HasTinyBF16(rhs, k, n, b_stride)) {
             return MatmulAVX512(lhs, rhs, result, m, k, n, a_stride, b_stride);
         }

@@ -160,7 +160,7 @@ void CheckBF16Projection(int m, int k, int n, int offset = 0, int padding = 2) {
 }
 
 void CheckTinyBF16CPU() {
-    // 回退按整个矩阵决定。检查次正规结果时，两个输入都必须是正规数。
+    // 检查次正规结果时，两个输入都必须是正规数。
     const auto check = [](std::uint16_t a, std::uint16_t b, std::uint16_t expected, const char* message) {
         const Tensor x(&a, {1, 1}, Dtype::kBFloat16);
         const Tensor y(&b, {1, 1}, Dtype::kBFloat16);
@@ -192,6 +192,29 @@ void CheckTinyBF16CPU() {
     const auto* scores = static_cast<const float*>(storage.data_ptr());
     for (int i = 0; i < (m + 1) * n; ++i) {
         if (scores[i] != (i < m * n ? 0 : 42)) throw std::runtime_error("BF16 projection overflow or out-of-bounds write");
+    }
+}
+
+void CheckBF16ProjectionFallback() {
+    // K 有三个 32 元素块。中间两列含极小权重，前后两列仍须算到最后一个元素。
+    constexpr int k = 96;
+    std::uint16_t x[k] = {0x7f00u, 0x3f00u};
+    std::fill(x + 2, x + k, EncodeBFloat16(1));
+    std::uint16_t w[4][k] = {{}, {0x0001u}, {0, 0x0080u}, {}};
+    w[0][k - 1] = EncodeBFloat16(1);
+    w[3][k - 1] = EncodeBFloat16(2);
+    // 同一 lane 的两个最大值相加会溢出，按原顺序累加则先抵消，再得到 2。
+    w[3][2] = w[3][34] = 0x7f7fu;
+    w[3][4] = w[3][36] = 0xff7fu;
+    const Tensor input(x, {1, k}, Dtype::kBFloat16);
+    const Tensor weight(w, {4, k}, Dtype::kBFloat16);
+    const std::uint16_t expected[] = {EncodeBFloat16(1), EncodeBFloat16(0.015625f), 0x0040u, EncodeBFloat16(2)};
+    // 广播覆盖 8 行和尾行；交换操作数后极小值位于激活中。
+    for (const auto& out : {input.broadcast({9, k}).matmul(weight.transpose(0, 1)), weight.matmul(input.transpose(0, 1))}) {
+        const auto* values = static_cast<const std::uint16_t*>(out.data_ptr());
+        for (std::size_t i = 0; i < out.numel(); ++i) {
+            if (values[i] != expected[i % 4]) throw std::runtime_error("BF16 projection fallback changed the dot product");
+        }
     }
 }
 
@@ -398,12 +421,13 @@ int main() {
             // 宽输出按列分工：单行、跨 128 行缓冲区，均有非对齐的末列。
             CheckBF16Projection(1, 579, 193, 1);
             CheckBF16Projection(129, 131, 193, 1);
-            // 8 行以内仍走 AVX2，宽投影覆盖多线程动态分块和末尾余列。
+            // K 有尾项，仍走 AVX2，宽投影覆盖多线程动态分块和末尾余列。
             CheckBF16Projection(8, 513, 2049, 1);
             // 窄输出按行组分工：覆盖单列、奇数列和剩余的 4/2/1 行。
             CheckBF16Projection(119, 259, 3, 1);
             CheckBF16Projection(128, 1024, 1);
             CheckTinyBF16CPU();
+            CheckBF16ProjectionFallback();
         }
         CheckInteger<std::int8_t>(Dtype::kInt8);
         CheckInteger<std::uint8_t>(Dtype::kUInt8);
