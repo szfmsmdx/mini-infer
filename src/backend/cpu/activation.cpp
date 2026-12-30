@@ -14,7 +14,7 @@
 #include "backend/common/silu_cache.h"
 #include "backend/cpu/cpu_iteration.h"
 #include "backend/cpu/half_math.h"
-#include "backend/cpu/parallel.h"
+#include "core/runtime/parallel.h"
 #include "mini_infer/ops/elementwise.h"
 
 namespace mtensor {

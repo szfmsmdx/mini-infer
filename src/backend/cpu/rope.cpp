@@ -7,7 +7,7 @@
 #include "mini_infer/ops/position_embedding.h"
 #include "backend/common/dtype_dispatch.h"
 #include "backend/common/rope_cache.h"
-#include "backend/cpu/parallel.h"
+#include "core/runtime/parallel.h"
 #include "backend/dispatch.h"
 
 namespace mtensor {

@@ -10,7 +10,8 @@
 
 #include "ops/matmul/kernels.h"
 #include "backend/cpu/half_math.h"
-#include "backend/cpu/parallel.h"
+#include "core/runtime/cpu_info.h"
+#include "core/runtime/parallel.h"
 #include "mini_infer/ops/matmul.h"
 
 namespace mtensor {
@@ -127,6 +128,7 @@ __attribute__((target("avx,f16c"))) void MatmulF16C(const Float16* a, const Floa
 #ifdef MINI_INFER_X86_AVX2
 #ifdef MINI_INFER_X86_BF16
 constexpr int kBF16Vector = 32;
+constexpr int kBF16Tile = 4;
 // VDPBF16PS 会把次正规输入和结果清零。非零操作数的绝对值均 >= 2^-56 时，
 // 每个 BF16 值都是 2^-63 的整数倍，乘积及相消后的和都不会落入 FP32 次正规区。
 constexpr unsigned kTinyBF16 = (127 - 56) << 7;
@@ -203,7 +205,7 @@ void ProjectBF16Tile(const BFloat16* x, const BFloat16* w, Out* output, std::siz
                      std::size_t x_stride, std::size_t w_stride, int width) {
     int full = 0;
     // 4×4 块用 16 个向量累加器。每步只读 4 段输入和 4 段权重，更新 16 个点积。
-    constexpr int tile = 4;
+    constexpr int tile = kBF16Tile;
     if constexpr (Rows >= tile) {
         full = width / tile * tile;
         for (int r = 0; r < Rows && full > 0; r += tile) {
@@ -277,8 +279,8 @@ ProjectBF16Tile(const float* x, const BFloat16* w, Out* output,
 // 在线程分到的矩形内按列分块，使相邻行组复用同一段权重。
 template <typename Input, typename Out>
 void ProjectBF16Block(const Input* x, const BFloat16* w, Out* output, int rows, int columns,
-                      std::size_t k, std::size_t n, std::size_t input_stride, std::size_t w_stride) {
-    constexpr int tile_columns = 32;
+                      std::size_t k, std::size_t n, std::size_t input_stride, std::size_t w_stride,
+                      int tile_columns = 32) {
     for (int j = 0; j < columns;) {
         int width = std::min(tile_columns, columns - j);
         const auto* weight = w + j * w_stride;
@@ -317,6 +319,43 @@ void ProjectBF16Block(const Input* x, const BFloat16* w, Out* output, int rows, 
     }
 }
 
+#ifdef MINI_INFER_X86_BF16
+struct ProjectionBlocking {
+    int rows;
+    int column_parts;
+    int tile_columns;
+};
+
+// 每个任务独立算完 K。L1 尽量保留一个微块的输入和多列权重，L2 容纳整个行块。
+// 缓存不足时仍可流式读取一个微块。按完整微块分工，只有最后一份可能有尾列。
+ProjectionBlocking ChooseProjectionBlocking(int m, int k, int n, int threads, std::size_t output_bytes,
+                                            cpu::CpuCache cache) {
+    constexpr int tile = kBF16Tile;
+    const auto row_bytes = k * sizeof(BFloat16);
+    const auto fitting = [&](std::size_t capacity, int fixed, int limit) {
+        const auto reserved = fixed * row_bytes;
+        if (capacity <= reserved) return tile;
+        const auto count = (capacity - reserved) / (row_bytes + fixed * output_bytes);
+        if (count >= static_cast<std::size_t>(limit)) return limit;
+        const int aligned = static_cast<int>(count) / tile * tile;
+        return std::max(tile, aligned);
+    };
+
+    const int column_groups = 1 + (n - 1) / tile;
+    const int parts = std::min(threads, column_groups);
+    const int groups_per_part = 1 + (column_groups - 1) / parts;
+    const int columns = fitting(cache.l1_data_bytes, tile, n);
+    const int panel = tile * std::min(columns / tile, groups_per_part);
+
+    // 同时满足 L2 容量和并行度，均分完整行组，避免最后一块过小。
+    const int capacity = fitting(cache.l2_bytes, panel, m);
+    const int row_parts = std::max(1 + (m - 1) / capacity, 1 + (threads - 1) / parts);
+    if (row_parts == 1) return {m, parts, panel};
+    const int row_groups = 1 + (m - 1) / tile;
+    return {tile * (1 + (row_groups - 1) / row_parts), parts, panel};
+}
+#endif
+
 // X[M,K] @ W[N,K].T：按输出列或完整行组分工，线程独立算完每个点积。
 template <typename Out>
 void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
@@ -324,6 +363,31 @@ void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
     // 原生点积直接读取输入，K 有尾项或输入有极小值时保留 AVX2 路径。
 #ifdef MINI_INFER_X86_BF16
     const bool native = k % kBF16Vector == 0 && cpu::HasAVX512BF16() && FirstTinyBF16Row(x, m, k, x_stride) == m;
+    const auto cache = native && m >= kBF16Tile && n >= kBF16Tile ? cpu::GetCpuCache() : cpu::CpuCache{};
+    if (cache.l1_data_bytes && cache.l2_bytes) {
+        const auto work = static_cast<std::size_t>(m) * n * k;
+        const int threads = cpu::ParallelThreads(work, cpu::kMinParallelMultiplyAdds);
+        const auto blocking = ChooseProjectionBlocking(m, k, n, threads, sizeof(Out), cache);
+        const int groups = 1 + (n - 1) / kBF16Tile;
+        const int per_part = groups / blocking.column_parts;
+        const int extra = groups % blocking.column_parts;
+        const std::int64_t row_blocks = 1 + (m - 1) / blocking.rows;
+        // 列分区数等于线程数时，每个线程跨行块复用同一段权重。
+#if defined(_OPENMP) && __has_include(<omp.h>)
+#pragma omp parallel for collapse(2) schedule(static, 1) num_threads(threads) if(threads > 1)
+#endif
+        for (std::int64_t i = 0; i < row_blocks; ++i) {
+            for (int part = 0; part < blocking.column_parts; ++part) {
+                const int row = static_cast<int>(i) * blocking.rows;
+                const int col = (part * per_part + std::min(part, extra)) * kBF16Tile;
+                const int width = part + 1 == blocking.column_parts ? n - col : (per_part + (part < extra)) * kBF16Tile;
+                ProjectBF16Block(x + row * x_stride, w + col * w_stride,
+                                 output + static_cast<std::size_t>(row) * n + col,
+                                 std::min(blocking.rows, m - row), width, k, n, x_stride, w_stride, blocking.tile_columns);
+            }
+        }
+        return;
+    }
 #else
     constexpr bool native = false;
 #endif

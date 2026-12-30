@@ -427,6 +427,12 @@ int main() {
             // 宽输出按列分工：单行、跨 128 行缓冲区，均有非对齐的末列。
             CheckBF16Projection(1, 579, 193, 1);
             CheckBF16Projection(129, 131, 193, 1);
+            // 原生 BF16 分块：跨多个行块，最后一块同时有尾行、尾列和非连续行距。
+            CheckBF16Projection(137, 576, 193, 1);
+            CheckBF16Projection(35, 1536, 37, 1);
+            // 窄投影需要沿行分工，长 K 的最小 4×4 块也可能超过 L1。
+            CheckBF16Projection(131, 4096, 15, 1);
+            CheckBF16Projection(31, 576, 17, 1);
             // K 有尾项，仍走 AVX2，宽投影覆盖多线程动态分块和末尾余列。
             CheckBF16Projection(8, 513, 2049, 1);
             // 窄输出按行组分工：覆盖单列、奇数列和剩余的 4/2/1 行。

@@ -1,9 +1,7 @@
 #if defined(__linux__) && defined(_OPENMP) && __has_include(<omp.h>)
 #include <algorithm>
 #include <cstdlib>
-#include <fstream>
 #include <map>
-#include <set>
 #include <string>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -11,49 +9,13 @@
 #include <vector>
 
 #include "inference/cpu_placement.h"
-#include "backend/cpu/parallel.h"
+#include "core/runtime/cpu_info.h"
+#include "core/runtime/parallel.h"
 
 namespace mtensor {
 namespace {
 
-struct PhysicalCore {
-    int cpu;
-    int package;
-    std::string l3;
-};
-
-bool ReadCpuList(const std::string& path, cpu_set_t& cpus) {
-    std::ifstream input(path);
-    CPU_ZERO(&cpus);
-    for (;;) {
-        int first;
-        if (!(input >> first) || first < 0) return false;
-        int last = first;
-        if (input.peek() == '-') {
-            input.get();
-            if (!(input >> last) || last < first) return false;
-        }
-        for (int cpu = first; cpu <= last && cpu < CPU_SETSIZE; ++cpu) CPU_SET(cpu, &cpus);
-        input >> std::ws;
-        if (input.eof()) return true;
-        if (input.get() != ',') return false;
-    }
-}
-
-std::string SharedL3(const std::string& path) {
-    for (int index = 0;; ++index) {
-        const auto cache = path + "/cache/index" + std::to_string(index);
-        int level;
-        if (!(std::ifstream(cache + "/level") >> level)) return {};
-        if (level == 3) {
-            std::string cpus;
-            std::ifstream(cache + "/shared_cpu_list") >> cpus;
-            return cpus;
-        }
-    }
-}
-
-std::vector<int> OrderByL3(const std::vector<PhysicalCore>& cores) {
+std::vector<int> OrderByL3(const std::vector<cpu::PhysicalCore>& cores) {
     std::map<std::string, std::vector<int>> domains;
     for (const auto& core : cores) domains[core.l3].push_back(core.cpu);
     std::vector<std::vector<int>> groups;
@@ -70,40 +32,15 @@ std::vector<int> OrderByL3(const std::vector<PhysicalCore>& cores) {
 
 CpuTopology ReadCpuTopology(const cpu_set_t& allowed, const std::string& sysfs) {
     CpuTopology topology{allowed, {}, {}};
-    std::set<std::string> seen;
-    std::vector<PhysicalCore> cores;
     std::vector<int> siblings;
-    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-        if (!CPU_ISSET(cpu, &allowed)) continue;
-        const auto path = sysfs + "/devices/system/cpu/cpu" + std::to_string(cpu);
-        std::string core;
-        if (!(std::ifstream(path + "/topology/thread_siblings_list") >> core)) return topology;
-        // 先过滤可用 CPU。同一物理核可能只有第二个硬件线程对容器可见。
-        if (!seen.insert(core).second) {
-            siblings.push_back(cpu);
-            continue;
-        }
-        const auto cache = SharedL3(path);
-        if (cache.empty()) return topology;
-        int package;
-        if (!(std::ifstream(path + "/topology/physical_package_id") >> package) || package < 0) package = -1;
-        cores.push_back({cpu, package, cache});
-    }
+    auto cores = cpu::ReadPhysicalCores(allowed, sysfs, siblings);
     if (cores.size() < 2) return topology;
     topology.cpus = OrderByL3(cores);
     topology.cpus.insert(topology.cpus.end(), siblings.begin(), siblings.end());
 
-    // 仅在两类 PMU 的 CPU 列表能唯一识别每个可见核时优先性能核。
-    const auto devices = sysfs + "/bus/event_source/devices/";
-    cpu_set_t performance, efficiency;
-    if (ReadCpuList(devices + "cpu_core/cpus", performance) && ReadCpuList(devices + "cpu_atom/cpus", efficiency)) {
-        cpu_set_t classified;
-        CPU_XOR(&classified, &performance, &efficiency);
-        CPU_AND(&classified, &classified, &allowed);
-        const auto is_efficiency = [&](const auto& core) { return CPU_ISSET(core.cpu, &efficiency); };
-        if (CPU_EQUAL(&classified, &allowed) && !std::all_of(cores.begin(), cores.end(), is_efficiency)) {
-            cores.erase(std::remove_if(cores.begin(), cores.end(), is_efficiency), cores.end());
-        }
+    const auto is_efficiency = [](const auto& core) { return core.efficiency; };
+    if (!std::all_of(cores.begin(), cores.end(), is_efficiency)) {
+        cores.erase(std::remove_if(cores.begin(), cores.end(), is_efficiency), cores.end());
     }
 
     // 先选可用核最多的插槽，再按该插槽内的 L3 排序。核数相同时选最小 CPU 号所在的插槽。
