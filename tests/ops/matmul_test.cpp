@@ -196,24 +196,30 @@ void CheckTinyBF16CPU() {
 }
 
 void CheckBF16ProjectionFallback() {
-    // K 有三个 32 元素块。中间两列含极小权重，前后两列仍须算到最后一个元素。
+    // K 有三个 32 元素块。完整的 4×4 块后接两列极小权重和一列正常尾列。
     constexpr int k = 96;
     std::uint16_t x[k] = {0x7f00u, 0x3f00u};
     std::fill(x + 2, x + k, EncodeBFloat16(1));
-    std::uint16_t w[4][k] = {{}, {0x0001u}, {0, 0x0080u}, {}};
+    std::uint16_t w[7][k] = {};
     w[0][k - 1] = EncodeBFloat16(1);
+    w[1][k - 1] = EncodeBFloat16(3);
+    w[2][k - 1] = EncodeBFloat16(4);
     w[3][k - 1] = EncodeBFloat16(2);
+    w[4][0] = 0x0001u;
+    w[5][1] = 0x0080u;
+    w[6][k - 1] = EncodeBFloat16(5);
     // 同一 lane 的两个最大值相加会溢出，按原顺序累加则先抵消，再得到 2。
     w[3][2] = w[3][34] = 0x7f7fu;
     w[3][4] = w[3][36] = 0xff7fu;
     const Tensor input(x, {1, k}, Dtype::kBFloat16);
-    const Tensor weight(w, {4, k}, Dtype::kBFloat16);
-    const std::uint16_t expected[] = {EncodeBFloat16(1), EncodeBFloat16(0.015625f), 0x0040u, EncodeBFloat16(2)};
+    const Tensor weight(w, {7, k}, Dtype::kBFloat16);
+    const std::uint16_t expected[] = {EncodeBFloat16(1), EncodeBFloat16(3), EncodeBFloat16(4), EncodeBFloat16(2),
+                                      EncodeBFloat16(0.015625f), 0x0040u, EncodeBFloat16(5)};
     // 广播覆盖 8 行和尾行；交换操作数后极小值位于激活中。
     for (const auto& out : {input.broadcast({9, k}).matmul(weight.transpose(0, 1)), weight.matmul(input.transpose(0, 1))}) {
         const auto* values = static_cast<const std::uint16_t*>(out.data_ptr());
         for (std::size_t i = 0; i < out.numel(); ++i) {
-            if (values[i] != expected[i % 4]) throw std::runtime_error("BF16 projection fallback changed the dot product");
+            if (values[i] != expected[i % 7]) throw std::runtime_error("BF16 projection fallback changed the dot product");
         }
     }
 }

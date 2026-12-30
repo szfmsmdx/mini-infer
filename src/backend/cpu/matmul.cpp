@@ -153,38 +153,66 @@ float DotBF16(const BFloat16* x, const BFloat16* w, std::size_t k) {
     return value;
 }
 
-// 直接读 BF16 行。每个向量将 32 对元素累加到 16 个 FP32 lane，多行复用同一段权重。
-template <int Rows, typename Out>
-__attribute__((target("avx512f,avx512bf16"))) void ProjectBF16Tile(
+// 同一段输入供多列复用，同一段权重供多行复用。各输出仍按原来的 K 顺序累加。
+template <int Rows, int Cols, typename Out>
+__attribute__((target("avx512f,avx512bf16"))) void ProjectBF16Columns(
     const BFloat16* x, const BFloat16* w, Out* output, std::size_t k, std::size_t n,
     std::size_t x_stride, std::size_t w_stride, int width) {
     // 单行或双行时沿 K 交替累加两组，缩短点积的依赖链。
     constexpr int groups = Rows <= 2 ? 2 : 1;
-    for (int j = 0; j < width; ++j) {
+    for (int j = 0; j < width; j += Cols) {
         const auto* weight = w + j * w_stride;
-        __m512 sums[Rows][groups] = {};
+        __m512 sums[Rows][Cols][groups] = {};
         for (std::size_t p = 0; p < k; p += groups * kBF16Vector) {
             for (int g = 0; g < groups; ++g) {
                 const auto offset = p + g * kBF16Vector;
                 if (offset >= k) break;
-                const auto rhs = reinterpret_cast<__m512bh>(_mm512_loadu_si512(weight + offset));
+                __m512bh rhs[Cols];
+                for (int c = 0; c < Cols; ++c) {
+                    rhs[c] = reinterpret_cast<__m512bh>(_mm512_loadu_si512(weight + c * w_stride + offset));
+                }
                 for (int r = 0; r < Rows; ++r) {
                     const auto lhs = reinterpret_cast<__m512bh>(_mm512_loadu_si512(x + r * x_stride + offset));
-                    sums[r][g] = _mm512_dpbf16_ps(sums[r][g], lhs, rhs);
+                    for (int c = 0; c < Cols; ++c) {
+                        sums[r][c][g] = _mm512_dpbf16_ps(sums[r][c][g], lhs, rhs[c]);
+                    }
                 }
             }
         }
         // 在处理舍入和溢出分支前完成归约，避免把整组向量暂存到栈上。
-        float values[Rows];
+        float values[Rows][Cols];
         for (int r = 0; r < Rows; ++r) {
-            auto sum = sums[r][0];
-            if constexpr (groups == 2) sum = _mm512_add_ps(sum, sums[r][1]);
-            values[r] = _mm512_reduce_add_ps(sum);
+            for (int c = 0; c < Cols; ++c) {
+                auto sum = sums[r][c][0];
+                if constexpr (groups == 2) sum = _mm512_add_ps(sum, sums[r][c][1]);
+                values[r][c] = _mm512_reduce_add_ps(sum);
+            }
         }
         for (int r = 0; r < Rows; ++r) {
-            if (!std::isfinite(values[r])) values[r] = DotBF16(x + r * x_stride, weight, k);
-            output[r * n + j] = cpu::Store<Out>(values[r]);
+            for (int c = 0; c < Cols; ++c) {
+                float value = values[r][c];
+                if (!std::isfinite(value)) value = DotBF16(x + r * x_stride, weight + c * w_stride, k);
+                output[r * n + j + c] = cpu::Store<Out>(value);
+            }
         }
+    }
+}
+
+template <int Rows, typename Out>
+void ProjectBF16Tile(const BFloat16* x, const BFloat16* w, Out* output, std::size_t k, std::size_t n,
+                     std::size_t x_stride, std::size_t w_stride, int width) {
+    int full = 0;
+    // 4×4 块用 16 个向量累加器。每步只读 4 段输入和 4 段权重，更新 16 个点积。
+    constexpr int tile = 4;
+    if constexpr (Rows >= tile) {
+        full = width / tile * tile;
+        for (int r = 0; r < Rows && full > 0; r += tile) {
+            ProjectBF16Columns<tile, tile>(x + r * x_stride, w, output + r * n, k, n, x_stride, w_stride, full);
+        }
+    }
+    // 不满 4 行或 4 列时，沿用单列点积。
+    if (full < width) {
+        ProjectBF16Columns<Rows, 1>(x, w + full * w_stride, output + full, k, n, x_stride, w_stride, width - full);
     }
 }
 #endif
