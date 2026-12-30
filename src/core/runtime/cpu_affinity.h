@@ -19,14 +19,14 @@ struct CpuTopology {
 CpuTopology ReadCpuTopology(const cpu_set_t& allowed, const std::string& sysfs);
 #endif
 
-// 只在一次 CPU 前向期间借用调用方的 OpenMP 线程组。
-class ScopedCpuPlacement {
+// 临时调整 OpenMP 线程的 CPU 亲和性和线程数，退出作用域时恢复。
+class ScopedCpuAffinity {
 public:
 #if defined(__linux__) && defined(_OPENMP) && __has_include(<omp.h>)
-    ScopedCpuPlacement();
-    ~ScopedCpuPlacement();
-    ScopedCpuPlacement(const ScopedCpuPlacement&) = delete;
-    ScopedCpuPlacement& operator=(const ScopedCpuPlacement&) = delete;
+    ScopedCpuAffinity();
+    ~ScopedCpuAffinity();
+    ScopedCpuAffinity(const ScopedCpuAffinity&) = delete;
+    ScopedCpuAffinity& operator=(const ScopedCpuAffinity&) = delete;
 
 private:
     void restore_affinity() noexcept;
@@ -35,7 +35,7 @@ private:
     std::vector<pid_t> bound_threads_;
     int previous_threads_ = 0;
 #else
-    ScopedCpuPlacement() = default;
+    ScopedCpuAffinity() = default;
 #endif
 };
 

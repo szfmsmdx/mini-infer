@@ -8,19 +8,22 @@
 
 #include "inference/worker.h"
 #include "core/profiler/profiler.h"
+#include "core/runtime/cpu_affinity.h"
 #include "core/runtime/memory.h"
-#include "inference/cpu_placement.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/io/model_loader.h"
 #include "mini_infer/ops/sample.h"
 #include "utils/logger.h"
+#include "utils/timing.h"
 
 namespace mtensor {
 
 Worker::Worker(const InferenceConfig& inference_config, const ModelConfig& model_config)
     : inference_config_(inference_config), buffer_manager_(inference_config.device) {
     sampling_config_ = SamplingConfig::load_from_model(model_config);
-    model_ = LoadCausalLM(model_config, inference_config.device);
+    model_load_ms_ = TimeMs([&] {
+        model_ = LoadCausalLM(model_config, inference_config.device, inference_config.load_config);
+    });
     max_input_tokens_ = inference_config.resolve_max_input_tokens(model_config.context_length);
     if (inference_config.device == Device::kCUDA) {
         input_ids_buffer_ = buffer_manager_.create_buffer("input_ids", {max_input_tokens_}, Dtype::kInt32);
@@ -87,7 +90,7 @@ void Worker::compute_logits(const ModelInput& input) {
     if (count > max_input_tokens_) throw std::length_error("Worker input exceeds buffer capacity");
 
     if (inference_config_.device == Device::kCPU) {
-        [[maybe_unused]] ScopedCpuPlacement placement;
+        [[maybe_unused]] ScopedCpuAffinity affinity;
         model_->forward(input, /*last_only=*/true, &active);
     } else if (input.input_ids().device() == Device::kCPU) {
         const auto prepared = input.upload_ids(input_ids_buffer_, model_->config().context_length);

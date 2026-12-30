@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include "mini_infer/config/inference_config/load_config.h"
 #include "mini_infer/config/model_config/model_config.h"
 #include "mini_infer/inference/model_input.h"
 #include "mini_infer/nn/modules/module.h"
@@ -11,6 +12,7 @@
 namespace mtensor {
 
 class BufferManager;
+class Linear;
 
 class Model : public Module {
 public:
@@ -22,13 +24,19 @@ public:
     Model& to_(Device device, Dtype dtype) override;
 
     // 从 safetensors 文件更新已有参数，不读取配置或重建模型。
-    void load_weights(const std::filesystem::path& path);
+    // 只在首次加载推理模型时启用打包。
+    void load_weights(const std::filesystem::path& path, const LoadConfig& load_config = {});
     void save(const std::filesystem::path& directory) const;
 
 protected:
     Model(std::string name, std::unique_ptr<ModelConfig> config);
 
+    // 加载时只对无偏置 Linear 查询：模型的前向路径能否读取该层的打包权重。
+    virtual bool supports_packed_weight(const Linear&) const { return false; }
+
 private:
+    void save_weights(const std::filesystem::path& path) const;
+
     std::unique_ptr<ModelConfig> config_;
 };
 

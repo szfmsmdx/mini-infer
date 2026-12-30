@@ -65,7 +65,7 @@ ModelResult Measure(const Config& config, const ModelCase& test, bool fixed, Wor
         Synchronize(device);
     };
 
-    ModelResult result{test, {}};
+    ModelResult result{test, {}, worker.model_load_ms()};
     for (int round = -config.warmup; round < config.repeat; ++round) {
         // 整批独占 KV 页，不发布前缀。每轮从位置 0 写起，不会复用前一轮的历史。
         if (test.depth)

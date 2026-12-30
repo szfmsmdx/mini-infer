@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include "inference/cpu_placement.h"
+#include "core/runtime/cpu_affinity.h"
 #include "core/runtime/cpu_info.h"
 #include "core/runtime/parallel.h"
 
@@ -58,8 +58,8 @@ CpuTopology ReadCpuTopology(const cpu_set_t& allowed, const std::string& sysfs) 
     return topology;
 }
 
-ScopedCpuPlacement::ScopedCpuPlacement() {
-    // 用户指定的放置（包括 OMP_PROC_BIND=false）优先于自动策略。
+ScopedCpuAffinity::ScopedCpuAffinity() {
+    // 用户指定的亲和性设置（包括 OMP_PROC_BIND=false）优先于自动绑核。
     const int budget = cpu::ParallelThreads();
     if (budget <= 1 || omp_get_dynamic() || std::getenv("OMP_PROC_BIND") || std::getenv("OMP_PLACES") ||
         std::getenv("GOMP_CPU_AFFINITY") || std::getenv("KMP_AFFINITY") || std::getenv("KMP_HW_SUBSET")) return;
@@ -101,12 +101,12 @@ ScopedCpuPlacement::ScopedCpuPlacement() {
     }
 }
 
-ScopedCpuPlacement::~ScopedCpuPlacement() {
+ScopedCpuAffinity::~ScopedCpuAffinity() {
     if (previous_threads_) omp_set_num_threads(previous_threads_);
     restore_affinity();
 }
 
-void ScopedCpuPlacement::restore_affinity() noexcept {
+void ScopedCpuAffinity::restore_affinity() noexcept {
     // OpenMP 不保证下一并行区复用同一批系统线程，按实际修改过的 TID 恢复。
     for (const auto tid : bound_threads_) {
         if (tid > 0) sched_setaffinity(tid, sizeof(allowed_), &allowed_);

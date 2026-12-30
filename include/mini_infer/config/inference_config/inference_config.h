@@ -5,6 +5,7 @@
 
 #include "mini_infer/config/inference_config/scheduler_config.h"
 #include "mini_infer/config/inference_config/cache_config.h"
+#include "mini_infer/config/inference_config/load_config.h"
 #include "mini_infer/core/tensor/device.h"
 
 namespace YAML {
@@ -20,6 +21,7 @@ struct InferenceConfig {
     bool ignore_eos = false;                                           // 为 true 时将 EOS 当作普通 token，仍受生成长度和上下文限制。
     SchedulerConfig scheduler_config;
     CacheConfig cache_config;
+    LoadConfig load_config;
 
     void validate() const;
     // 单轮前向最多处理的输入 token 数，不含已缓存的历史 token。

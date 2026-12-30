@@ -20,7 +20,7 @@ namespace {
 class ModuleGroup : public Module {
 public:
     ModuleGroup(const char* name, Dtype dtype)
-        : Module(name, {}, dtype) {}
+        : Module(name, dtype) {}
     using Module::register_module;
 };
 
@@ -47,7 +47,7 @@ struct LlamaBuffers {
 class LlamaMLP : public Module {
 public:
     LlamaMLP(const LlamaConfig& config, Device device)
-        : Module("LlamaMLP", {}, config.dtype) {
+        : Module("LlamaMLP", config.dtype) {
         const int hidden = config.channels;
         const int intermediate = config.intermediate_size;
         gate_ = register_module("gate_proj", std::make_shared<Linear>(hidden, intermediate, false, device, dtype()));
@@ -76,7 +76,7 @@ private:
 class LlamaDecoderLayer : public Module {
 public:
     LlamaDecoderLayer(const LlamaConfig& config, int layer, Device device)
-        : Module("LlamaDecoderLayer", {}, config.dtype), layer_(layer) {
+        : Module("LlamaDecoderLayer", config.dtype), layer_(layer) {
         const int hidden = config.channels;
         const int q_dim = config.heads * config.head_dim;
         const int kv_dim = config.kv_width();

@@ -88,6 +88,7 @@ void CheckLinearOut() {
 
 void CheckSizedLinear(bool with_bias, int in_features, int out_features, Dtype dtype) {
     Linear layer(in_features, out_features, with_bias, kDevice, dtype);
+    layer.initialize_weights({{"", WeightInitKind::kKaimingUniform}});
     auto parameters = layer.parameters();
     if (parameters.size() != (with_bias ? 2u : 1u) ||
         !std::all_of(parameters.begin(), parameters.end(), [](const Tensor& parameter) {
@@ -97,7 +98,7 @@ void CheckSizedLinear(bool with_bias, int in_features, int out_features, Dtype d
     }
     if (with_bias) {
         Check(parameters[1], {out_features}, std::vector<float>(out_features, 0.0f),
-              "Linear bias must start at zero", dtype);
+              "Linear initialization must zero bias", dtype);
         parameters[1].fill_(3.0f);
     }
     parameters[0].fill_(1.0f);

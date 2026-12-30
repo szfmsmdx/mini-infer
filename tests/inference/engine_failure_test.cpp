@@ -7,6 +7,7 @@
 #include "mini_infer/io/model_loader.h"
 #include "mini_infer/nn/models/gpt.h"
 #include "core/runtime/memory.h"
+#include "../models/weight_init_fixture.h"
 
 namespace mtensor {
 
@@ -24,8 +25,10 @@ struct FailingGPT : GPT {
 };
 
 // 仅本测试替换静态库中的模型加载函数。
-std::unique_ptr<CausalLM> LoadCausalLM(const ModelConfig& config, Device device) {
-    return std::make_unique<FailingGPT>(dynamic_cast<const GPTConfig&>(config), device);
+std::unique_ptr<CausalLM> LoadCausalLM(const ModelConfig& config, Device device, const LoadConfig&) {
+    auto model = std::make_unique<FailingGPT>(dynamic_cast<const GPTConfig&>(config), device);
+    InitializeGPT(*model, 1337);
+    return model;
 }
 
 } // namespace mtensor

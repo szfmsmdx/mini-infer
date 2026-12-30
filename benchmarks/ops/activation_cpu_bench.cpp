@@ -11,6 +11,7 @@
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/ops/activation.h"
 #include "mini_infer/ops/elementwise.h"
+#include "utils/timing.h"
 
 namespace {
 using namespace mtensor;
@@ -84,7 +85,7 @@ void RunCase(const Options& options, const std::string& op, const std::vector<Te
     };
     for (int i = 0; i < options.warmups; ++i) run();
     std::vector<double> samples(options.samples);
-    for (double& sample : samples) sample = benchmark::TimeMs(run) / gates.size();
+    for (double& sample : samples) sample = TimeMs(run) / gates.size();
     std::cout << op << ',' << options.rows << ',' << options.cols << ",bfloat16,"
               << benchmark::Mean(samples) << ',' << benchmark::Median(samples) << ",pass\n";
 }

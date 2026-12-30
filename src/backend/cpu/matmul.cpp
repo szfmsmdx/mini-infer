@@ -374,7 +374,7 @@ void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
         const std::int64_t row_blocks = 1 + (m - 1) / blocking.rows;
         // 列分区数等于线程数时，每个线程跨行块复用同一段权重。
 #if defined(_OPENMP) && __has_include(<omp.h>)
-#pragma omp parallel for collapse(2) schedule(static, 1) num_threads(threads) if(threads > 1)
+#pragma omp parallel for collapse(2) schedule(static, 1) num_threads(threads) if (threads > 1)
 #endif
         for (std::int64_t i = 0; i < row_blocks; ++i) {
             for (int part = 0; part < blocking.column_parts; ++part) {

@@ -20,18 +20,18 @@ using namespace mtensor;
 class TestModule final : public Module {
 public:
     TestModule(std::string name, float value)
-        : Module(std::move(name)), weight_(full({}, value, Dtype::kFloat32)) {
-        register_parameter("weight", weight_);
+        : Module(std::move(name)) {
+        weight_index_ = register_parameter("weight", full({}, value, Dtype::kFloat32));
     }
 
     using Module::register_module;
     using Module::register_parameter;
 
     Tensor forward(const Tensor& x) override { return x; }
-    const Tensor& weight() const { return weight_; }
+    const Tensor& weight() const { return parameter(weight_index_); }
 
 private:
-    Tensor weight_;
+    std::size_t weight_index_;
 };
 
 void Check(bool condition, const char* message) {
@@ -142,6 +142,14 @@ void CheckModuleTree() {
 }
 
 void CheckLinearConversion() {
+    // 即使物理形状吻合，其他模块的四维参数也不能按 Linear 权重解包。
+    TestModule other("Other", 1.0f);
+    auto ordinary = full({2, 4, 16, 2}, 1, Dtype::kBFloat16);
+    other.register_parameter("kernel", ordinary);
+    other.to_(Dtype::kFloat32);
+    Check(ordinary.shape() == std::vector<int>{2, 4, 16, 2} && ordinary.dtype() == Dtype::kFloat32,
+          "An unrelated 4D parameter must retain its shape");
+
     Linear layer(1, 1, true, Device::kCPU, Dtype::kBFloat16);
     auto parameters = layer.parameters();
     parameters[0].fill_(2.0f);

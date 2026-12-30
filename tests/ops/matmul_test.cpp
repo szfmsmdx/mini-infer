@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
@@ -12,6 +13,11 @@
 
 #include "mini_infer/ops/matmul.h"
 #include "mini_infer/core/autograd/autograd.h"
+#ifndef MATMUL_TEST_CUDA
+#include "core/runtime/cpu_info.h"
+#include "core/runtime/memory.h"
+#include "ops/matmul/linear_weight.h"
+#endif
 
 namespace {
 using namespace mtensor;
@@ -158,6 +164,101 @@ void CheckBF16Projection(int m, int k, int n, int offset = 0, int padding = 2) {
         }
     }
 }
+
+#ifndef MATMUL_TEST_CUDA
+void CheckPackedProjection() {
+    NoGradGuard no_grad;
+    constexpr int k = 64, n = 32;
+    std::vector<float> values(n * k);
+    for (int i = 0; i < n * k; ++i) values[i] = static_cast<float>(i % 11 - 5);
+    auto weight = Tensor(values.data(), {n, k}, Dtype::kFloat32).to(Dtype::kBFloat16);
+    const auto rhs = weight.transpose(0, 1);
+    Tensor packed({n, k}, Dtype::kBFloat16);
+    auto short_weight = packed.narrow(0, 0, n - 1);
+    auto strided = packed.narrow(1, 0, k - 2);
+    if (try_pack_linear_weight(weight.data_ptr(), weight) ||
+        try_pack_linear_weight(weight.data_ptr(), short_weight) ||
+        try_pack_linear_weight(weight.data_ptr(), strided) || packed.version() != 0) {
+        throw std::runtime_error("packed an unsupported projection");
+    }
+
+    // 模拟地址未对齐的映射区。成功时只改变已有目标的布局，不另分配权重。
+    std::vector<unsigned char> bytes(weight.nbytes() + 1);
+    std::memcpy(bytes.data() + 1, weight.data_ptr(), weight.nbytes());
+    const auto* original = packed.data_ptr();
+    bool supported = false;
+#ifdef MINI_INFER_X86_AVX2
+    supported = cpu::HasAVX2();
+#endif
+    if (try_pack_linear_weight(bytes.data() + 1, packed) != supported ||
+        packed.data_ptr() != original || packed.nbytes() != weight.nbytes() ||
+        packed.version() != (supported ? 1u : 0u) || packed.dim() != (supported ? 4 : 2)) {
+        throw std::runtime_error("packing must reuse the destination and update it only on success");
+    }
+    if (!supported) return;
+    const auto project = [&](int rows, float first) {
+        std::vector<float> x(rows * k);
+        for (int i = 0; i < rows * k; ++i) x[i] = static_cast<float>(i % 7 - 3);
+        x[0] = first;
+        const auto input = Tensor(x.data(), {rows, k}, Dtype::kFloat32).to(Dtype::kBFloat16);
+        const auto expected = input.matmul(rhs);
+        auto storage = full({rows + 1, n}, 42, Dtype::kBFloat16);
+        auto output = storage.narrow(0, 0, rows);
+        const auto version = output.version();
+        linear_out(input, packed, output);
+        const auto* result = static_cast<const BFloat16*>(storage.data_ptr());
+        const auto* reference = static_cast<const BFloat16*>(expected.data_ptr());
+        if (output.version() != version + 1) throw std::runtime_error("packed output version");
+        for (int i = 0; i < (rows + 1) * n; ++i) {
+            if (result[i].bits != (i < rows * n ? reference[i].bits : EncodeBFloat16(42))) {
+                throw std::runtime_error("packed projection changed a value or wrote past the tail");
+            }
+        }
+    };
+    for (int rows : {1, 2, 3, 4, 5, 7, 8, 9, 17}) project(rows, -3);
+    for (float extreme : {0x1p-60f, 0x1p60f}) project(1, extreme);
+    // 顺序相加会丢掉中间的 1，按向量分组则会先抵消正负两项。
+    // 单独修改中间一行，不得切换前后正常行的归约顺序，也不能分配一整张权重。
+    weight.zero_();
+    weight[0][0].fill_(0x1p25f);
+    weight[0][2].fill_(1);
+    weight[0][32].fill_(-0x1p25f);
+    weight[17][1].fill_(2);
+    Tensor cancellation({n, k}, Dtype::kBFloat16);
+    if (!try_pack_linear_weight(weight.data_ptr(), cancellation)) throw std::runtime_error("packing failed");
+    auto input = full({8, k}, 1, Dtype::kBFloat16);
+    Tensor baseline({8, n}, Dtype::kBFloat16), mixed({8, n}, Dtype::kBFloat16);
+    linear_out(input, cancellation, baseline);
+    input[3][0].fill_(0x1p-60f);
+    input[3][1].fill_(3);
+    const auto peak = MeasureDeviceMemoryPeak(Device::kCPU, [&] {
+        linear_out(input, cancellation, mixed);
+    });
+    if (peak >= weight.nbytes()) throw std::runtime_error("packed fallback allocated a full projection");
+    const auto* before = static_cast<const BFloat16*>(baseline.data_ptr());
+    const auto* after = static_cast<const BFloat16*>(mixed.data_ptr());
+    for (int row = 0; row < 8; ++row) {
+        if (row == 3) continue;
+        for (int col = 0; col < n; ++col) {
+            const int index = row * n + col;
+            if (after[index].bits != before[index].bits) {
+                throw std::runtime_error("an extreme activation changed another row");
+            }
+        }
+    }
+    if (after[3 * n + 17].bits != EncodeBFloat16(6)) throw std::runtime_error("packed fallback panel offset");
+
+    for (float extreme : {0x1p-60f, 0x1p60f}) {
+        weight[0][0].fill_(extreme);
+        auto unchanged = full({n, k}, 42, Dtype::kBFloat16);
+        const auto version = unchanged.version();
+        if (try_pack_linear_weight(weight.data_ptr(), unchanged) || unchanged.version() != version ||
+            unchanged.dim() != 2 || static_cast<const BFloat16*>(unchanged.data_ptr())[0].bits != EncodeBFloat16(42)) {
+            throw std::runtime_error("unsafe BF16 exponent changed destination");
+        }
+    }
+}
+#endif
 
 void CheckTinyBF16CPU() {
     // 检查次正规结果时，两个输入都必须是正规数。
@@ -384,6 +485,9 @@ int main() {
         if (status == cudaErrorInsufficientDriver || status == cudaErrorNoDevice ||
             (status == cudaSuccess && count == 0)) return 77;
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+#endif
+#ifndef MATMUL_TEST_CUDA
+        CheckPackedProjection();
 #endif
         CheckFloat();
         CheckBackward();

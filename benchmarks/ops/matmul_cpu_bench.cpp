@@ -16,8 +16,11 @@
 #include <ggml-cpu.h>
 
 #include "bench_common.h"
+#include "core/runtime/cpu_info.h"
 #include "ops/matmul/kernels.h"
+#include "ops/matmul/linear_weight.h"
 #include "mini_infer/core/tensor/tensor.h"
+#include "utils/timing.h"
 
 namespace {
 using namespace mtensor;
@@ -27,6 +30,7 @@ struct Options {
     int samples = 10, warmups = 3, threads = 0;
     Dtype dtype = Dtype::kFloat32;
     bool same_output = false;
+    bool weight_packing = false;
     std::string layout = "both";
     bool csv = false;
 };
@@ -45,6 +49,9 @@ Options ParseOptions(int argc, char** argv) {
                 options.dtype = Dtype::kFloat32;
             else
                 throw std::invalid_argument("--dtype expects f32, bf16 or f16");
+        } else if (key == "--weight-packing") {
+            if (value != "on" && value != "off") throw std::invalid_argument("--weight-packing expects on or off");
+            options.weight_packing = value == "on";
         } else if (key == "--output-dtype") {
             if (value != "same" && value != "f32") throw std::invalid_argument("--output-dtype expects f32 or same");
             options.same_output = value == "same";
@@ -134,8 +141,8 @@ void RunCase(int m, bool transposed_weight, const Options& options) {
     auto* lhs = ggml_new_tensor_2d(ctx.get(), type, k, m);
     auto* rhs = ggml_new_tensor_2d(ctx.get(), type, weights.size(1), weights.size(0));
     // 行主序 B 的连续化和低精度输出的舍入在 ggml 图中，均计入耗时。
-    auto* packed = transposed_weight ? rhs : ggml_cont(ctx.get(), ggml_transpose(ctx.get(), rhs));
-    auto* result = ggml_mul_mat(ctx.get(), packed, lhs);
+    auto* ggml_weight = transposed_weight ? rhs : ggml_cont(ctx.get(), ggml_transpose(ctx.get(), rhs));
+    auto* result = ggml_mul_mat(ctx.get(), ggml_weight, lhs);
     if (c.dtype() != Dtype::kFloat32) result = ggml_cast(ctx.get(), result, type);
     auto* graph = ggml_new_graph_custom(ctx.get(), 16, false);
     ggml_build_forward_expand(graph, result);
@@ -152,7 +159,20 @@ void RunCase(int m, bool transposed_weight, const Options& options) {
     std::vector<std::uint8_t> work(plan.work_size);
     plan.work_data = work.data();
 
-    const auto run_mini = [&] { MatmulCPU(a, b, c); };
+    Tensor packed;
+    double pack_ms = 0;
+    if (options.weight_packing && transposed_weight && c.dtype() == Dtype::kBFloat16) {
+        packed = Tensor(weights.shape(), weights.dtype());
+        const auto [supported, elapsed_ms] = TimeMs(try_pack_linear_weight, weights.data_ptr(), packed);
+        pack_ms = elapsed_ms;
+        if (!supported) packed = Tensor();
+    }
+    const auto run_mini = [&] {
+        if (packed.empty())
+            MatmulCPU(a, b, c);
+        else
+            PackedMatmulCPU(a, packed, c);
+    };
     const auto run_ggml = [&] {
         if (ggml_graph_compute(graph, &plan) != GGML_STATUS_SUCCESS) throw std::runtime_error("ggml graph compute failed");
     };
@@ -170,7 +190,9 @@ void RunCase(int m, bool transposed_weight, const Options& options) {
                   << dtype_name(c.dtype()) << ',' << mini_mean << ',' << ggml_mean << ','
                   << benchmark::Median(mini) << ',' << benchmark::Median(ggml) << ','
                   << mini_mean / ggml_mean << ',' << max_error << ",pass,"
-                  << benchmark::WorkloadFields(workload, ',', mini_mean, ggml_mean) << '\n';
+                  << benchmark::WorkloadFields(workload, ',', mini_mean, ggml_mean);
+        if (options.weight_packing) std::cout << ',' << pack_ms << ',' << packed.nbytes();
+        std::cout << '\n';
         return;
     }
     std::cout << m << '\t' << k << '\t' << n << '\t' << layout << '\t'
@@ -178,7 +200,9 @@ void RunCase(int m, bool transposed_weight, const Options& options) {
               << benchmark::Median(mini) << '\t' << benchmark::Median(ggml) << '\t'
               << workload.flops / (mini_mean * 1e6) << '\t' << workload.flops / (ggml_mean * 1e6) << '\t'
               << mini_mean / ggml_mean << '\t'
-              << benchmark::WorkloadFields(workload, '\t', mini_mean, ggml_mean) << '\n';
+              << benchmark::WorkloadFields(workload, '\t', mini_mean, ggml_mean);
+    if (options.weight_packing) std::cout << '\t' << pack_ms << '\t' << packed.nbytes();
+    std::cout << '\n';
 }
 }  // namespace
 
@@ -190,12 +214,16 @@ int main(int argc, char** argv) {
         const auto output = options.same_output ? options.dtype : Dtype::kFloat32;
         if (options.csv) {
             const auto cpu = ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0);
+            bool mini_avx2 = false;
+#ifdef MINI_INFER_X86_AVX2
+            mini_avx2 = mtensor::cpu::HasAVX2();
+#endif
             std::cout << std::fixed << std::setprecision(6)
                       << "# backend=" << ggml_backend_dev_description(cpu) << '\n'
                       << "# scope=cpu_matmul dtype=" << dtype_name(options.dtype) << " output_dtype=" << dtype_name(output) << '\n'
                       << "# includes=compute,ggml_layout_and_output_conversion_if_needed\n"
                       << "# mini_threads=" << threads << " ggml_threads=" << ggml_threads << " threads_scope=budget"
-                      << " ggml_AVX2=" << ggml_cpu_has_avx2() << " ggml_FMA=" << ggml_cpu_has_fma() << '\n'
+                      << " mini_AVX2=" << mini_avx2 << " ggml_AVX2=" << ggml_cpu_has_avx2() << " ggml_FMA=" << ggml_cpu_has_fma() << '\n'
                       << "# ggml_revision=" << BENCH_GGML_REVISION << '\n'
                       << "# mini_revision=" << BENCH_MINI_REVISION << " config=" << BENCH_BUILD_CONFIG << '\n'
 #ifdef _MSC_VER
@@ -207,7 +235,8 @@ int main(int argc, char** argv) {
                       << " alternating_order=true seed=42\n"
                       << "m,k,n,layout,dtype,output_dtype,mini_mean_ms,ggml_mean_ms,mini_median_ms,ggml_median_ms,"
                          "mini_over_ggml,max_abs_error,status,"
-                      << benchmark::WorkloadHeader(',') << '\n';
+                      << benchmark::WorkloadHeader(',')
+                      << (options.weight_packing ? ",weight_pack_ms,packed_weight_bytes" : "") << '\n';
         } else {
             std::cout << std::fixed << std::setprecision(4)
                       << dtype_name(options.dtype) << " CPU, output=" << dtype_name(output)
@@ -216,7 +245,8 @@ int main(int argc, char** argv) {
                       << " timed runs per backend, rates use mean time and logical I/O bytes\n"
                       << "M\tK\tN\tB layout\tmini mean ms\tggml mean ms\t"
                          "mini median ms\tggml median ms\tmini GFLOP/s\tggml GFLOP/s\tmini/ggml\t"
-                      << benchmark::WorkloadHeader('\t') << '\n';
+                      << benchmark::WorkloadHeader('\t')
+                      << (options.weight_packing ? "\tweight_pack_ms\tpacked_weight_bytes" : "") << '\n';
         }
         const auto rows = options.m ? std::vector<int>{options.m} : std::vector<int>{1, 32, 128};
         for (int m : rows) {

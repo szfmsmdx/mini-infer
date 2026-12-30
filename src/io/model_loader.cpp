@@ -4,7 +4,6 @@
 #include <vector>
 
 #include "mini_infer/io/model_loader.h"
-#include "io/weight_loader.h"
 #include "mini_infer/config/model_config/model_config.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/nn/models/gpt.h"
@@ -19,7 +18,8 @@ std::unique_ptr<Model> LoadModel(const std::filesystem::path& path, Device devic
     return LoadCausalLM(*LoadModelConfig(config_file), device);
 }
 
-std::unique_ptr<CausalLM> LoadCausalLM(const ModelConfig& config, Device device) {
+std::unique_ptr<CausalLM> LoadCausalLM(const ModelConfig& config, Device device,
+                                       const LoadConfig& load_config) {
     NoGradGuard no_grad;
     std::unique_ptr<CausalLM> model;
     // 按实际配置类型构造模型，模型独占自己的配置，调用方可以继续复用原配置。
@@ -30,15 +30,15 @@ std::unique_ptr<CausalLM> LoadCausalLM(const ModelConfig& config, Device device)
     } else {
         throw std::invalid_argument("Unsupported model: " + std::string(config.model_type));
     }
-    model->load_weights(config.model_dir / "model.safetensors");
+    model->load_weights(config.model_dir / "model.safetensors", load_config);
     return model;
 }
 
-void Model::save(const fs::path& directory) const {
-    SaveModel(directory, *this);
+void SaveModel(const fs::path& directory, const Model& model) {
+    model.save(directory);
 }
 
-void SaveModel(const fs::path& directory, const Model& model) {
+void Model::save(const fs::path& directory) const {
     // 先写完整，再替换同名文件。其他仓库文件不属于本次导出。
     fs::create_directories(directory);
     const auto staging = directory / ".saving";
@@ -47,8 +47,8 @@ void SaveModel(const fs::path& directory, const Model& model) {
     std::vector<fs::path> installed, previous;
     try {
         NoGradGuard no_grad;
-        SaveModelConfig(staging / "config.json", model.config());
-        SaveWeights(staging / "model.safetensors", model);
+        SaveModelConfig(staging / "config.json", config());
+        save_weights(staging / "model.safetensors");
 
         fs::create_directory(backup);
         for (const auto* name : {"model.safetensors", "config.json"}) {

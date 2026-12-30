@@ -14,6 +14,12 @@ InferenceConfig LoadInferenceConfig(const YAML::Node& setting) {
     const auto scheduler = GetNode(setting, "scheduler");
 
     InferenceConfig config;
+    if (const auto load = setting["load"]) {
+        if (!load.IsMap()) throw std::invalid_argument("setting.load must be a mapping");
+        if (const auto weight_packing = load["weight_packing"]) {
+            config.load_config.weight_packing = weight_packing.as<bool>();
+        }
+    }
     config.scheduler_config.max_batch_size = GetNode(scheduler, "max_batch_size").as<std::size_t>();
     if (const auto max_batched_tokens = scheduler["max_batched_tokens"]) {
         config.scheduler_config.max_batched_tokens = max_batched_tokens.as<std::size_t>();

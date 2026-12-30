@@ -48,7 +48,7 @@ Engine::Engine(const InferenceConfig& inference_config, const ModelConfig& model
         logger.progress("Worker | Loading weights from " + model_config.model_dir.u8string());
     }
     worker_ = std::make_unique<Worker>(inference_config, model_config);
-    logger.progress("Worker | Weights loaded, profiling prefill memory");
+    logger.progress("Worker | model_load_ms=" + std::to_string(worker_->model_load_ms()) + ", profiling prefill memory");
     const auto budget_bytes = worker_->compute_kv_cache_budget();
     const BlockManagerConfig block_manager_config(inference_config, model_config, budget_bytes);
     scheduler_ = std::make_unique<Scheduler>(scheduler_config, block_manager_config, metrics);

@@ -27,6 +27,7 @@
 #include "inference/cache_manager.h"
 #include "inference/request.h"
 #include "inference/scheduler.h"
+#include "../models/weight_init_fixture.h"
 
 namespace {
 
@@ -171,6 +172,7 @@ void CheckLlamaBuffers(Device device, Dtype dtype, int head_dim) {
     config.layers = 3;
     config.tie_word_embeddings = dtype == Dtype::kBFloat16;
     Llama model(config, device);
+    InitializeLlama(model);
     BlockManagerConfig pool;
     pool.block_size = kBlockSize;
     pool.device = device;
@@ -371,6 +373,7 @@ void CheckConfig(const std::filesystem::path& path) {
 
     const auto setting = YAML::Load("{scheduler: {max_batch_size: 1}}");
     const auto defaults = LoadInferenceConfig(setting);
+    Check(!defaults.load_config.weight_packing, "weight packing is opt-in");
     Check(defaults.scheduler_config.max_batched_tokens == std::numeric_limits<std::size_t>::max(), "optional step token budget");
     Check(defaults.scheduler_config.chunk_size == 0, "prefill chunking defaults to off");
     Check(defaults.max_seq_len == std::numeric_limits<std::size_t>::max() && defaults.max_new_token == 0 &&
@@ -379,6 +382,13 @@ void CheckConfig(const std::filesystem::path& path) {
     Check(defaults.resolve_max_input_tokens(128) == 128, "unlimited budget uses model context length");
     CheckThrows<std::invalid_argument>([&] { defaults.resolve_max_input_tokens(-1); }, "negative context length");
     auto custom = YAML::Clone(setting);
+    custom["load"]["weight_packing"] = true;
+    Check(LoadInferenceConfig(custom).load_config.weight_packing, "enable weight packing");
+    custom["load"]["weight_packing"] = false;
+    Check(!LoadInferenceConfig(custom).load_config.weight_packing, "disable weight packing");
+    custom["load"] = true;
+    CheckThrows<std::invalid_argument>([&] { LoadInferenceConfig(custom); }, "load must be a mapping");
+    custom.remove("load");
     custom["scheduler"]["chunk_size"] = 0;
     Check(LoadInferenceConfig(custom).scheduler_config.chunk_size == 0, "zero disables prefill chunking");
     custom["max_seq_len"] = 32;
@@ -457,7 +467,8 @@ void CheckConfig(const std::filesystem::path& path) {
 void CheckIncrementalForward(Device device) {
     NogradNode no_grad;
     const GPTConfig config{16, 4, 8, 2, 2};
-    GPT model(config, device, 7);
+    GPT model(config, device);
+    InitializeGPT(model, 7);
     const auto block_manager_config = MakeBlockManagerConfig(config, 2, device);
     CacheManager cache(block_manager_config);
     const auto& blocks = cache.block_manager();
@@ -517,7 +528,8 @@ void CheckIncrementalForward(Device device) {
 void CheckBatchDecode(Device device) {
     NogradNode no_grad;
     const GPTConfig config{16, 4, 8, 2, 2};
-    GPT model(config, device, 7);
+    GPT model(config, device);
+    InitializeGPT(model, 7);
     const auto block_manager_config = MakeBlockManagerConfig(config, 4, device);
     BlockManager blocks(block_manager_config);
     const auto pages = blocks.allocate_block(4);
@@ -580,7 +592,8 @@ void CheckPackedIds(Device device) {
 void CheckPagedBatchForward(Device device) {
     NogradNode no_grad;
     const GPTConfig config{16, 8, 8, 2, 2};
-    GPT model(config, device, 7);
+    GPT model(config, device);
+    InitializeGPT(model, 7);
     const SchedulerConfig scheduler_config{2};
     Scheduler scheduler(scheduler_config, MakeBlockManagerConfig(config, 3, device));
     std::vector<RequestResult> results;
@@ -969,7 +982,8 @@ void CheckPagedBackward(Device device) {
 
 void CheckPagedGPTBackward(Device device) {
     const GPTConfig config{16, 8, 4, 2, 1};
-    GPT model(config, device, 7);
+    GPT model(config, device);
+    InitializeGPT(model, 7);
     BlockManager blocks(MakeBlockManagerConfig(config, 2, device));
     const auto a = blocks.allocate_block(1).value();
     const auto b = blocks.allocate_block(1).value();

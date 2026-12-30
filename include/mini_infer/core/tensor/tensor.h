@@ -142,6 +142,7 @@ public:
     Tensor& to_(Device device, Dtype dtype);
 
 private:
+    friend struct TensorImpl;
     friend struct TensorMetadataTestAccess;
 
     Tensor& FillValue(const void* host_value);

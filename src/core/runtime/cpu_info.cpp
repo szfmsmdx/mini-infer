@@ -58,7 +58,7 @@ std::string SharedL3(const std::string& path) {
 } // namespace
 
 std::vector<PhysicalCore> ReadPhysicalCores(const cpu_set_t& allowed, const std::string& sysfs,
-                                           std::vector<int>& siblings) {
+                                            std::vector<int>& siblings) {
     std::set<std::string> seen;
     std::vector<PhysicalCore> cores;
     siblings.clear();

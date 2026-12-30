@@ -46,7 +46,7 @@ struct PhysicalCore {
 };
 
 std::vector<PhysicalCore> ReadPhysicalCores(const cpu_set_t& allowed, const std::string& sysfs,
-                                           std::vector<int>& siblings);
+                                            std::vector<int>& siblings);
 #endif
 
 #ifdef MINI_INFER_X86_AVX2

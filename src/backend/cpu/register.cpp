@@ -122,6 +122,8 @@ void RegisterCPUKernels(KernelTable& table) {
             SoftmaxBackwardCPU(prob, grad, dim, dx);
         });
     table.matmul.register_fn(Device::kCPU, +[](DeviceContext&, const Tensor& a, const Tensor& b, Tensor& out) { MatmulCPU(a, b, out); });
+    table.try_pack_linear_weight.register_fn(Device::kCPU, TryPackLinearWeightCPU);
+    table.packed_matmul.register_fn(Device::kCPU, +[](DeviceContext&, const Tensor& x, const Tensor& packed, Tensor& out) { PackedMatmulCPU(x, packed, out); });
     table.matmul_backward.register_fn(Device::kCPU,
         +[](DeviceContext&, const Tensor& a, const Tensor& b, const Tensor& grad,
             Tensor& da, Tensor& db) {

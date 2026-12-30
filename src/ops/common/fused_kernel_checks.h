@@ -9,7 +9,7 @@
 
 namespace mtensor {
 
-// 调用方已校验输入 [M,K] 和两份权重 [N,K]。这里只判断融合内核能否处理当前布局。
+// 调用方已校验输入 [M,K] 和两份权重的逻辑形状 [N,K]。融合内核只支持 CUDA 二维矩阵。
 inline bool CanFuseGateUpSwiGLU(const Tensor& x, const Tensor& gate_weight, const Tensor& up_weight) {
     if (x.device() != Device::kCUDA || x.dtype() != Dtype::kBFloat16) return false;
 
