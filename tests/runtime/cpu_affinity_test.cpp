@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/runtime/cpu_affinity.h"
+#include "mini_infer/core/runtime/environment.h"
 
 namespace {
 
@@ -107,11 +108,22 @@ int main(int argc, char** argv) try {
     const int before = omp_get_max_threads();
     const auto& order = mode == "auto" ? topology.preferred : topology.cpus;
     const int expected = mode == "auto" ? static_cast<int>(order.size()) : 2;
+    mtensor::RuntimeConfig config;
+    if (mode == "configured") config.num_threads = expected;
     struct Interrupted {};
     try {
-        mtensor::ScopedCpuAffinity affinity;
+        mtensor::ScopedEnvironment execution_env(mtensor::Device::kCPU, config);
         if (omp_get_max_threads() != expected) throw std::runtime_error("Unexpected thread budget");
         const auto cpus = CheckTeam(expected, allowed, mode != "inherit");
+        if (mode == "configured") {
+            mtensor::ScopedEnvironment nested_env(mtensor::Device::kCPU, {77, 1});
+            if (omp_get_max_threads() != 1 || mtensor::ScopedEnvironment::default_seed() != 77) {
+                throw std::runtime_error("Nested execution did not apply its configuration");
+            }
+        }
+        if (omp_get_max_threads() != expected || mtensor::ScopedEnvironment::default_seed() != config.seed) {
+            throw std::runtime_error("Outer execution configuration was not restored");
+        }
         if (mode != "inherit") {
             if (!std::is_permutation(cpus.begin(), cpus.end(), order.begin())) throw std::runtime_error("Unexpected worker CPU set");
             std::set<std::string> used;
@@ -128,6 +140,7 @@ int main(int argc, char** argv) try {
         // 失败的前向也必须还原调用方的线程预算和亲和性。
     }
     if (omp_get_max_threads() != before) throw std::runtime_error("Thread budget not restored");
+    if (mtensor::ScopedEnvironment::is_active(mtensor::Device::kCPU)) throw std::runtime_error("Execution scope leaked");
     CheckTeam(expected, allowed, false);
     return 0;
 } catch (const std::exception& e) {

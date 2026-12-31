@@ -95,6 +95,7 @@ add_library(mini_infer STATIC
     src/core/runtime/cpu_affinity.cpp
     src/core/runtime/cpu_info.cpp
     src/core/runtime/device_context.cpp
+    src/core/runtime/environment.cpp
     src/core/runtime/memory.cpp
     src/core/tensor/check.cpp
     src/core/tensor/print.cpp

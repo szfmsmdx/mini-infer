@@ -13,6 +13,7 @@
 #include "core/profiler/profiler.h"
 #include "inference/block_manager.h"
 #include "inference/worker.h"
+#include "mini_infer/core/runtime/environment.h"
 #include "mini_infer/core/runtime/synchronize.h"
 #include "mini_infer/inference/model_input.h"
 
@@ -105,6 +106,7 @@ std::vector<ModelResult> RunModelBench(const Config& config, const std::vector<M
     // latency 和 fixed 绕过 Scheduler，depth 和 prefill 都按整段提交给 Worker。
     auto inference = config.inference_config;
     inference.scheduler_config.chunk_size = 0;
+    ScopedEnvironment execution_env(inference.device, inference.runtime_config);
     Worker worker(inference, model_config);
     BlockManager blocks({inference, model_config, worker.compute_kv_cache_budget()});
     std::vector<ModelResult> results;

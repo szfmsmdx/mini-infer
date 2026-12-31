@@ -1,6 +1,5 @@
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 
 #include "mini_infer/inference/async_engine.h"
@@ -72,44 +71,23 @@ void AsyncEngine::stop() {
 }
 
 void AsyncEngine::run([[maybe_unused]] profile::Metrics* metrics) {
-    std::unordered_map<RequestId, std::shared_ptr<Response>> responses;
-    // 按 req_id 将推理和批量取消的结果分发给对应的 Response，发出终态后移除映射。
-    const auto dispatch = [&responses](std::vector<RequestResult> results) {
-        profile::Scope dispatch_results(profile::Tag::Dispatch);
-        for (auto& result : results) {
-            const auto id = result.req_id.value();
-            const bool finished = result.is_finished();
-            responses.at(id)->publish(std::move(result));
-            if (finished) responses.erase(id);
-        }
-    };
+    ResponseMap responses;
     std::vector<PendingRequest> pending;
     std::vector<std::shared_ptr<Response>> cancellations;
     std::vector<RequestId> cancel_ids;
     RequestStatus status = RequestStatus::kCancelled;
     std::string failure;
     try {
-        for (;;) {
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                while (!stopping_ && pending_.empty() && cancellations_.empty() && !engine_.has_unfinished_requests()) {
-                    profile::Scope wait(profile::Tag::WaitRequests);
-                    work_.wait(lock);
-                }
-                if (stopping_) break;
-                // 锁内只交换队列，锁外处理本轮请求。推理期间 HTTP 线程仍可入队。
-                pending.swap(pending_);
-                cancellations.swap(cancellations_);
-            }
-
-            // 未提交的请求在下面直接跳过。已结束的请求不再发出第二个终态。
+        auto execution_env = engine_.execution_scope();
+        while (wait_for_work(pending, cancellations)) {
+            // 只取消已接收且未结束的请求。尚无 ID 的请求在提交前检查取消标记。
             for (const auto& response : cancellations) {
                 const auto id = response->req_id_;
                 if (id && responses.count(*id)) cancel_ids.push_back(*id);
             }
             cancellations.clear();
             if (!cancel_ids.empty()) {
-                dispatch(engine_.cancel(cancel_ids));
+                dispatch(responses, engine_.cancel(cancel_ids));
                 cancel_ids.clear();
             }
 
@@ -131,20 +109,19 @@ void AsyncEngine::run([[maybe_unused]] profile::Metrics* metrics) {
             }
             pending.clear();
 
-            if (engine_.has_unfinished_requests()) dispatch(engine_.step());
+            if (engine_.has_unfinished_requests()) dispatch(responses, engine_.step());
         }
 
         // 正常停服时，一次取消所有已提交但尚未结束的请求。
         for (const auto& entry : responses) cancel_ids.push_back(entry.first);
-        dispatch(engine_.cancel(cancel_ids));
+        dispatch(responses, engine_.cancel(cancel_ids));
     } catch (const std::exception& error) {
-        // 提交、取消或分发失败时，通知所有等待中的请求。
         status = RequestStatus::kError;
         failure = error.what();
         stop();
     }
 
-    // 停止接收请求后，先发布引擎终态，再唤醒仍在等待结果的消费者。
+    // 先发布引擎终态，再唤醒仍在等待结果的消费者。
 #ifdef ENABLE_SERVER_STATS
     if (metrics) metrics->stopped(status == RequestStatus::kError, pending_.size());
 #endif
@@ -159,6 +136,31 @@ void AsyncEngine::run([[maybe_unused]] profile::Metrics* metrics) {
     }
     pending_.clear();
     cancellations_.clear();
+}
+
+bool AsyncEngine::wait_for_work(std::vector<PendingRequest>& pending,
+                                std::vector<std::shared_ptr<Response>>& cancellations) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stopping_ && pending_.empty() && cancellations_.empty() && !engine_.has_unfinished_requests()) {
+        profile::Scope wait(profile::Tag::WaitRequests);
+        work_.wait(lock);
+    }
+    if (stopping_) return false;
+
+    // 锁内只交换队列，锁外处理本轮请求。推理期间 HTTP 线程仍可入队。
+    pending.swap(pending_);
+    cancellations.swap(cancellations_);
+    return true;
+}
+
+void AsyncEngine::dispatch(ResponseMap& responses, std::vector<RequestResult> results) {
+    profile::Scope dispatch_results(profile::Tag::Dispatch);
+    for (auto& result : results) {
+        const auto id = result.req_id.value();
+        const bool finished = result.is_finished();
+        responses.at(id)->publish(std::move(result));
+        if (finished) responses.erase(id);
+    }
 }
 
 } // namespace mtensor

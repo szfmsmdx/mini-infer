@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace mtensor {
 
@@ -28,6 +29,13 @@ struct RequestResult {
     }
 
     static RequestResult error(std::string reason, std::optional<RequestId> id = std::nullopt);
+};
+
+struct GenerationResult {
+    RequestId req_id;
+    RequestStatus status;
+    std::vector<std::int32_t> token_ids;
+    std::string error_message;
 };
 
 } // namespace mtensor

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "mini_infer/inference/engine.h"
@@ -55,14 +56,22 @@ private:
         std::shared_ptr<Response> response;
     };
 
+    using ResponseMap = std::unordered_map<RequestId, std::shared_ptr<Response>>;
+
     void run(profile::Metrics* metrics);
+    bool wait_for_work(std::vector<PendingRequest>& pending, std::vector<std::shared_ptr<Response>>& cancellations);
+    static void dispatch(ResponseMap& responses, std::vector<RequestResult> results);
 
     Engine engine_;
+
+    // 调用线程入队，推理线程在 mutex_ 保护下取走本轮请求。
     mutable std::mutex mutex_;
     std::condition_variable work_;
     bool stopping_ = false;
     std::vector<PendingRequest> pending_;
     std::vector<std::shared_ptr<Response>> cancellations_;
+
+    // 最后启动线程，确保 run() 用到的成员已构造。
     std::thread thread_;
 };
 
