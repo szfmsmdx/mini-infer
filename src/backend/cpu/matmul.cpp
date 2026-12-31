@@ -155,7 +155,7 @@ float DotBF16(const BFloat16* x, const BFloat16* w, std::size_t k) {
     return value;
 }
 
-// 同一段输入供多列复用，同一段权重供多行复用。各输出仍按原来的 K 顺序累加。
+// 同一段输入供多列复用，同一段权重供多行复用。行块大小决定 K 维的归约分组。
 template <int Rows, int Cols, typename Out>
 __attribute__((target("avx512f,avx512bf16"))) void ProjectBF16Columns(
     const BFloat16* x, const BFloat16* w, Out* output, std::size_t k, std::size_t n,
@@ -358,11 +358,9 @@ ProjectionBlocking ChooseProjectionBlocking(int m, int k, int n, int threads, st
 
 // X[M,K] @ W[N,K].T：按输出列或完整行组分工，线程独立算完每个点积。
 template <typename Out>
-void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
-                    int m, int k, int n, std::size_t x_stride, std::size_t w_stride) {
-    // 原生点积直接读取输入，K 有尾项或输入有极小值时保留 AVX2 路径。
+void ProjectBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
+                     int m, int k, int n, std::size_t x_stride, std::size_t w_stride, bool native) {
 #ifdef MINI_INFER_X86_BF16
-    const bool native = k % kBF16Vector == 0 && cpu::HasAVX512BF16() && FirstTinyBF16Row(x, m, k, x_stride) == m;
     const auto cache = native && m >= kBF16Tile && n >= kBF16Tile ? cpu::GetCpuCache() : cpu::CpuCache{};
     if (cache.l1_data_bytes && cache.l2_bytes) {
         const auto work = static_cast<std::size_t>(m) * n * k;
@@ -388,8 +386,6 @@ void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
         }
         return;
     }
-#else
-    constexpr bool native = false;
 #endif
     const int rows = std::min(m, 128);
     const auto input_stride = ProjectionStride(k);
@@ -456,6 +452,28 @@ void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
         }
         first += count;
     }
+}
+
+template <typename Out>
+void MatmulBF16Rows(const BFloat16* x, const BFloat16* w, Out* output,
+                    int m, int k, int n, std::size_t x_stride, std::size_t w_stride) {
+#ifdef MINI_INFER_X86_BF16
+    if (k % kBF16Vector == 0 && cpu::HasAVX512BF16()) {
+        int row = FirstTinyBF16Row(x, m, k, x_stride);
+        // 保留原行块的归约分组，只用 AVX2 重算含极小值的行。单行回退时跳过原生点积。
+        if (m > 1 || row == m) {
+            ProjectBF16Rows(x, w, output, m, k, n, x_stride, w_stride, /*native=*/true);
+        }
+        while (row < m) {
+            ProjectBF16Rows(x + row * x_stride, w, output + static_cast<std::size_t>(row) * n,
+                            1, k, n, x_stride, w_stride, /*native=*/false);
+            if (++row == m) break;
+            row += FirstTinyBF16Row(x + row * x_stride, m - row, k, x_stride);
+        }
+        return;
+    }
+#endif
+    ProjectBF16Rows(x, w, output, m, k, n, x_stride, w_stride, /*native=*/false);
 }
 #endif
 

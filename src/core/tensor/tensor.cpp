@@ -138,6 +138,16 @@ Tensor& Tensor::operator=(Tensor&& other) noexcept {
 std::uint64_t Tensor::version() const { return impl_ ? *impl_->version : 0; }
 void Tensor::update_version() { if (impl_) ++(*impl_->version); }
 
+bool TensorImpl::HasStorageViews(const Tensor& tensor) {
+    return tensor.impl_ && tensor.impl_->storage.use_count() > 1;
+}
+
+void TensorImpl::ReplaceData(Tensor& target, Tensor&& replacement) {
+    target.update_version();
+    *replacement.impl_->version = target.version();
+    *target.impl_ = std::move(*replacement.impl_);
+}
+
 Tensor Tensor::MakeView(ShapeView shape, StrideView stride, std::size_t offset_delta) const {
     if (!impl_) return EmptyWithOptions(dtype(), device());
     const auto parent_offset = impl_->storage_offset;

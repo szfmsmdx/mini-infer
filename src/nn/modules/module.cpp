@@ -4,7 +4,6 @@
 
 #include "mini_infer/nn/modules/module.h"
 #include "core/tensor/check.h"
-#include "core/tensor/tensor_impl.h"
 
 namespace mtensor {
 namespace {
@@ -18,21 +17,6 @@ void VisitTree(Node& node, const Visitor& visit, std::unordered_set<const Module
     for (const auto& [child_name, child] : node.named_children()) {
         VisitTree<Node>(*child, visit, visited, child_name, depth + 1);
     }
-}
-
-template <typename Node, typename Visitor>
-void VisitNamedModules(Node& root, const Visitor& visit) {
-    std::string path;
-    std::vector<std::size_t> lengths;
-    std::unordered_set<const Module*> visited;
-    VisitTree(root, [&](Node& module, std::string_view name, std::size_t depth) {
-        // 回到同层的兄弟节点时，保留它们共同的父路径。
-        lengths.resize(depth);
-        path.resize(depth == 0 ? 0 : lengths.back());
-        if (!path.empty()) path += '.';
-        path += name;
-        lengths.push_back(path.size());
-        visit(module, path, depth); }, visited);
 }
 
 } // namespace
@@ -58,16 +42,15 @@ Module& Module::to_(Device device, Dtype dtype) {
 
 Module& Module::convert(std::optional<Device> device, std::optional<Dtype> dtype) {
     if (dtype) CheckFloatingDtype(*dtype, "Module::to_ requires a floating-point dtype");
-    std::unordered_set<const Module*> visited;
-    VisitTree(*this, [&](Module& module, std::string_view, std::size_t) {
+    const auto convert_parameters = [&](Module& module, std::string_view, std::size_t) {
         for (auto& entry : module.parameters_) {
             auto& parameter = entry.tensor;
-            const auto target_device = device.value_or(parameter.device());
-            const auto target_dtype = dtype.value_or(parameter.dtype());
-            if (target_device == parameter.device() && target_dtype == parameter.dtype()) continue;
-            TensorImpl::ConvertInPlace(parameter, module.unpack_parameter(parameter), target_device, target_dtype);
+            module.convert_parameter(parameter, device.value_or(parameter.device()), dtype.value_or(parameter.dtype()));
         }
-        if (dtype && &module != this) module.dtype_ = *dtype; }, visited);
+        if (dtype && &module != this) module.dtype_ = *dtype;
+    };
+    std::unordered_set<const Module*> visited;
+    VisitTree(*this, convert_parameters, visited);
     // 整棵树迁移成功后再更新根模块的精度，和 Model::to_ 更新配置的时机一致。
     if (dtype) dtype_ = *dtype;
     return *this;
@@ -126,32 +109,36 @@ std::vector<Tensor> Module::parameters() const {
     return result;
 }
 
-void Module::visit_named_modules(const ModuleVisitor& visit_fn) const {
-    VisitNamedModules(*this, visit_fn);
+void Module::visit_named_modules(
+    const std::function<void(const Module&, std::string_view module_path, std::size_t depth)>& visit) const {
+    std::string module_path;
+    std::vector<std::size_t> lengths;
+    const auto visit_path = [&](const Module& module, std::string_view registered_name, std::size_t depth) {
+        // 回到同层的兄弟节点时，保留它们共同的父路径。
+        lengths.resize(depth);
+        module_path.resize(depth == 0 ? 0 : lengths.back());
+        if (!module_path.empty()) module_path += '.';
+        module_path += registered_name;
+        lengths.push_back(module_path.size());
+        visit(module, module_path, depth);
+    };
+    std::unordered_set<const Module*> visited;
+    visit_module_tree(visit_path, visited);
 }
 
-void Module::visit_parameter_slots(const std::function<void(const std::string&, Tensor&, const Module&)>& visit) {
-    VisitNamedModules(*this, [&](Module& module, std::string_view path, std::size_t) {
-        for (auto& entry : module.parameters_) {
-            visit(entry.full_name(path), entry.tensor, module);
-        }
-    });
-}
-
-void Module::visit_unpacked_parameters(const std::function<void(const std::string&, const Tensor&)>& visit) const {
-    visit_named_modules([&](const Module& module, std::string_view path, std::size_t) {
+void Module::visit_named_parameters(
+    const std::function<void(const std::string&, const Tensor&, const Module&)>& visit) const {
+    visit_named_modules([&](const Module& module, std::string_view module_path, std::size_t) {
         for (const auto& entry : module.parameters_) {
-            visit(entry.full_name(path), module.unpack_parameter(entry.tensor));
+            visit(entry.full_name(module_path), entry.tensor, module);
         }
     });
 }
 
 std::vector<std::pair<std::string, Tensor>> Module::named_parameters() const {
     std::vector<std::pair<std::string, Tensor>> result;
-    visit_named_modules([&](const Module& module, std::string_view path, std::size_t) {
-        for (const auto& entry : module.parameters_) {
-            result.emplace_back(entry.full_name(path), entry.tensor);
-        }
+    visit_named_parameters([&](const std::string& name, const Tensor& parameter, const Module&) {
+        result.emplace_back(name, parameter);
     });
     return result;
 }

@@ -24,7 +24,7 @@ public:
     Model& to_(Device device, Dtype dtype) override;
 
     // 从 safetensors 文件更新已有参数，不读取配置或重建模型。
-    // 只在首次加载推理模型时启用打包。
+    // 按本次 load_config 选择布局。默认恢复普通布局，开启打包时仅用于推理。
     void load_weights(const std::filesystem::path& path, const LoadConfig& load_config = {});
     void save(const std::filesystem::path& directory) const;
 

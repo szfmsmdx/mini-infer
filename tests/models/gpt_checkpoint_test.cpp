@@ -856,6 +856,61 @@ void CheckWorkerPacking(const fs::path& directory) {
     packed.profile_run();
 }
 
+void CheckPackedReload(const GPTConfig& config) {
+    NoGradGuard no_grad;
+    const auto file = config.model_dir / "model.safetensors";
+    GPT model(config, Device::kCPU);
+    auto parameters = model.named_parameters();
+    auto& [name, q] = parameters.at(2);
+    Check(name == "decoder_0.q.weight", "expected the first query projection");
+    q.fill_(42);
+    const auto old_view = q.transpose(0, 1);
+    const auto version = q.version();
+    model.load_weights(file, LoadConfig{true});
+    const bool packed = SupportsProjectionPacking();
+    Check(q.dim() == (packed ? 4 : 2) && q.shares_storage(model.parameters()[2]) && q.version() == version + 1,
+          "first load must update existing parameter handles");
+    if (packed) {
+        Check(!q.shares_storage(old_view) && static_cast<const BFloat16*>(old_view.data_ptr())[0].bits == EncodeBFloat16(42),
+              "a view of the old matrix must not see packed bytes");
+    }
+
+    // 文件里多一层，已登记的权重都能匹配，最后才会发现数量不对。
+    auto extra_config = config;
+    ++extra_config.layers;
+    GPT extra(extra_config, Device::kCPU);
+    InitializeGPT(extra, 13);
+    const auto extra_dir = config.model_dir / "extra-layer";
+    extra.save(extra_dir);
+    const auto before = q.clone();
+    ExpectError("Weight count differs from model", [&] { model.load_weights(extra_dir / "model.safetensors"); });
+    Check(q.version() == version + 1 && q.shape() == before.shape() &&
+              std::memcmp(q.data_ptr(), before.data_ptr(), q.nbytes()) == 0,
+          "invalid checkpoint changed the existing layout or values");
+
+    q.zero_();
+    model.load_weights(file, LoadConfig{true});
+    Check(q.shape() == before.shape() && std::memcmp(q.data_ptr(), before.data_ptr(), q.nbytes()) == 0,
+          "repacking an existing model did not reload the checkpoint");
+    model.load_weights(file);
+    const auto reference = LoadCausalLM(config, Device::kCPU)->parameters();
+    for (std::size_t i = 0; i < parameters.size(); ++i) {
+        const auto& weight = parameters[i].second;
+        Check(weight.shape() == reference[i].shape() && weight.requires_grad() == reference[i].requires_grad() &&
+                  std::memcmp(weight.data_ptr(), reference[i].data_ptr(), weight.nbytes()) == 0,
+              "default reload must restore ordinary checkpoint parameters");
+    }
+
+    // 同一层原本可以打包，新文件中的极小值使这一层回退到二维布局。
+    q[0][0].fill_(0x1p-60f);
+    const auto fallback_dir = config.model_dir / "tiny";
+    model.save(fallback_dir);
+    model.load_weights(file, LoadConfig{true});
+    model.load_weights(fallback_dir / "model.safetensors", LoadConfig{true});
+    Check(q.dim() == 2 && static_cast<const BFloat16*>(q.data_ptr())[0].bits == EncodeBFloat16(0x1p-60f),
+          "repacking fallback must use the new matrix and its logical shape");
+}
+
 void CheckGPTPacking(const fs::path& directory) {
     GPTConfig config{32, 8, 16, 2, 1};
     config.dtype = Dtype::kBFloat16;
@@ -865,6 +920,7 @@ void CheckGPTPacking(const fs::path& directory) {
         InitializeGPT(model, 7);
         model.save(directory);
     }
+    if (kLoadDevice == Device::kCPU) CheckPackedReload(config);
     InferenceConfig inference;
     inference.load_config.weight_packing = true;
     inference.scheduler_config = {1, 8};

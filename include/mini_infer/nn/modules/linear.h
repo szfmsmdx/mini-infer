@@ -26,7 +26,7 @@ public:
     bool has_bias() const noexcept { return bias_index_.has_value(); }
 
 private:
-    Tensor unpack_parameter(const Tensor& parameter) const override;
+    void convert_parameter(Tensor& parameter, Device device, Dtype dtype) const override;
 
     std::size_t weight_index_;
     std::optional<std::size_t> bias_index_;

@@ -69,10 +69,9 @@ protected:
     std::size_t register_parameter(std::string name, Tensor tensor);
     const Tensor& parameter(std::size_t index) const { return parameters_.at(index).tensor; }
 
-    // 加载时访问参数全名、登记的句柄和直接注册它的模块。遍历期间不得增删参数或子模块。
-    void visit_parameter_slots(const std::function<void(const std::string&, Tensor&, const Module&)>& visit);
-    // 导出时逐个还原参数，临时存储只需保留到本次回调结束。
-    void visit_unpacked_parameters(const std::function<void(const std::string&, const Tensor&)>& visit) const;
+    // 按登记顺序访问参数全名、登记的句柄和直接注册它的模块。共享模块只访问一次。
+    void visit_named_parameters(
+        const std::function<void(const std::string&, const Tensor&, const Module&)>& visit) const;
 
     // 可以共享子模块，调用方须保证登记关系无环。
     template <typename T>
@@ -82,11 +81,14 @@ protected:
     }
 
 private:
-    // 保存或迁移时由登记参数的模块解释布局；普通参数直接复用句柄。
-    virtual Tensor unpack_parameter(const Tensor& parameter) const { return parameter; }
+    // 只有使用专用布局的层需要在迁移前还原参数。
+    virtual void convert_parameter(Tensor& parameter, Device device, Dtype dtype) const {
+        parameter.to_(device, dtype);
+    }
 
-    // 回调的名称是相对当前模块的完整路径，共享模块取深度优先遍历的首条路径。
-    void visit_named_modules(const ModuleVisitor& visit_fn) const;
+    // 与 visit_module_tree 的局部注册名不同，这里传入相对当前模块的完整路径。
+    void visit_named_modules(
+        const std::function<void(const Module&, std::string_view module_path, std::size_t depth)>& visit) const;
     Module& convert(std::optional<Device> device, std::optional<Dtype> dtype);
     void register_child(std::string name, std::shared_ptr<Module> child);
     void check_registration_name(const std::string& name) const;
@@ -97,8 +99,8 @@ private:
         std::string name;
         Tensor tensor;
 
-        std::string full_name(std::string_view path) const {
-            return path.empty() ? name : std::string(path) + "." + name;
+        std::string full_name(std::string_view module_path) const {
+            return module_path.empty() ? name : std::string(module_path) + "." + name;
         }
     };
     std::vector<Parameter> parameters_;

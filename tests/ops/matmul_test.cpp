@@ -166,6 +166,32 @@ void CheckBF16Projection(int m, int k, int n, int offset = 0, int padding = 2) {
 }
 
 #ifndef MATMUL_TEST_CUDA
+void CheckBF16RowIsolation() {
+    NoGradGuard no_grad;
+    constexpr int k = 96, n = 16;
+    auto weight = full({n, k}, 0, Dtype::kBFloat16);
+    // 两个向量累加器先算 2^25 + 1，单个累加器先抵消正负项。换内核会改变第 0 列。
+    weight[0][0].fill_(0x1p25f);
+    weight[0][32].fill_(-0x1p25f);
+    weight[0][64].fill_(1);
+    weight[1][1].fill_(2);
+    const auto rhs = weight.transpose(0, 1);
+    for (int rows : {2, 8}) {
+        auto input = full({rows, k}, 1, Dtype::kBFloat16);
+        const auto baseline = input.matmul(rhs);
+        input[1][1].fill_(0x1p-60f);
+        const auto mixed = input.matmul(rhs);
+        const auto* before = static_cast<const BFloat16*>(baseline.data_ptr());
+        const auto* after = static_cast<const BFloat16*>(mixed.data_ptr());
+        for (int row = 0; row < rows; ++row) {
+            if (row != 1 && std::memcmp(before + row * n, after + row * n, n * sizeof(BFloat16)) != 0) {
+                throw std::runtime_error("a tiny BF16 activation changed another row");
+            }
+        }
+        if (after[n + 1].bits != EncodeBFloat16(0x1p-59f)) throw std::runtime_error("BF16 fallback row changed");
+    }
+}
+
 void CheckPackedProjection() {
     NoGradGuard no_grad;
     constexpr int k = 64, n = 32;
@@ -174,12 +200,14 @@ void CheckPackedProjection() {
     auto weight = Tensor(values.data(), {n, k}, Dtype::kFloat32).to(Dtype::kBFloat16);
     const auto rhs = weight.transpose(0, 1);
     Tensor packed({n, k}, Dtype::kBFloat16);
-    auto short_weight = packed.narrow(0, 0, n - 1);
-    auto strided = packed.narrow(1, 0, k - 2);
-    if (try_pack_linear_weight(weight.data_ptr(), weight) ||
-        try_pack_linear_weight(weight.data_ptr(), short_weight) ||
-        try_pack_linear_weight(weight.data_ptr(), strided) || packed.version() != 0) {
-        throw std::runtime_error("packed an unsupported projection");
+    {
+        auto short_weight = packed.narrow(0, 0, n - 1);
+        auto strided = packed.narrow(1, 0, k - 2);
+        if (TryPackLinearWeight(weight.data_ptr(), weight) ||
+            TryPackLinearWeight(weight.data_ptr(), short_weight) ||
+            TryPackLinearWeight(weight.data_ptr(), strided) || packed.version() != 0) {
+            throw std::runtime_error("packed an unsupported projection");
+        }
     }
 
     // 模拟地址未对齐的映射区。成功时只改变已有目标的布局，不另分配权重。
@@ -190,7 +218,7 @@ void CheckPackedProjection() {
 #ifdef MINI_INFER_X86_AVX2
     supported = cpu::HasAVX2();
 #endif
-    if (try_pack_linear_weight(bytes.data() + 1, packed) != supported ||
+    if (TryPackLinearWeight(bytes.data() + 1, packed) != supported ||
         packed.data_ptr() != original || packed.nbytes() != weight.nbytes() ||
         packed.version() != (supported ? 1u : 0u) || packed.dim() != (supported ? 4 : 2)) {
         throw std::runtime_error("packing must reuse the destination and update it only on success");
@@ -225,7 +253,7 @@ void CheckPackedProjection() {
     weight[0][32].fill_(-0x1p25f);
     weight[17][1].fill_(2);
     Tensor cancellation({n, k}, Dtype::kBFloat16);
-    if (!try_pack_linear_weight(weight.data_ptr(), cancellation)) throw std::runtime_error("packing failed");
+    if (!TryPackLinearWeight(weight.data_ptr(), cancellation)) throw std::runtime_error("packing failed");
     auto input = full({8, k}, 1, Dtype::kBFloat16);
     Tensor baseline({8, n}, Dtype::kBFloat16), mixed({8, n}, Dtype::kBFloat16);
     linear_out(input, cancellation, baseline);
@@ -252,7 +280,7 @@ void CheckPackedProjection() {
         weight[0][0].fill_(extreme);
         auto unchanged = full({n, k}, 42, Dtype::kBFloat16);
         const auto version = unchanged.version();
-        if (try_pack_linear_weight(weight.data_ptr(), unchanged) || unchanged.version() != version ||
+        if (TryPackLinearWeight(weight.data_ptr(), unchanged) || unchanged.version() != version ||
             unchanged.dim() != 2 || static_cast<const BFloat16*>(unchanged.data_ptr())[0].bits != EncodeBFloat16(42)) {
             throw std::runtime_error("unsafe BF16 exponent changed destination");
         }
@@ -487,6 +515,7 @@ int main() {
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 #endif
 #ifndef MATMUL_TEST_CUDA
+        CheckBF16RowIsolation();
         CheckPackedProjection();
 #endif
         CheckFloat();

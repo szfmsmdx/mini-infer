@@ -37,8 +37,12 @@ Linear::Linear(Tensor weight, std::optional<Tensor> bias)
     if (bias) bias_index_ = register_parameter("bias", std::move(*bias));
 }
 
-Tensor Linear::unpack_parameter(const Tensor& parameter) const {
-    return &parameter == &weight() ? unpack_linear_weight(parameter) : parameter;
+void Linear::convert_parameter(Tensor& parameter, Device device, Dtype dtype) const {
+    if (&parameter == &weight()) {
+        ConvertLinearWeight(parameter, device, dtype);
+    } else {
+        parameter.to_(device, dtype);
+    }
 }
 
 Tensor Linear::forward(const Tensor& x) {

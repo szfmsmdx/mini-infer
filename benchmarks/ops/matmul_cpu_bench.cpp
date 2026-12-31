@@ -163,7 +163,7 @@ void RunCase(int m, bool transposed_weight, const Options& options) {
     double pack_ms = 0;
     if (options.weight_packing && transposed_weight && c.dtype() == Dtype::kBFloat16) {
         packed = Tensor(weights.shape(), weights.dtype());
-        const auto [supported, elapsed_ms] = TimeMs(try_pack_linear_weight, weights.data_ptr(), packed);
+        const auto [supported, elapsed_ms] = TimeMs(TryPackLinearWeight, weights.data_ptr(), packed);
         pack_ms = elapsed_ms;
         if (!supported) packed = Tensor();
     }

@@ -122,32 +122,25 @@ Tensor& Tensor::to_(Dtype dtype) {
 
 Tensor& Tensor::to_(Device device, Dtype dtype) {
     if (device == this->device() && dtype == this->dtype()) return *this;
-    TensorImpl::ConvertInPlace(*this, *this, device, dtype);
-    return *this;
-}
+    if (grad_node()) throw std::invalid_argument("Tensor::to_ requires a leaf tensor");
 
-void TensorImpl::ConvertInPlace(Tensor& target, const Tensor& source, Device device, Dtype dtype) {
-    if (target.grad_node()) throw std::invalid_argument("Tensor::to_ requires a leaf tensor");
     NoGradGuard no_grad;
-    auto converted = source.to(device);
+    auto converted = to(device);
     // 现有 cast 内核通过 FP32 在两种半精度之间转换。
-    if ((source.dtype() == Dtype::kFloat16 && dtype == Dtype::kBFloat16) ||
-        (source.dtype() == Dtype::kBFloat16 && dtype == Dtype::kFloat16)) {
+    if ((this->dtype() == Dtype::kFloat16 && dtype == Dtype::kBFloat16) ||
+        (this->dtype() == Dtype::kBFloat16 && dtype == Dtype::kFloat16)) {
         converted = converted.to(Dtype::kFloat32);
     }
     if (converted.dtype() != dtype) converted = converted.to(dtype);
-    if (!target.impl_) {
+    if (!impl_) {
         // 移动后的空句柄没有共享的 TensorImpl。
-        target = std::move(converted);
-        return;
+        *this = std::move(converted);
+        return *this;
     }
-    if (target.has_grad()) target.grad().to_(device, dtype);
-
-    // 保留共享句柄的身份。旧视图的前向快照失效，新存储从此独立计数。
-    target.update_version();
-    *converted.impl_->version = target.version();
-    converted.impl_->autograd_meta = std::move(target.impl_->autograd_meta);
-    *target.impl_ = std::move(*converted.impl_);
+    if (has_grad()) grad().to_(device, dtype);
+    converted.impl_->autograd_meta = std::move(impl_->autograd_meta);
+    TensorImpl::ReplaceData(*this, std::move(converted));
+    return *this;
 }
 
 Tensor Tensor::clone() const {
