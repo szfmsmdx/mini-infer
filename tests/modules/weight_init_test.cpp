@@ -1,10 +1,13 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
-#include <string>
+#include <type_traits>
+#include <vector>
 
 #include "mini_infer/nn/modules/embedding.h"
 #include "mini_infer/nn/modules/linear.h"
@@ -12,6 +15,7 @@
 #include "mini_infer/nn/modules/weight_init.h"
 
 namespace {
+using namespace mtensor;
 using namespace mtensor::weight_init;
 
 void CheckKaimingUniform() {
@@ -46,37 +50,102 @@ void CheckKaimingNormal() {
     }
 }
 
-void CheckNamedInitializers() {
-    using namespace mtensor;
-    const auto check_range = [](const Tensor& weight, float low, float high) {
-        const float* data = static_cast<const float*>(weight.data_ptr());
-        for (std::size_t i = 0; i < weight.numel(); ++i) {
-            if (!(low <= data[i] && data[i] <= high)) throw std::runtime_error("named initializer range");
-        }
-    };
-    const Linear linear(32, 16, "uniform");
-    check_range(linear.parameters()[0], 0.0f, 1.0f);
-    check_range(linear.parameters()[1], 0.0f, 0.0f);
-    const Embedding table(16, 32, std::string("kaiming_uniform"));
+static_assert(!std::is_constructible_v<Linear, int, int, const char*>);
+
+void CheckRange(const Tensor& weight, float low, float high) {
+    const auto* data = static_cast<const float*>(weight.data_ptr());
+    for (std::size_t i = 0; i < weight.numel(); ++i) {
+        if (!(low <= data[i] && data[i] <= high)) throw std::runtime_error("initializer range");
+    }
+}
+
+void CheckInitializers() {
+    Linear linear(32, 16);
+    Embedding table(16, 32);
+    RMSNorm scale(16, 1e-5f);
+    const auto parameters = linear.parameters();
+    if (parameters[0].version() || parameters[1].version() || table.weight().version() ||
+        scale.parameters().front().version()) {
+        throw std::runtime_error("construction must not write parameters");
+    }
+    linear.initialize_weights({{"", WeightInitKind::kUniform}});
+    CheckRange(parameters[0], 0.0f, 1.0f);
+    CheckRange(parameters[1], 0.0f, 0.0f);
+    table.initialize_weights({{"", WeightInitKind::kKaimingUniform}});
     const float bound = std::sqrt(6.0f / 32);
-    check_range(table.weight(), -bound, bound);
+    CheckRange(table.weight(), -bound, bound);
     const float finite = std::numeric_limits<float>::max();
-    check_range(Embedding(8, 16, "normal").weight(), -finite, finite);
-    check_range(Linear(16, 8, "kaiming_normal", false).parameters()[0], -finite, finite);
-    const RMSNorm default_scale(16, 1e-5f, Device::kCPU, "");
-    check_range(default_scale.parameters()[0], 1.0f, 1.0f);
-    const RMSNorm random_scale(16, 1e-5f, Device::kCPU, "uniform");
-    check_range(random_scale.parameters()[0], 0.0f, 1.0f);
-    const auto expect_invalid = [](auto make_layer) {
+    table.initialize_weights({{"", WeightInitKind::kNormal}});
+    CheckRange(table.weight(), -finite, finite);
+    linear.initialize_weights({{"", WeightInitKind::kKaimingNormal}});
+    CheckRange(linear.weight(), -finite, finite);
+    scale.initialize_weights({{"", WeightInitKind::kOnes}});
+    CheckRange(scale.parameters()[0], 1.0f, 1.0f);
+    scale.initialize_weights({{"", WeightInitKind::kUniform}});
+    CheckRange(scale.parameters()[0], 0.0f, 1.0f);
+}
+
+struct Group : Module {
+    using Module::register_module;
+};
+
+void CheckPathRules() {
+    Group model;
+    const auto attn = model.register_module("attn", std::make_shared<Group>());
+    const auto q = attn->register_module("q_proj", std::make_shared<Linear>(8, 4, false));
+    const auto k = attn->register_module("k_proj", std::make_shared<Linear>(8, 4, false));
+    const auto v = attn->register_module("v_proj", std::make_shared<Linear>(8, 4, false));
+    const auto other = model.register_module("attn_extra", std::make_shared<Linear>(8, 4, false));
+    model.register_module("shared_q", q);
+    const auto weight = q->weight();
+    const std::vector<ModuleWeightInit> initializers{
+        {"attn.q_proj", WeightInitKind::kKaimingUniform},
+        {"", WeightInitKind::kOnes},
+        {"attn", WeightInitKind::kZeros},
+    };
+    model.initialize_weights(initializers, 42);
+    std::array<float, 32> expected;
+    std::mt19937 rng(42);
+    kaiming_uniform_(expected.data(), Dtype::kFloat32, rng, 8, 4);
+    if (weight.version() != 1 || !weight.shares_storage(q->weight()) ||
+        !std::equal(expected.begin(), expected.end(), static_cast<const float*>(weight.data_ptr()))) {
+        throw std::runtime_error("shared Q must use the most specific rule exactly once");
+    }
+    CheckRange(k->weight(), 0, 0);
+    CheckRange(v->weight(), 0, 0);
+    CheckRange(other->weight(), 1, 1);
+
+    model.initialize_weights({
+        {"", WeightInitKind::kZeros},
+        {"attn", WeightInitKind::kNone},
+        {"attn.k_proj", WeightInitKind::kOnes},
+    });
+    CheckRange(other->weight(), 0, 0);
+    model.initialize_weights({{"attn.v_proj", WeightInitKind::kOnes}});
+    if (weight.version() != 1 || other->weight().version() != 2 || v->weight().version() != 2) {
+        throw std::runtime_error("unmatched or skipped weights changed");
+    }
+    CheckRange(k->weight(), 1, 1);
+    CheckRange(v->weight(), 1, 1);
+}
+
+void CheckInvalidRules() {
+    Group model;
+    const auto projection = model.register_module("proj", std::make_shared<Linear>(4, 8));
+    model.register_module("norm", std::make_shared<RMSNorm>(8, 1e-5f));
+    const auto reject = [&](const std::vector<ModuleWeightInit>& initializers) {
         try {
-            make_layer();
+            model.initialize_weights(initializers);
         } catch (const std::invalid_argument&) {
+            if (projection->weight().version() != 0) throw std::runtime_error("invalid rules changed weights");
             return;
         }
-        throw std::runtime_error("invalid initializer accepted");
+        throw std::runtime_error("invalid initialization rule accepted");
     };
-    expect_invalid([] { Linear invalid(8, 4, "unknown"); });
-    expect_invalid([] { RMSNorm scale(8, 1e-5f, Device::kCPU, "kaiming_normal"); });
+    reject({{"", WeightInitKind::kNormal}, {"proj.weight", WeightInitKind::kUniform}});
+    reject({{"proj", WeightInitKind::kNormal}, {"proj", WeightInitKind::kZeros}});
+    reject({{"", WeightInitKind::kKaimingNormal}});
+    reject({{"proj", WeightInitFn{}}});
 }
 
 } // namespace
@@ -85,7 +154,9 @@ int main() {
     try {
         CheckKaimingUniform();
         CheckKaimingNormal();
-        CheckNamedInitializers();
+        CheckInitializers();
+        CheckPathRules();
+        CheckInvalidRules();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

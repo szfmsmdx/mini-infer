@@ -22,6 +22,9 @@ public:
     Tensor forward(const ModelInput& input, bool last_only, Tensor* logits_out = nullptr) override;
 
 private:
+    // 独立的 LM Head 通过 matmul_out 写入 FP32 logits，权重必须保持二维。
+    bool supports_packed_weight(const Linear& layer) const override { return &layer != lm_head_.get(); }
+
     std::shared_ptr<Embedding> embed_tokens_;
     std::vector<std::shared_ptr<LlamaDecoderLayer>> layers_;
     std::shared_ptr<RMSNorm> norm_;

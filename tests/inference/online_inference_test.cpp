@@ -319,8 +319,8 @@ void CheckStartup(const fs::path& config_path, Device device) {
         for (const auto* stage : {"[INFO] [+", "mini-infer", "██", "▄", "▀",
                                   "Reading configuration", "mini_infer_gpt",
                                   expected_device, "dtype=float32", "Tokenizer |", "max_seq_len=4096", "Loading weights",
-                                  "profiling prefill", "prefill_peak=", "kv_budget=", "KV cache |", "Inference thread started",
-                                  ready.c_str(), health.c_str()}) {
+                                  "model_load_ms=", "profiling prefill", "prefill_peak=", "kv_budget=", "KV cache |",
+                                  "Inference thread started", ready.c_str(), health.c_str()}) {
             position = output.find(stage, position);
             Check(position != std::string::npos, stage);
         }

@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <functional>
 #include <random>
+#include <string>
+#include <variant>
 
 #include "mini_infer/core/tensor/dtype.h"
 
@@ -10,8 +12,22 @@ namespace mtensor {
 
 class Tensor;
 
-// 层分配连续的 CPU Tensor，回调按其 dtype 原地填充初值。
-using WeightInitializer = std::function<void(Tensor&)>;
+enum class WeightInitKind { kNone,
+                            kNormal,
+                            kUniform,
+                            kKaimingNormal,
+                            kKaimingUniform,
+                            kOnes,
+                            kZeros };
+
+// 回调按 dtype 原地填充连续的 CPU Tensor，只在 initialize_weights 期间调用。
+using WeightInitFn = std::function<void(Tensor&)>;
+
+struct ModuleWeightInit {
+    // 相对于调用 initialize_weights 的模块，按注册名用点分隔，不含参数名。
+    std::string module_path;
+    std::variant<WeightInitKind, WeightInitFn> initializer;
+};
 
 namespace weight_init {
 
@@ -29,8 +45,8 @@ void kaiming_uniform_(void* values, Dtype dtype, std::mt19937& rng, int fan_in, 
 void kaiming_normal_(void* values, Dtype dtype, std::mt19937& rng, int fan_in, int fan_out,
                      double a = 0.0, FanMode mode = FanMode::kFanIn);
 
-// 调用方持有 rng；层在构造期间立即消费初始化器。
-WeightInitializer make_normal_initializer(std::mt19937& rng, float stddev);
+// 调用方持有 rng，须保证它在初始化期间有效。
+WeightInitFn make_normal_initializer(std::mt19937& rng, float stddev);
 
 } // namespace weight_init
 } // namespace mtensor

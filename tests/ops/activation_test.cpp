@@ -297,6 +297,39 @@ void CheckGateUpSwiGLUOutInputs(Device device) {
         throw std::runtime_error("gate_up_swiglu_out wrote before checking both buffers");
 }
 
+void CheckPackedGateUpSwiGLU() {
+    constexpr auto dtype = Dtype::kBFloat16;
+    const auto x = full({2, 8}, 0.5f, dtype);
+    auto gate = full({32, 8}, 0.25f, dtype);
+    auto up = full({32, 8}, 0.5f, dtype);
+    gate[3][2].fill_(1.0f);
+    up[17][5].fill_(-1.0f);
+    // 手工构造两种布局，不依赖本机的 AVX2 / BF16 指令集。
+    const auto packed_gate = gate.reshape({2, 16, 8, 1}).transpose(1, 2).contiguous();
+    const auto packed_up = up.reshape({2, 16, 4, 2}).transpose(1, 2).contiguous();
+    if (!gate_up_swiglu_needs_up_buffer(x, packed_gate, up))
+        throw std::runtime_error("packed CPU projections need an up buffer");
+    try {
+        gate_up_swiglu(x, gate, packed_up);
+        throw std::runtime_error("packed gate_up_swiglu accepted grad mode");
+    } catch (const std::invalid_argument&) {
+    }
+
+    NoGradGuard no_grad;
+    const auto expected = gate_up_swiglu(x, gate, up);
+    const auto check = [&](const Tensor& g, const Tensor& u) {
+        const auto y = gate_up_swiglu(x, g, u);
+        Tensor out(expected.shape(), dtype), buffer(expected.shape(), dtype);
+        gate_up_swiglu_out(x, g, u, out, &buffer);
+        if (y.shape() != expected.shape() || std::memcmp(y.data_ptr(), expected.data_ptr(), expected.nbytes()) ||
+            std::memcmp(out.data_ptr(), expected.data_ptr(), expected.nbytes()) || out.version() != 1 || buffer.version() != 1)
+            throw std::runtime_error("gate_up_swiglu changed packed projection results");
+    };
+    check(packed_gate, up);
+    check(gate, packed_up);
+    check(packed_gate, packed_up);
+}
+
 void CheckGateUpSwiGLUBackward(Device device) {
     // 即使形状满足融合条件，训练也必须保留两个投影的反向路径。
     constexpr auto dtype = Dtype::kBFloat16;
@@ -561,6 +594,7 @@ int main() {
     CheckSwiGLU<BFloat16>(device, Dtype::kBFloat16);
     CheckSwiGLUInputs(device);
     CheckGateUpSwiGLU(device);
+    if (device == Device::kCPU) CheckPackedGateUpSwiGLU();
     CheckGateUpSwiGLUOutInputs(device);
     CheckGateUpSwiGLUBackward(device);
     CheckSiluBackwardLargeGradient(device);

@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include "inference/cpu_placement.h"
+#include "core/runtime/cpu_affinity.h"
 
 namespace {
 
@@ -109,11 +109,11 @@ int main(int argc, char** argv) try {
     const int expected = mode == "auto" ? static_cast<int>(order.size()) : 2;
     struct Interrupted {};
     try {
-        mtensor::ScopedCpuPlacement scope;
+        mtensor::ScopedCpuAffinity affinity;
         if (omp_get_max_threads() != expected) throw std::runtime_error("Unexpected thread budget");
         const auto cpus = CheckTeam(expected, allowed, mode != "inherit");
         if (mode != "inherit") {
-            if (!std::is_permutation(cpus.begin(), cpus.end(), order.begin())) throw std::runtime_error("Unexpected worker placement");
+            if (!std::is_permutation(cpus.begin(), cpus.end(), order.begin())) throw std::runtime_error("Unexpected worker CPU set");
             std::set<std::string> used;
             for (const auto cpu : cpus) {
                 std::string core;

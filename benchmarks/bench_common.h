@@ -40,6 +40,7 @@ struct ModelSample {
 struct ModelResult {
     ModelCase test;
     std::vector<ModelSample> samples;
+    double model_load_ms = 0;
 };
 
 struct ContinuousCase {

@@ -138,12 +138,8 @@ Tensor& Tensor::to_(Device device, Dtype dtype) {
         return *this;
     }
     if (has_grad()) grad().to_(device, dtype);
-
-    // 保留共享句柄的身份。旧视图的前向快照失效，新存储从此独立计数。
-    update_version();
-    *converted.impl_->version = version();
     converted.impl_->autograd_meta = std::move(impl_->autograd_meta);
-    *impl_ = std::move(*converted.impl_);
+    TensorImpl::ReplaceData(*this, std::move(converted));
     return *this;
 }
 

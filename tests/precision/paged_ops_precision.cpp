@@ -21,6 +21,7 @@
 #include "mini_infer/nn/models/gpt.h"
 #include "mini_infer/ops/attention.h"
 #include "mini_infer/ops/position_embedding.h"
+#include "../models/weight_init_fixture.h"
 
 namespace {
 
@@ -224,7 +225,8 @@ json SplitKVDecode(Device device, Dtype dtype, int rows, std::size_t history, Dt
 json PagedGPT(Device device) {
     NogradNode no_grad;
     const GPTConfig config{16, 8, kChannels, kHeads, 2};
-    GPT model(config, device, 7);
+    GPT model(config, device);
+    InitializeGPT(model, 7);
     const std::vector<std::int32_t> ids{2, 4, 5, 7, 3, 6};
     const Tensor tokens(ids.data(), {static_cast<int>(ids.size())}, Dtype::kInt32, device);
     constexpr auto plane = kBlockSize * kChannels;

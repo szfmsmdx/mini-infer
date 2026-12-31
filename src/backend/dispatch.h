@@ -32,18 +32,19 @@ struct KernelSlot {
     }
 
     template <typename... Args>
-    void call(Device device, const char* op_name, Args&&... args) const {
+    auto call(Device device, const char* op_name, Args&&... args) const {
         FnPtr fn = nullptr;
         if (device == Device::kCPU) fn = cpu;
         else if (device == Device::kCUDA) fn = cuda;
         else throw std::invalid_argument(std::string(op_name) + ": unsupported device");
         if (!fn) throw std::logic_error(std::string(op_name) + ": no backend for device");
-        fn(GetDeviceContext(device), std::forward<Args>(args)...);
+        return fn(GetDeviceContext(device), std::forward<Args>(args)...);
     }
 };
 
 using UnaryKernel = void (*)(DeviceContext&, const Tensor&, Tensor&);
 using BinaryKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, Tensor&);
+using PackLinearWeightKernel = bool (*)(DeviceContext&, const void*, Tensor&);
 using TernaryKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&, const Tensor&, Tensor&);
 using BinaryBackwardKernel = void (*)(DeviceContext&, const Tensor&, const Tensor&,
                                       const Tensor&, Tensor&, Tensor&);
@@ -124,6 +125,8 @@ struct KernelTable {
     KernelSlot<SoftmaxBackwardKernel> softmax_backward;
     KernelSlot<BinaryKernel> greedy_sample;
     KernelSlot<BinaryKernel> matmul;
+    KernelSlot<PackLinearWeightKernel> try_pack_linear_weight;
+    KernelSlot<BinaryKernel> packed_matmul;
     KernelSlot<BinaryBackwardKernel> matmul_backward;
     KernelSlot<BinaryKernel> embedding;
     KernelSlot<BinaryKernel> embedding_backward;

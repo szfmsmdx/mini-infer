@@ -25,6 +25,7 @@
 
 #include "mini_infer/config/inference_config/sampling_config.h"
 #include "mini_infer/core/autograd/autograd.h"
+#include "mini_infer/core/runtime/memory_pool.h"
 #include "mini_infer/inference/engine.h"
 #include "mini_infer/io/model_loader.h"
 #include "mini_infer/io/tokenizer_loader.h"
@@ -32,10 +33,12 @@
 #include "mini_infer/nn/models/llama.h"
 #include "mini_infer/ops/loss_fn.h"
 #include "mini_infer/optim/adam.h"
+#include "core/runtime/cpu_info.h"
 #include "core/runtime/memory.h"
 #include "inference/block_manager.h"
 #include "inference/worker.h"
 #include "../tokenizer/gpt2_fixture.h"
+#include "weight_init_fixture.h"
 
 namespace {
 
@@ -227,6 +230,7 @@ void CheckLlama(const fs::path& directory, bool tied, Dtype dtype = Dtype::kFloa
     const auto config = LlamaConfig::load_from_json({{"vocab_size", 16}, {"max_position_embeddings", 12}, {"hidden_size", 24}, {"num_hidden_layers", 2}, {"num_attention_heads", 4}, {"head_dim", 4}, {"num_key_value_heads", 2}, {"intermediate_size", 32}, {"tie_word_embeddings", tied}, {"torch_dtype", dtype_name(dtype)}});
     Check(config.kv_width() == 8, "Llama must preserve explicit head dimensions");
     Llama model(config, kLoadDevice);
+    InitializeLlama(model);
     const auto params = model.named_parameters();
     for (const auto& parameter : params) {
         Check(parameter.second.dtype() == dtype, "Llama parameter dtype differs from config");
@@ -566,7 +570,8 @@ void CheckNamedCheckpoint(const fs::path& directory, const GPT& model, const Tok
     const auto previous_config = directory / "saved-config.json";
     fs::rename(config_path_json, previous_config);
     fs::create_directory(config_path_json);
-    const GPT replacement(dynamic_cast<const GPTConfig&>(*config), Device::kCPU, 42);
+    GPT replacement(dynamic_cast<const GPTConfig&>(*config), Device::kCPU);
+    InitializeGPT(replacement, 42);
     ExpectError("Not a model file: " + config_path_json.string(), [&] { replacement.save(directory); });
     fs::remove(config_path_json);
     fs::rename(previous_config, config_path_json);
@@ -732,11 +737,230 @@ void CheckWorkerExecute(Worker& worker, CausalLM& reference, const InferenceConf
     ExpectError("Model input requires a nonempty Int32 token vector", [&] { worker.execute(input); });
 }
 
+bool SupportsProjectionPacking() {
+#ifdef MINI_INFER_X86_AVX2
+    return cpu::HasAVX2();
+#else
+    return false;
+#endif
+}
+
+void CheckWorkerPacking(const fs::path& directory) {
+    // 独立词表头也满足打包尺寸，但必须保留二维布局以生成 FP32 logits。
+    LlamaConfig model;
+    model.dtype = Dtype::kBFloat16;
+    model.model_dir = directory;
+    model.vocab_size = 32;
+    model.channels = 16;
+    model.heads = 2;
+    model.head_dim = 8;
+    model.num_key_value_heads = 1;
+    model.intermediate_size = 32;
+    model.context_length = 8;
+    model.layers = 1;
+    model.tie_word_embeddings = false;
+    {
+        NoGradGuard no_grad;
+        Llama llama(model, Device::kCPU);
+        for (auto& [name, weight] : llama.named_parameters()) {
+            weight.fill_(0.125f);
+            if (weight.dim() == 2) {
+                weight[1][2].fill_(-0.25f);
+                weight[3][5].fill_(0.5f);
+            }
+            // 仅 gate 含极小值，验证同一组 SwiGLU 的两份权重可用不同布局。
+            if (name == "model.layers.0.mlp.gate_proj.weight") weight[0][0].fill_(0x1p-60f);
+        }
+        llama.save(directory);
+    }
+    InferenceConfig inference;
+    inference.scheduler_config = {1, 8};
+    inference.cache_config.block_size = 4;
+    {
+        const auto plain = LoadCausalLM(model, Device::kCPU);
+        const auto references = plain->named_parameters();
+        const auto before = GetCPUMemoryStats().allocations;
+        const auto packed_model = LoadCausalLM(model, Device::kCPU, LoadConfig{true});
+        Check(GetCPUMemoryStats().allocations - before == references.size(),
+              "packing must allocate exactly one storage per model parameter");
+        // 同设备、同精度的迁移和原目录回存都不能改变运行中的打包权重。
+        packed_model->to_(Device::kCPU, Dtype::kBFloat16);
+        packed_model->save(directory);
+        const auto reloaded = LoadCausalLM(model, Device::kCPU)->named_parameters();
+        const auto actual = packed_model->named_parameters();
+        Check(actual.size() == references.size() && reloaded.size() == references.size(),
+              "packing changed the parameter count");
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            const auto& [name, weight] = actual[i];
+            const auto& reference = references[i].second;
+            const auto& saved = reloaded[i].second;
+            Check(reloaded[i].first == name && saved.shape() == reference.shape() && saved.dtype() == reference.dtype() &&
+                      std::memcmp(saved.data_ptr(), reference.data_ptr(), reference.nbytes()) == 0,
+                  "saving a packed model must restore checkpoint layout and values");
+            Check(name == references[i].first && weight.version() == 1 && weight.nbytes() == reference.nbytes(),
+                  "loading must write each parameter exactly once");
+            const bool projection = name == "model.layers.0.self_attn.q_proj.weight" ||
+                                    name == "model.layers.0.self_attn.o_proj.weight" ||
+                                    name == "model.layers.0.mlp.up_proj.weight" ||
+                                    name == "model.layers.0.mlp.down_proj.weight";
+            Check(reference.dim() <= 2, "packing must be disabled by default");
+            if (projection && SupportsProjectionPacking()) {
+                Check(weight.dim() == 4 && !weight.requires_grad() && !weight.grad_node(),
+                      "packed projection must be an inference-only view");
+                const auto restored = weight.transpose(1, 2).contiguous().reshape(reference.shape());
+                Check(std::memcmp(restored.data_ptr(), reference.data_ptr(), weight.nbytes()) == 0,
+                      "packing changed checkpoint values");
+            } else {
+                Check(weight.shape() == reference.shape() && weight.requires_grad() &&
+                          std::memcmp(weight.data_ptr(), reference.data_ptr(), weight.nbytes()) == 0,
+                      "packing changed an ordinary weight");
+            }
+        }
+        NoGradGuard no_grad;
+        BlockManagerConfig pool(inference, model, 0);
+        pool.budget_bytes = pool.block_stride_bytes();
+        BlockManager blocks(pool);
+        const auto pages = blocks.block_table(blocks.allocate_block(1).value(), 0);
+        const ModelInput input({{1, 0, pages, false}}, full({1}, 1, Dtype::kInt32, Device::kCPU));
+        const auto logits = packed_model->forward(input, true).to(Dtype::kFloat32);
+        const auto* scores = static_cast<const float*>(logits.data_ptr());
+        Check(logits.shape() == std::vector<int>{1, model.vocab_size} &&
+                  std::all_of(scores, scores + model.vocab_size, [](float value) { return std::isfinite(value); }),
+              "packed Llama forward without Worker buffers");
+
+        packed_model->to_(Dtype::kFloat32);
+        const auto converted = packed_model->parameters();
+        for (std::size_t i = 0; i < converted.size(); ++i) {
+            Check(actual[i].second.shares_storage(converted[i]), "conversion detached a registered parameter handle");
+            CheckTensor(converted[i], references[i].second.to(Dtype::kFloat32), "packed Llama conversion to FP32");
+        }
+        BlockManagerConfig fp32_pool(inference, packed_model->config(), 0);
+        fp32_pool.budget_bytes = fp32_pool.block_stride_bytes();
+        BlockManager fp32_blocks(fp32_pool);
+        const auto fp32_pages = fp32_blocks.block_table(fp32_blocks.allocate_block(1).value(), 0);
+        const ModelInput fp32_input({{1, 0, fp32_pages, false}}, input.input_ids());
+        plain->to_(Dtype::kFloat32);
+        CheckTensor(packed_model->forward(fp32_input, true), plain->forward(fp32_input, true),
+                    "Llama forward after unpacking");
+    }
+    const auto initial = GetCPUMemoryStats().allocated_bytes;
+    std::size_t plain_bytes = 0;
+    {
+        Worker plain(inference, model);
+        plain_bytes = GetCPUMemoryStats().allocated_bytes - initial;
+    }
+    Check(GetCPUMemoryStats().allocated_bytes == initial, "plain Worker retained storage");
+    inference.load_config.weight_packing = true;
+    Worker packed(inference, model);
+    Check(GetCPUMemoryStats().allocated_bytes == initial + plain_bytes, "Worker retained the original weights");
+    packed.profile_run();
+}
+
+void CheckPackedReload(const GPTConfig& config) {
+    NoGradGuard no_grad;
+    const auto file = config.model_dir / "model.safetensors";
+    GPT model(config, Device::kCPU);
+    auto parameters = model.named_parameters();
+    auto& [name, q] = parameters.at(2);
+    Check(name == "decoder_0.q.weight", "expected the first query projection");
+    q.fill_(42);
+    const auto old_view = q.transpose(0, 1);
+    const auto version = q.version();
+    model.load_weights(file, LoadConfig{true});
+    const bool packed = SupportsProjectionPacking();
+    Check(q.dim() == (packed ? 4 : 2) && q.shares_storage(model.parameters()[2]) && q.version() == version + 1,
+          "first load must update existing parameter handles");
+    if (packed) {
+        Check(!q.shares_storage(old_view) && static_cast<const BFloat16*>(old_view.data_ptr())[0].bits == EncodeBFloat16(42),
+              "a view of the old matrix must not see packed bytes");
+    }
+
+    // 文件里多一层，已登记的权重都能匹配，最后才会发现数量不对。
+    auto extra_config = config;
+    ++extra_config.layers;
+    GPT extra(extra_config, Device::kCPU);
+    InitializeGPT(extra, 13);
+    const auto extra_dir = config.model_dir / "extra-layer";
+    extra.save(extra_dir);
+    const auto before = q.clone();
+    ExpectError("Weight count differs from model", [&] { model.load_weights(extra_dir / "model.safetensors"); });
+    Check(q.version() == version + 1 && q.shape() == before.shape() &&
+              std::memcmp(q.data_ptr(), before.data_ptr(), q.nbytes()) == 0,
+          "invalid checkpoint changed the existing layout or values");
+
+    q.zero_();
+    model.load_weights(file, LoadConfig{true});
+    Check(q.shape() == before.shape() && std::memcmp(q.data_ptr(), before.data_ptr(), q.nbytes()) == 0,
+          "repacking an existing model did not reload the checkpoint");
+    model.load_weights(file);
+    const auto reference = LoadCausalLM(config, Device::kCPU)->parameters();
+    for (std::size_t i = 0; i < parameters.size(); ++i) {
+        const auto& weight = parameters[i].second;
+        Check(weight.shape() == reference[i].shape() && weight.requires_grad() == reference[i].requires_grad() &&
+                  std::memcmp(weight.data_ptr(), reference[i].data_ptr(), weight.nbytes()) == 0,
+              "default reload must restore ordinary checkpoint parameters");
+    }
+
+    // 同一层原本可以打包，新文件中的极小值使这一层回退到二维布局。
+    q[0][0].fill_(0x1p-60f);
+    const auto fallback_dir = config.model_dir / "tiny";
+    model.save(fallback_dir);
+    model.load_weights(file, LoadConfig{true});
+    model.load_weights(fallback_dir / "model.safetensors", LoadConfig{true});
+    Check(q.dim() == 2 && static_cast<const BFloat16*>(q.data_ptr())[0].bits == EncodeBFloat16(0x1p-60f),
+          "repacking fallback must use the new matrix and its logical shape");
+}
+
+void CheckGPTPacking(const fs::path& directory) {
+    GPTConfig config{32, 8, 16, 2, 1};
+    config.dtype = Dtype::kBFloat16;
+    config.model_dir = directory;
+    {
+        GPT model(config, Device::kCPU);
+        InitializeGPT(model, 7);
+        model.save(directory);
+    }
+    if (kLoadDevice == Device::kCPU) CheckPackedReload(config);
+    InferenceConfig inference;
+    inference.load_config.weight_packing = true;
+    inference.scheduler_config = {1, 8};
+    inference.cache_config.block_size = 4;
+    {
+        const auto loaded = LoadCausalLM(config, inference.device, inference.load_config);
+        for (const auto& [name, weight] : loaded->named_parameters()) {
+            if (name == "token_embedding.weight") {
+                Check(weight.dim() == 2, "GPT tied embedding must remain a matrix");
+            } else if (weight.dim() != 1) {
+                Check(weight.dim() == (SupportsProjectionPacking() ? 4 : 2), "unexpected GPT projection layout");
+            }
+        }
+        if (kLoadDevice == Device::kCUDA) {
+            loaded->to_(Device::kCUDA);
+            const auto converted = loaded->parameters();
+            const auto reference = LoadCausalLM(config, Device::kCPU)->parameters();
+            for (std::size_t i = 0; i < converted.size(); ++i) {
+                Check(converted[i].device() == Device::kCUDA && converted[i].shape() == reference[i].shape(),
+                      "packed GPT migration must restore the original shape on CUDA");
+                const auto host = converted[i].to(Device::kCPU);
+                Check(std::memcmp(host.data_ptr(), reference[i].data_ptr(), host.nbytes()) == 0,
+                      "packed GPT migration changed the values");
+            }
+            return;
+        }
+    }
+    Worker worker(inference, config);
+    worker.profile_run();
+}
+
 void CheckLastLogitsBudget(const fs::path& path, Dtype dtype) {
     // 32 个 token 可由 16 条请求共享。用大词表使投影占用明显超过其余临时空间。
     GPTConfig config{8192, 32, 8, 2, 1};
     config.dtype = dtype;
-    GPT(config, Device::kCPU).save(path);
+    {
+        GPT model(config, Device::kCPU);
+        InitializeGPT(model, 1337);
+        model.save(path);
+    }
     InferenceConfig inference;
     inference.device = kLoadDevice;
     inference.scheduler_config = {16, 32, 0};
@@ -760,7 +984,8 @@ void TestModelRoundTrip(const fs::path& path) {
         {"c a", "d ca"});
     const GPTConfig config{tokenizer.vocab_size(), 6, 8, 2, 2};
     constexpr std::uint32_t seed = 7;
-    GPT model(config, Device::kCPU, seed);
+    GPT model(config, Device::kCPU);
+    InitializeGPT(model, seed);
     NogradNode no_grad;
     CheckInitialParameters(model, seed);
 
@@ -870,6 +1095,8 @@ int main() {
         CheckLlama(directory / "llama-tied", true);
         CheckLlama(directory / "llama-untied", false);
         CheckLlama(directory / "llama-bf16", true, Dtype::kBFloat16);
+        if (kLoadDevice == Device::kCPU) CheckWorkerPacking(directory / "worker-packing");
+        CheckGPTPacking(directory / "gpt-packing");
         CheckLastLogitsBudget(directory / "last-logits", Dtype::kFloat32);
         CheckLastLogitsBudget(directory / "last-logits-bf16", Dtype::kBFloat16);
         TestModelRoundTrip(directory / "exported");

@@ -33,7 +33,7 @@ int main(int argc, char** argv) {
         if (tokenizer->vocab_size() != model_config->vocab_size) {
             throw std::invalid_argument("Tokenizer vocabulary differs from model config");
         }
-        auto model = LoadCausalLM(*model_config, inference_config.device);
+        auto model = LoadCausalLM(*model_config, inference_config.device, inference_config.load_config);
         std::mt19937 rng(1338);
         const auto context = std::min<std::size_t>(inference_config.max_seq_len, model_config->context_length);
         std::vector<ChatMessage> history;

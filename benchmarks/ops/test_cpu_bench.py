@@ -34,6 +34,16 @@ def check(matmul, ops, openmp, activation):
         assert int(row["flops"]) == 2 * 9 * 131 * 193
         assert int(row["bytes"]) == 2 * (9 * 131 + 131 * 193 + 9 * 193)
 
+    packed = [matmul, *common, "--output", "csv", "--dtype", "bf16", "--output-dtype", "same",
+              "--weight-packing", "on", "--m", "9", "--k", "64", "--n", "32"]
+    report = run(*packed)
+    plain, projection = parse(report)
+    assert int(plain["packed_weight_bytes"]) == 0
+    expected_bytes = 2 * 64 * 32 if "mini_AVX2=1" in report else 0
+    assert int(projection["packed_weight_bytes"]) == expected_bytes
+    assert float(projection["weight_pack_ms"]) >= 0 and projection["status"] == "pass"
+    run(matmul, "--weight-packing", "invalid", success=False)
+
     for dtype in ("f32", "f16", "bf16"):
         row, = parse(run(matmul, *common, "--output", "csv", "--dtype", dtype, "--layout", "weight.T",
                          "--m", "129", "--k", "97", "--n", "2"))

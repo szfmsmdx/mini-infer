@@ -49,6 +49,7 @@ Json FixedRow(const ModelResult& result, Json row) {
     const auto generation = test.batch_size * test.decode;
     row.update({
         {"mode", "fixed"},
+        {"model_load_ms", result.model_load_ms},
         {"pp", test.prefill},
         {"tg", test.decode},
         {"pl", test.batch_size},

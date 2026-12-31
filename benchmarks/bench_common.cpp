@@ -105,6 +105,7 @@ Json Metadata(const Config& config) {
         {"model_size", size},
         {"model_n_params", size / dtype_size(model_config.dtype)},
         {"dtype", dtype_name(model_config.dtype)},
+        {"weight_packing", config.inference_config.load_config.weight_packing},
         {"type_k", kv_type},
         {"type_v", kv_type},
         {"n_batch", config.inference_config.scheduler_config.max_batched_tokens},
@@ -156,9 +157,13 @@ void AddStats(Json& row, const std::vector<std::int64_t>& times, const std::vect
 void WriteReport(const Config& config, const std::string& suite, const std::string& table, const Json& rows) {
     if (rows.empty()) throw std::runtime_error("No runnable cases for " + suite);
     std::string report;
-    if (config.format == "md")
+    if (config.format == "md") {
         report = table;
-    else if (config.format == "json")
+        if (rows.front().contains("model_load_ms")) {
+            report += "\n" + suite + (suite == "throughput" ? " (fixed)" : "") +
+                      " model load | " + rows.front().at("model_load_ms").dump() + " ms\n";
+        }
+    } else if (config.format == "json")
         report = rows.dump(2) + "\n";
     else {
         for (const auto& row : rows) report += row.dump() + "\n";

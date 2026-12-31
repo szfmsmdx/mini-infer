@@ -28,13 +28,14 @@ void Require(bool value, const char* message) {
 
 void CheckSizedRMSNorm() {
     RMSNorm layer(2, 3.0f, kDevice);
+    layer.initialize_weights({{"", WeightInitKind::kOnes}});
     const auto parameters = layer.parameters();
     Require(parameters.size() == 1 && parameters[0].shape() == std::vector<int>{2} &&
                 parameters[0].requires_grad(),
             "RMSNorm must register its trainable scale");
     const Tensor host = parameters[0].to(Device::kCPU);
     const auto* scale = static_cast<const float*>(host.data_ptr());
-    Require(scale[0] == 1.0f && scale[1] == 1.0f, "RMSNorm scale must start at one");
+    Require(scale[0] == 1.0f && scale[1] == 1.0f, "RMSNorm scale initialization");
 
     const float values[] = {1.0f, -1.0f};
     const Tensor x(values, {1, 2}, Dtype::kFloat32, kDevice);

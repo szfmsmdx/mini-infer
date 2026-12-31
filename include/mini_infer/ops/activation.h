@@ -12,7 +12,8 @@ Tensor silu(const Tensor& x);
 // 逐元素计算 silu(gate) * up。两个浮点张量须同形状、同类型、同设备。
 Tensor swiglu(const Tensor& gate, const Tensor& up);
 
-// 输入 [M,K]，两份权重均为 [N,K]，返回 swiglu(x @ gate_weight.T, x @ up_weight.T)。
+// 输入 [M,K]，两份权重的逻辑形状均为 [N,K]，返回 swiglu(x @ gate_weight.T, x @ up_weight.T)。
+// 推理时，gate 和 up 可以各自使用普通权重或加载器打包的 CPU BF16 权重。
 Tensor gate_up_swiglu(const Tensor& x, const Tensor& gate_weight, const Tensor& up_weight);
 
 // 按当前输入和权重的布局查询推理时是否需要独立的 up 投影缓冲区，不受建图开关影响。

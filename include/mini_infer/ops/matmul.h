@@ -14,4 +14,12 @@ Tensor matmul(const Tensor& a, const Tensor& b);
 // 调用方须保证这次覆盖不会影响后续反向计算。
 Tensor& matmul_out(const Tensor& a, const Tensor& b, Tensor& out);
 
+// 无偏置线性变换：[M,K] @ [N,K]ᵀ -> [M,N]。普通权重沿用 matmul 的自动微分。
+// 仅在 NoGradGuard 下接受加载器打包的 CPU BF16 权重。
+Tensor linear(const Tensor& x, const Tensor& weight);
+
+// 仅限 NoGradGuard，out 须独立、连续且不参与建图。
+// 普通权重沿用 matmul_out 的混合精度规则，打包权重要求输入和输出均为 BF16。
+Tensor& linear_out(const Tensor& x, const Tensor& weight, Tensor& out);
+
 }  // namespace mtensor

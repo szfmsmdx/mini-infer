@@ -50,8 +50,9 @@ void Latency(const Config& config) {
     table << "| model                   |       size |   params | backend | depth | test           |                 t/s |\n"
           << "|:------------------------|-----------:|---------:|:--------|------:|:---------------|--------------------:|\n"
           << std::fixed << std::setprecision(2);
-    for (const auto& [test, samples] : results) {
+    for (const auto& [test, samples, model_load_ms] : results) {
         auto row = metadata;
+        row["model_load_ms"] = model_load_ms;
         row["n_prompt"] = test.prefill;
         row["n_gen"] = test.decode;
         row["n_depth"] = test.depth;

@@ -9,7 +9,7 @@
 namespace mtensor {
 
 Model::Model(std::string name, std::unique_ptr<ModelConfig> config)
-    : Module(std::move(name), {}, config->dtype), config_(std::move(config)) {
+    : Module(std::move(name), config->dtype), config_(std::move(config)) {
     config_->validate();
 }
 

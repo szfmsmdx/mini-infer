@@ -8,7 +8,7 @@
 #include "mini_infer/core/tensor/tensor.h"
 #include "backend/common/dtype_dispatch.h"
 #include "backend/cpu/half_math.h"
-#include "backend/cpu/parallel.h"
+#include "core/runtime/parallel.h"
 #include "backend/dispatch.h"
 
 namespace mtensor {

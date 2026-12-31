@@ -19,6 +19,8 @@ class Worker {
 public:
     Worker(const InferenceConfig& inference_config, const ModelConfig& model_config);
 
+    // 包含模型构造、权重加载和可选打包，不含推理缓冲区分配和 KV 试跑。
+    double model_load_ms() const noexcept { return model_load_ms_; }
     // 在单轮输入预算内按最大上下文试跑，返回额外内存峰值（字节），不分配 KV 块。
     std::size_t profile_run();
     // 试跑并清理缓存后，按本设备的可用内存计算 KV 预算（字节）。
@@ -36,6 +38,7 @@ private:
     SamplingConfig sampling_config_;
     BufferManager buffer_manager_;
     std::unique_ptr<CausalLM> model_;
+    double model_load_ms_;
     int max_input_tokens_;
     Tensor input_ids_buffer_; // CUDA 推理按整批上传，只覆盖本轮有效的 token。
     Tensor logits_buffer_; // [max_batch_size, vocab_size]，每行存一条请求末位置的 logits。

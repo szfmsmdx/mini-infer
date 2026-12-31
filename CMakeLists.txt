@@ -92,6 +92,8 @@ add_library(mini_infer STATIC
     src/core/autograd/autograd.cpp
     src/core/autograd/tensor_autograd.cpp
     src/core/runtime/cgroup_memory.cpp
+    src/core/runtime/cpu_affinity.cpp
+    src/core/runtime/cpu_info.cpp
     src/core/runtime/device_context.cpp
     src/core/runtime/memory.cpp
     src/core/tensor/check.cpp
@@ -108,6 +110,7 @@ add_library(mini_infer STATIC
     src/backend/cpu/fill.cpp
     src/backend/cpu/greedy_sample.cpp
     src/backend/cpu/matmul.cpp
+    src/backend/cpu/packed_matmul.cpp
     src/backend/cpu/norm.cpp
     src/backend/cpu/reduction.cpp
     src/backend/cpu/register.cpp
@@ -144,7 +147,6 @@ add_library(mini_infer STATIC
     src/inference/block_manager.cpp
     src/inference/buffer_manager.cpp
     src/inference/cache_manager.cpp
-    src/inference/cpu_placement.cpp
     src/inference/engine.cpp
     src/inference/model_input.cpp
     src/inference/request.cpp

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <iomanip>
 #include <numeric>
@@ -13,6 +12,7 @@
 #endif
 
 #include "workload.h"
+#include "utils/timing.h"
 
 namespace benchmark {
 
@@ -34,14 +34,6 @@ inline int ConfigureCpuThreads(int requested) {
     if (requested > 1) throw std::runtime_error("--threads > 1 requires an OpenMP build");
     return 1;
 #endif
-}
-
-template <typename Run>
-double TimeMs(Run run) {
-    const auto start = std::chrono::steady_clock::now();
-    run();
-    return std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - start).count();
 }
 
 template <typename Samples>
@@ -69,11 +61,11 @@ void MeasureAlternating(RunMini run_mini, RunGgml run_ggml,
                         Samples& mini, Samples& ggml) {
     for (std::size_t i = 0; i < mini.size(); ++i) {
         if (i % 2 == 0) {
-            mini[i] = TimeMs(run_mini);
-            ggml[i] = TimeMs(run_ggml);
+            mini[i] = mtensor::TimeMs(run_mini);
+            ggml[i] = mtensor::TimeMs(run_ggml);
         } else {
-            ggml[i] = TimeMs(run_ggml);
-            mini[i] = TimeMs(run_mini);
+            ggml[i] = mtensor::TimeMs(run_ggml);
+            mini[i] = mtensor::TimeMs(run_mini);
         }
     }
 }
