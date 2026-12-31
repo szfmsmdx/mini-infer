@@ -77,6 +77,7 @@ std::vector<ContinuousResult> RunContinuous(const Config& config, const std::vec
     auto inference_config = config.inference_config;
     inference_config.ignore_eos = results.front().test.ignore_eos;
     Engine engine(inference_config, model_config);
+    auto execution_env = engine.execution_scope();
 
     // 跨请求、预热和重复轮次分配唯一首块，避免命中之前留下的 KV。
     max_prefixes *= static_cast<std::size_t>(config.warmup) + config.repeat;

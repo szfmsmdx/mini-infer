@@ -373,6 +373,7 @@ void CheckConfig(const std::filesystem::path& path) {
 
     const auto setting = YAML::Load("{scheduler: {max_batch_size: 1}}");
     const auto defaults = LoadInferenceConfig(setting);
+    Check(!defaults.runtime_config.num_threads && defaults.runtime_config.seed == 1337, "runtime defaults");
     Check(!defaults.load_config.weight_packing, "weight packing is opt-in");
     Check(defaults.scheduler_config.max_batched_tokens == std::numeric_limits<std::size_t>::max(), "optional step token budget");
     Check(defaults.scheduler_config.chunk_size == 0, "prefill chunking defaults to off");
@@ -382,6 +383,14 @@ void CheckConfig(const std::filesystem::path& path) {
     Check(defaults.resolve_max_input_tokens(128) == 128, "unlimited budget uses model context length");
     CheckThrows<std::invalid_argument>([&] { defaults.resolve_max_input_tokens(-1); }, "negative context length");
     auto custom = YAML::Clone(setting);
+    custom["runtime"] = YAML::Load("{seed: 0, num_threads: 1}");
+    const auto runtime = LoadInferenceConfig(custom).runtime_config;
+    Check(runtime.seed == 0 && runtime.num_threads == 1, "runtime overrides");
+    custom["runtime"]["num_threads"] = 0;
+    CheckThrows<std::invalid_argument>([&] { LoadInferenceConfig(custom); }, "zero thread count");
+    custom["runtime"] = true;
+    CheckThrows<std::invalid_argument>([&] { LoadInferenceConfig(custom); }, "runtime must be a mapping");
+    custom.remove("runtime");
     custom["load"]["weight_packing"] = true;
     Check(LoadInferenceConfig(custom).load_config.weight_packing, "enable weight packing");
     custom["load"]["weight_packing"] = false;

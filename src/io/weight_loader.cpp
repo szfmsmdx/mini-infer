@@ -11,6 +11,7 @@
 #include "core/runtime/cpu_affinity.h"
 #include "core/runtime/memory.h"
 #include "mini_infer/core/autograd/autograd.h"
+#include "mini_infer/core/runtime/environment.h"
 #include "mini_infer/nn/modules/linear.h"
 #include "ops/matmul/linear_weight.h"
 
@@ -97,11 +98,12 @@ void Model::load_weights(const std::filesystem::path& path, const LoadConfig& lo
     if (offset != file.databuffer_size) throw std::runtime_error("Unexpected trailing weight data");
 
     NoGradGuard no_grad;
-    std::optional<ScopedCpuAffinity> affinity;
+    const bool needs_cpu_affinity = !ScopedEnvironment::is_active(Device::kCPU);
+    std::optional<ScopedCpuAffinity> cpu_affinity;
     for (auto& [range, parameter, was_packed, try_pack] : weights) {
         const auto* source = file.databuffer_addr + range[0];
         if (try_pack) {
-            if (!affinity) affinity.emplace();
+            if (needs_cpu_affinity && !cpu_affinity) cpu_affinity.emplace();
             if (TryPackLinearWeight(source, parameter)) continue;
         }
         if (was_packed) {

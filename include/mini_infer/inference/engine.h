@@ -9,6 +9,7 @@
 
 #include "mini_infer/config/inference_config/inference_config.h"
 #include "mini_infer/config/model_config/model_config.h"
+#include "mini_infer/core/runtime/environment.h"
 #include "mini_infer/inference/request_result.h"
 
 namespace mtensor {
@@ -33,11 +34,22 @@ public:
     std::vector<RequestResult> cancel(const std::vector<RequestId>& req_ids);
     bool has_unfinished_requests() const;
 
-    // 返回本轮有进展的请求。即使没有生成 token，也返回抢占、完成或失败的状态。
+    // 在当前线程运行到所有请求结束，按提交顺序返回每条请求的终态和本次 run 生成的 token。
+    // 调用前已由 step() 返回的 token 不会重复返回。
+    std::vector<GenerationResult> run();
+
+    // 自行驱动 step() 时，在执行线程的循环外持有此对象，应用 Engine 的运行配置。
+    [[nodiscard]] ScopedEnvironment execution_scope() const;
+
+    // 沿用当前线程的环境。即使没有生成 token，也返回抢占、完成或失败的状态。
     // 请求错误通过 kError 返回。推理中的未处理异常会终止进程。
     std::vector<RequestResult> step() noexcept;
 
 private:
+    ScopedEnvironment initialize_runtime(const InferenceConfig& inference_config, const ModelConfig& model_config);
+
+    Device device_;
+    RuntimeConfig runtime_config_;
     std::size_t max_seq_len_;
     int vocab_size_;
     std::unique_ptr<Scheduler> scheduler_;

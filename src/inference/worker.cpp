@@ -8,7 +8,6 @@
 
 #include "inference/worker.h"
 #include "core/profiler/profiler.h"
-#include "core/runtime/cpu_affinity.h"
 #include "core/runtime/memory.h"
 #include "mini_infer/core/autograd/autograd.h"
 #include "mini_infer/io/model_loader.h"
@@ -89,10 +88,7 @@ void Worker::compute_logits(const ModelInput& input) {
     const int count = input.cu_seqlens_q().back();
     if (count > max_input_tokens_) throw std::length_error("Worker input exceeds buffer capacity");
 
-    if (inference_config_.device == Device::kCPU) {
-        [[maybe_unused]] ScopedCpuAffinity affinity;
-        model_->forward(input, /*last_only=*/true, &active);
-    } else if (input.input_ids().device() == Device::kCPU) {
+    if (inference_config_.device == Device::kCUDA && input.input_ids().device() == Device::kCPU) {
         const auto prepared = input.upload_ids(input_ids_buffer_, model_->config().context_length);
         model_->forward(prepared, /*last_only=*/true, &active);
     } else {

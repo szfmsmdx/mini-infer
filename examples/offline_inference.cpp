@@ -1,7 +1,7 @@
+#include <cstddef>
 #include <exception>
 #include <filesystem>
 #include <iostream>
-#include <map>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -36,29 +36,17 @@ int main(int argc, char** argv) {
         std::vector<std::string_view> prompts(argv + 3, argv + argc);
         if (prompts.empty()) prompts = {"The capital of France is", "The largest planet in our solar system is"};
 
-        struct Completion {
-            std::string_view prompt;
-            std::vector<Tokenizer::TokenId> tokens;
-        };
-        std::map<RequestId, Completion> completions;
         for (const auto prompt : prompts) {
             const auto result = engine.submit(tokenizer->encode(prompt), inference_config.max_new_token);
             if (!result.req_id) throw std::runtime_error(result.error_message);
-            completions[*result.req_id].prompt = prompt;
         }
 
-        while (engine.has_unfinished_requests()) {
-            for (const auto& result : engine.step()) {
-                if (result.status == RequestStatus::kError) throw std::runtime_error(result.error_message);
-                // 中间的 prefill 分块没有 token，最后一轮可能仍有输出。
-                if (!result.token_id) continue;
-                auto& completion = completions.at(result.req_id.value());
-                completion.tokens.push_back(*result.token_id);
-            }
-        }
-        for (const auto& [id, completion] : completions) {
-            std::cout << '[' << id << "] Prompt: " << completion.prompt << '\n'
-                      << "Generated: " << tokenizer->decode(completion.tokens) << "\n\n";
+        const auto results = engine.run();
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            const auto& result = results[i];
+            if (result.status == RequestStatus::kError) throw std::runtime_error(result.error_message);
+            std::cout << '[' << result.req_id << "] Prompt: " << prompts[i] << '\n'
+                      << "Generated: " << tokenizer->decode(result.token_ids) << "\n\n";
         }
     } catch (const std::exception& error) {
         std::cerr << "Offline inference failed: " << error.what() << '\n';

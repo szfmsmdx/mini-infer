@@ -6,6 +6,7 @@
 #include "mini_infer/config/inference_config/scheduler_config.h"
 #include "mini_infer/config/inference_config/cache_config.h"
 #include "mini_infer/config/inference_config/load_config.h"
+#include "mini_infer/core/runtime/environment.h"
 #include "mini_infer/core/tensor/device.h"
 
 namespace YAML {
@@ -22,6 +23,7 @@ struct InferenceConfig {
     SchedulerConfig scheduler_config;
     CacheConfig cache_config;
     LoadConfig load_config;
+    RuntimeConfig runtime_config;
 
     void validate() const;
     // 单轮前向最多处理的输入 token 数，不含已缓存的历史 token。

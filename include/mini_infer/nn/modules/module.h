@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "mini_infer/core/runtime/environment.h"
 #include "mini_infer/core/tensor/tensor.h"
 #include "mini_infer/nn/modules/weight_init.h"
 
@@ -60,7 +61,8 @@ public:
     // 未匹配或指定 kNone 的参数保持原值。
     // 按 named_parameters() 的登记顺序写入，匹配的 bias 清零。seed 只控制内置分布。
     // Kaiming 仅用于二维权重。归一化层可单独指定 kOnes。
-    void initialize_weights(const std::vector<ModuleWeightInit>& initializers, std::uint32_t seed = 1337);
+    void initialize_weights(const std::vector<ModuleWeightInit>& initializers,
+                            std::uint32_t seed = ScopedEnvironment::default_seed());
 
 protected:
     explicit Module(std::string name = "Module", Dtype dtype = Dtype::kFloat32);

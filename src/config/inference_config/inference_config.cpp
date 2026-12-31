@@ -14,6 +14,11 @@ InferenceConfig LoadInferenceConfig(const YAML::Node& setting) {
     const auto scheduler = GetNode(setting, "scheduler");
 
     InferenceConfig config;
+    if (const auto runtime = setting["runtime"]) {
+        if (!runtime.IsMap()) throw std::invalid_argument("setting.runtime must be a mapping");
+        if (const auto seed = runtime["seed"]) config.runtime_config.seed = seed.as<std::uint32_t>();
+        if (const auto threads = runtime["num_threads"]) config.runtime_config.num_threads = threads.as<int>();
+    }
     if (const auto load = setting["load"]) {
         if (!load.IsMap()) throw std::invalid_argument("setting.load must be a mapping");
         if (const auto weight_packing = load["weight_packing"]) {
@@ -97,6 +102,7 @@ void InferenceConfig::validate() const {
     if (max_seq_len == 0) throw std::invalid_argument("max_seq_len must be positive");
     scheduler_config.validate();
     cache_config.validate();
+    runtime_config.validate(device);
 #ifndef ENABLE_CUDA
     if (device == Device::kCUDA) throw std::invalid_argument("device cuda requires a CUDA build");
 #endif

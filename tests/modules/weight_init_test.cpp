@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "mini_infer/core/runtime/environment.h"
 #include "mini_infer/nn/modules/embedding.h"
 #include "mini_infer/nn/modules/linear.h"
 #include "mini_infer/nn/modules/rmsnorm.h"
@@ -57,6 +58,23 @@ void CheckRange(const Tensor& weight, float low, float high) {
     for (std::size_t i = 0; i < weight.numel(); ++i) {
         if (!(low <= data[i] && data[i] <= high)) throw std::runtime_error("initializer range");
     }
+}
+
+void CheckEnvironmentSeed() {
+    Linear reference(8, 4, false);
+    Linear actual(8, 4, false);
+    const std::vector<ModuleWeightInit> init{{"", WeightInitKind::kUniform}};
+    reference.initialize_weights(init, 42);
+    {
+        ScopedEnvironment init_env(Device::kCPU, RuntimeConfig{42, 1});
+        actual.initialize_weights(init);
+        const auto* expected = static_cast<const float*>(reference.weight().data_ptr());
+        const auto* values = static_cast<const float*>(actual.weight().data_ptr());
+        if (!std::equal(expected, expected + reference.weight().numel(), values)) {
+            throw std::runtime_error("weight initialization ignored the runtime seed");
+        }
+    }
+    if (ScopedEnvironment::default_seed() != 1337) throw std::runtime_error("runtime seed was not restored");
 }
 
 void CheckInitializers() {
@@ -154,6 +172,7 @@ int main() {
     try {
         CheckKaimingUniform();
         CheckKaimingNormal();
+        CheckEnvironmentSeed();
         CheckInitializers();
         CheckPathRules();
         CheckInvalidRules();

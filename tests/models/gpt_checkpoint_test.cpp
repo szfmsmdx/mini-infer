@@ -25,6 +25,7 @@
 
 #include "mini_infer/config/inference_config/sampling_config.h"
 #include "mini_infer/core/autograd/autograd.h"
+#include "mini_infer/core/runtime/environment.h"
 #include "mini_infer/core/runtime/memory_pool.h"
 #include "mini_infer/inference/engine.h"
 #include "mini_infer/io/model_loader.h"
@@ -432,6 +433,7 @@ void CheckOfflineBatch(const fs::path& config_path, int vocab_size) {
     const std::vector<std::int32_t> b{7, 11, 13, 17, 19};
     const auto run_single = [&](const std::vector<std::int32_t>& prompt, int expected_steps) {
         auto engine = StartEngine(config_path);
+        auto execution_env = engine.execution_scope();
         const auto id = engine.submit(prompt, 3).req_id.value();
         std::vector<std::int32_t> tokens;
         for (int i = 0; i < expected_steps; ++i) {
@@ -444,12 +446,14 @@ void CheckOfflineBatch(const fs::path& config_path, int vocab_size) {
     };
     const auto expected_a = run_single(a, 3);
     const auto expected_b = run_single(b, 1); // 上下文为 6，B 的 prompt 已占 5 个位置。
+    Check(!ScopedEnvironment::is_active(kLoadDevice), "offline loop did not restore the caller environment");
 
     auto engine = StartEngine(config_path);
     const auto submitted = engine.submit(a, 3);
     Check(submitted.status == RequestStatus::kWaiting && !submitted.token_id, "submitted A must be Waiting");
     const auto a_id = submitted.req_id.value();
     const auto first = engine.step();
+    Check(!ScopedEnvironment::is_active(kLoadDevice), "bare step changed the caller environment");
     Check(first.size() == 1 && first[0].req_id == a_id && first[0].token_id == expected_a[0], "first A token");
     const auto b_id = engine.submit(b, 3).req_id.value();
     const auto mixed = engine.step(); // A decode 与 B prefill 在同一轮执行。
@@ -505,6 +509,29 @@ void CheckOfflineBatch(const fs::path& config_path, int vocab_size) {
                   !engine.has_unfinished_requests(),
               "invalid prompt returns a reason without entering the queue");
     }
+
+    // B 先结束，run 仍按提交顺序返回。只做 prefill 的请求也要有终态。
+    const auto long_id = engine.submit(a, 3).req_id.value();
+    const auto short_id = engine.submit(b, 3).req_id.value();
+    const auto prefill_id = engine.submit({2}, 0).req_id.value();
+    const auto results = engine.run();
+    Check(results.size() == 3 && results[0].req_id == long_id && results[1].req_id == short_id &&
+              results[2].req_id == prefill_id,
+          "run must return one result per request in submission order");
+    for (const auto& result : results) {
+        Check(result.status == RequestStatus::kSuccess && result.error_message.empty(), "unexpected run status");
+    }
+    Check(results[0].token_ids == expected_a && results[1].token_ids == expected_b && results[2].token_ids.empty(),
+          "run must collect the same tokens as step");
+    Check(!ScopedEnvironment::is_active(kLoadDevice), "run did not restore the caller environment");
+    Check(!engine.has_unfinished_requests() && engine.run().empty(), "idle run must not replay results");
+
+    const auto partial_id = engine.submit(a, 3).req_id.value();
+    Check(engine.step().at(0).token_id == expected_a[0], "first token before run");
+    const auto remaining = engine.run();
+    Check(remaining.size() == 1 && remaining[0].req_id == partial_id &&
+              remaining[0].token_ids == std::vector<std::int32_t>{expected_a[1], expected_a[2]},
+          "run must not repeat tokens returned by step");
 }
 
 void CheckEngineTokenBudget(const ModelConfig& model_config, double kv_cache_ratio) {
